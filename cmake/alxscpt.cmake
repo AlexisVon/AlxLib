@@ -19,6 +19,11 @@ if(ALXSCPT_ENABLE OR ALXSCPT_STATIC OR ALXLIB_STATIC)
     target_include_directories(alxscpt_obj PRIVATE ${CMAKE_SOURCE_DIR}/source/alxscpt)
     target_compile_features(alxscpt_obj PUBLIC cxx_std_17)
     set_target_properties(alxscpt_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag(-fno-semantic-interposition ALXSCPT_HAS_NO_SEMANTIC_INTERPOSITION)
+    if(ALXSCPT_HAS_NO_SEMANTIC_INTERPOSITION)
+        target_compile_options(alxscpt_obj PRIVATE -fno-semantic-interposition)
+    endif()
 endif()
 
 # Shared library

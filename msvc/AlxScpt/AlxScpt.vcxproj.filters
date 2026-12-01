@@ -70,6 +70,9 @@
     <ClInclude Include="..\..\source\alxscpt\script\ascript_lex.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_map.h">
+      <Filter>Header Files\script</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\source\alxscpt\script\ascript_modmng.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>

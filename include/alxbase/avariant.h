@@ -222,16 +222,34 @@ namespace alx {
 
     public:
         /**
+         * \brief Read the stored value when its type is exactly T, otherwise the shared static def_val<T>()
+         *
+         * Separate from the explicit-fallback overload so the hit path never evaluates def_val<T>().
+         *
+         * \return a reference to the stored value, or to def_val<T>() when T is not the stored type;
+         *         the stored-value case is invalidated by any modification of this variant
+         */
+        template <typename T>
+        inline const T& to() const {
+            static_assert(typelist::index_of<TYPE, T> != -1, "__variant_impl::to() unknown type!");
+            return typelist::index_of<TYPE, T> == m_type
+                       ? r_interpret<T>(heap_mode<T>() ? static_cast<const void*>(m_dptr) : static_cast<const void*>(m_dstk))
+                       : def_val<T>();
+        }
+
+        /**
          * \brief Read the stored value when its type is exactly T, otherwise _default
          *
-         * \param _default Fallback, by default the shared static def_val<T>()
+         * \param _default Fallback returned when T is not the stored type
          * \return a reference to the stored value, or to _default when T is not the stored type;
          *         the stored-value case is invalidated by any modification of this variant
          */
         template <typename T>
-        inline const T& to(const T& _default = def_val<T>()) const {
+        inline const T& to(const T& _default) const {
             static_assert(typelist::index_of<TYPE, T> != -1, "__variant_impl::to(const T&) unknown type!");
-            return typelist::index_of<TYPE, T> == m_type ? r_interpret<T>(m_heap ? m_dptr : m_dstk) : _default;
+            return typelist::index_of<TYPE, T> == m_type
+                       ? r_interpret<T>(heap_mode<T>() ? static_cast<const void*>(m_dptr) : static_cast<const void*>(m_dstk))
+                       : _default;
         }
 
         /**
@@ -244,15 +262,19 @@ namespace alx {
         template <typename T>
         inline T& to(T& _default) {
             static_assert(typelist::index_of<TYPE, T> != -1, "__variant_impl::to(T&) unknown type!");
-            return typelist::index_of<TYPE, T> == m_type ? r_interpret<T>(m_heap ? m_dptr : m_dstk) : _default;
+            return typelist::index_of<TYPE, T> == m_type
+                       ? r_interpret<T>(heap_mode<T>() ? m_dptr : static_cast<void*>(m_dstk))
+                       : _default;
         }
 
         /// Like to<T>() but on a mismatch the variant is overwritten with a default-constructed T
         template <typename T>
         inline T& as() {
             static_assert(typelist::index_of<TYPE, T> != -1, "__variant_impl::as() unknown type!");
-            if (typelist::index_of<TYPE, T> == m_type) return r_interpret<T>(m_heap ? m_dptr : m_dstk);
-            else return operator=(T{}), r_interpret<T>(m_heap ? m_dptr : m_dstk);
+            if (typelist::index_of<TYPE, T> == m_type)
+                return r_interpret<T>(heap_mode<T>() ? m_dptr : static_cast<void*>(m_dstk));
+            else
+                return operator=(T{}), r_interpret<T>(heap_mode<T>() ? m_dptr : static_cast<void*>(m_dstk));
         }
 
         /// Like as<T>() with an explicit fallback: on a mismatch _ifnot is stored, and returned
@@ -260,8 +282,10 @@ namespace alx {
         inline T& as(T&& _ifnot) {
             using ORG_T = std::decay_t<T>;
             static_assert(typelist::index_of<TYPE, ORG_T> != -1, "__variant_impl::as(T&&) unknown type!");
-            if (typelist::index_of<TYPE, ORG_T> == m_type) return r_interpret<ORG_T>(m_heap ? m_dptr : m_dstk);
-            else return operator=(std::forward<T>(_ifnot)), r_interpret<ORG_T>(m_heap ? m_dptr : m_dstk);
+            if (typelist::index_of<TYPE, ORG_T> == m_type)
+                return r_interpret<ORG_T>(heap_mode<ORG_T>() ? m_dptr : static_cast<void*>(m_dstk));
+            else
+                return operator=(std::forward<T>(_ifnot)), r_interpret<ORG_T>(heap_mode<ORG_T>() ? m_dptr : static_cast<void*>(m_dstk));
         }
 
         /// True when the stored type is exactly T; false while null
@@ -342,7 +366,9 @@ namespace alx {
          */
         template <typename FROM, typename TO>
         inline TO to_number_impl(const TO& _def) const noexcept {
-            return alx::is_lossless<FROM, TO> ? (TO) r_interpret<FROM>(m_heap ? m_dptr : m_dstk) : _def;
+            return alx::is_lossless<FROM, TO>
+                       ? (TO) r_interpret<FROM>(heap_mode<FROM>() ? static_cast<const void*>(m_dptr) : static_cast<const void*>(m_dstk))
+                       : _def;
         }
 
     protected:
@@ -573,15 +599,42 @@ namespace alx {
         }
 
         /**
+         * \brief Read the value stored under _key without inserting anything, or def_val() when absent
+         *
+         * \return a reference to the stored value or to def_val(), valid until that entry is
+         *         erased, its value replaced, the map is cleared, or the map is destroyed
+         */
+        inline const Type& value(const std::string& _key) const {
+            parent_const_iterator it = parent::find(_key);
+            return it == parent::cend() ? def_val() : r_interpret<Type>(it->second);
+        }
+
+        /**
          * \brief Read the value stored under _key, without inserting anything
          *
-         * \param _default Returned when the key is absent; defaults to the shared static def_val()
+         * \param _default Returned when the key is absent
          * \return a reference to the stored value or to _default, valid until that entry is
          *         erased, its value replaced, the map is cleared, or the map is destroyed
          */
-        inline const Type& value(const std::string& _key, const Type& _default = def_val()) const {
+        inline const Type& value(const std::string& _key, const Type& _default) const {
             parent_const_iterator it = parent::find(_key);
             return it == parent::cend() ? _default : r_interpret<Type>(it->second);
+        }
+
+        /**
+         * \brief The value stored under _key, or nullptr when it is absent
+         *
+         * \return A pointer to the stored value, valid until that entry is erased, its value
+         *         replaced, the map is cleared, or the map is destroyed
+         */
+        inline const Type* peek(const std::string& _key) const {
+            Type* const* slot = parent::peek(_key);
+            return slot ? *slot : nullptr;
+        }
+        /// The value stored under _key, or nullptr when it is absent
+        inline Type* peek(const std::string& _key) {
+            Type* const* slot = parent::peek(_key);
+            return slot ? *slot : nullptr;
         }
 
         /**
@@ -656,15 +709,32 @@ namespace alx {
         /**
          * \brief Read the value as a numeric type T, converting when that loses nothing
          *
-         * The conversion is taken only when is_lossless<stored type, T> holds, so a narrowing
-         * request yields _default instead of a truncated value; so does a non-numeric stored
-         * value.
+         * The exact-type hit stays inline; lossless widening from another numeric type is
+         * separated into to_number_slow() so the hot path stays small enough to inline.
          *
          * \param _default Fallback when the stored value cannot be read as a T
          */
         template <typename T, typename = typename std::enable_if_t<alx::is_number<T>>>
         inline T to(T _default = T()) const {
             if (id<T>() == type()) return __variant_impl::to<T>(_default);
+            return to_number_slow<T>(_default);
+        }
+        /// Exact-type read for every supported type that is not numeric: def_val<T>() on a mismatch
+        template <typename T, typename = typename std::enable_if_t<!alx::is_number<T> && !std::is_same_v<T, variant>>>
+        inline const T& to() const { return __variant_impl::to<T>(); }
+        /// Exact-type read for every supported type that is not numeric: _default on a mismatch
+        template <typename T, typename = typename std::enable_if_t<!alx::is_number<T> && !std::is_same_v<T, variant>>>
+        inline const T& to(const T& _default) const { return __variant_impl::to<T>(_default); }
+        /// Identity, mutable: a variant read as a variant is itself
+        template <typename T, typename = typename std::enable_if_t<std::is_same_v<T, variant>>>
+        inline variant& to() { return *this; }
+        /// Mutable read of the stored value, or _default to write into on a mismatch
+        template <typename T, typename = typename std::enable_if_t<!std::is_same_v<T, variant>>>
+        inline T& to(T& _default) { return __variant_impl::to<T>(_default); }
+
+    private:
+        template <typename T>
+        T to_number_slow(T _default) const {
             switch (type()) {
             case id<char>(): return to_number_impl<char, T>(_default);
             case id<short>(): return to_number_impl<short, T>(_default);
@@ -679,21 +749,14 @@ namespace alx {
             default: return _default;
             }
         }
-        /// Exact-type read for every supported type that is not numeric: _default on a mismatch
-        template <typename T, typename = typename std::enable_if_t<!alx::is_number<T> && !std::is_same_v<T, variant>>>
-        inline const T& to(const T& _default = def_val<T>()) const { return __variant_impl::to<T>(_default); }
-        /// Identity, mutable: a variant read as a variant is itself
-        template <typename T, typename = typename std::enable_if_t<std::is_same_v<T, variant>>>
-        inline variant& to() { return *this; }
-        /// Mutable read of the stored value, or _default to write into on a mismatch
-        template <typename T, typename = typename std::enable_if_t<!std::is_same_v<T, variant>>>
-        inline T& to(T& _default) { return __variant_impl::to<T>(_default); }
 
     public:
         /// True when a std::string is stored
         inline bool is_string() const noexcept { return is<std::string>(); }
+        /// The stored std::string, or def_val<std::string>() when some other type is stored
+        inline const std::string& to_string() const { return to<std::string>(); }
         /// The stored std::string, or _def when some other type is stored
-        inline const std::string& to_string(const std::string& _def = def_val<std::string>()) const { return to<std::string>(_def); }
+        inline const std::string& to_string(const std::string& _def) const { return to<std::string>(_def); }
 
     public:
         /// True when a signed integer (char, short, int or long long) is stored
@@ -759,20 +822,26 @@ namespace alx {
     public:
         /// True when a varmap is stored
         inline bool is_map() const noexcept { return is<varmap>(); }
+        /// The stored varmap, or def_val<varmap>() when another type is stored
+        inline const varmap& to_map() const;
         /// The stored varmap, or _def when another type is stored
-        inline const varmap& to_map(const varmap& _def = def_val<varmap>()) const;
+        inline const varmap& to_map(const varmap& _def) const;
         /// Mutable access requiring a stored varmap; on a mismatch _def comes back to write into
         inline varmap& to_map(varmap& _def);
         /// True when a varvec is stored
         inline bool is_vec() const noexcept { return is<varvec>(); }
+        /// The stored varvec, or def_val<varvec>() when another type is stored
+        inline const varvec& to_vec() const;
         /// The stored varvec, or _def when another type is stored
-        inline const varvec& to_vec(const varvec& _def = def_val<varvec>()) const;
+        inline const varvec& to_vec(const varvec& _def) const;
         /// Mutable access requiring a stored varvec; on a mismatch _def comes back to write into
         inline varvec& to_vec(varvec& _def);
         /// True when a varlst is stored
         inline bool is_lst() const noexcept { return is<varlst>(); }
+        /// The stored varlst, or def_val<varlst>() when another type is stored
+        inline const varlst& to_lst() const;
         /// The stored varlst, or _def when another type is stored
-        inline const varlst& to_lst(const varlst& _def = def_val<varlst>()) const;
+        inline const varlst& to_lst(const varlst& _def) const;
         /// Mutable access requiring a stored varlst; on a mismatch _def comes back to write into
         inline varlst& to_lst(varlst& _def);
 
@@ -783,14 +852,18 @@ namespace alx {
          * A segment is resolved against the variant reached so far: a varmap is read as a string
          * key, a varvec or varlst as a decimal index. A segment that does not resolve -- absent
          * key, non-numeric key into a sequence, index past the end, or a value that is neither
-         * map nor sequence -- ends the walk and yields _def.
+         * map nor sequence -- ends the walk and yields def_val().
          *
          * \param _keys Path segments in order; an empty path yields *this
-         * \param _def  Returned when the path does not resolve
-         * \return the variant the path lands on, or _def. A landed variant is a reference into
+         * \return the variant the path lands on, or def_val(). A landed variant is a reference into
          *         this tree, invalidated by any modification of the containers on the way
          */
-        inline const variant& select(const std::list<std::string>& _keys, const variant& _def = def_val()) const;
+        inline const variant& select(const std::list<std::string>& _keys) const;
+        /// Like select(_keys), returning _def when the path does not resolve
+        inline const variant& select(const std::list<std::string>& _keys, const variant& _def) const;
+
+    private:
+        inline const variant* select_ptr(const std::list<std::string>& _path) const;
     };
 
     /// The ordered map the varmap container is built on; it owns the stored pointers
@@ -871,22 +944,28 @@ namespace alx {
         }
     };
 
+    /// Out-of-line body of variant::to_map() declared above
+    inline const varmap& variant::to_map() const { return to<varmap>(); }
     /// Out-of-line body of variant::to_map(const varmap&) declared above
     inline const varmap& variant::to_map(const varmap& _def) const { return to<varmap>(_def); }
     /// Out-of-line body of variant::to_map(varmap&) declared above
     inline varmap& variant::to_map(varmap& _def) { return to<varmap>(_def); }
+    /// Out-of-line body of variant::to_vec() declared above
+    inline const varvec& variant::to_vec() const { return to<varvec>(); }
     /// Out-of-line body of variant::to_vec(const varvec&) declared above
     inline const varvec& variant::to_vec(const varvec& _def) const { return to<varvec>(_def); }
     /// Out-of-line body of variant::to_vec(varvec&) declared above
     inline varvec& variant::to_vec(varvec& _def) { return to<varvec>(_def); }
+    /// Out-of-line body of variant::to_lst() declared above
+    inline const varlst& variant::to_lst() const { return to<varlst>(); }
     /// Out-of-line body of variant::to_lst(const varlst&) declared above
     inline const varlst& variant::to_lst(const varlst& _def) const { return to<varlst>(_def); }
     /// Out-of-line body of variant::to_lst(varlst&) declared above
     inline varlst& variant::to_lst(varlst& _def) { return to<varlst>(_def); }
 
-    /// Out-of-line body of variant::select() declared above; the contract is on the declaration
-    inline const variant& variant::select(const std::list<std::string>& _path, const variant& _def) const {
-        if (_path.empty()) return *this;
+    /// Shared walk helper for variant::select(); returns nullptr when any segment fails to resolve
+    inline const variant* variant::select_ptr(const std::list<std::string>& _path) const {
+        if (_path.empty()) return this;
 
         auto key_index = [](const std::string& _key, uint_64& _index) -> bool {
             if (_key.empty()) return false;
@@ -902,26 +981,39 @@ namespace alx {
         for (const std::string& key : _path) {
             if (item->is<varmap>()) {
                 const varmap& vmap = item->to<varmap>();
-                if (vmap.contain(key)) item = &vmap.value(key, _def);
-                else return _def;
+                const variant* next = vmap.peek(key);
+                if (!next) return nullptr;
+                item = next;
             } else if (item->is_vec() || item->is_lst()) {
                 uint_64 index{0};
-                if (!key_index(key, index)) return _def;
+                if (!key_index(key, index)) return nullptr;
                 if (item->is_vec()) {
                     const varvec& vvec = item->to_vec();
                     if (index < vvec.size()) item = &vvec[index];
-                    else return _def;
+                    else return nullptr;
                 } else {
                     const varlst& vlst = item->to_lst();
                     if (index < vlst.size()) {
                         auto iter = vlst.begin();
                         while (index--) iter++;
                         item = &*iter;
-                    } else return _def;
+                    } else return nullptr;
                 }
-            } else return _def;
+            } else return nullptr;
         }
-        return *item;
+        return item;
+    }
+
+    /// Out-of-line body of variant::select(_path) declared above; def_val() is touched only on miss
+    inline const variant& variant::select(const std::list<std::string>& _path) const {
+        const variant* item = select_ptr(_path);
+        return item ? *item : def_val();
+    }
+
+    /// Out-of-line body of variant::select(_path, _def) declared above
+    inline const variant& variant::select(const std::list<std::string>& _path, const variant& _def) const {
+        const variant* item = select_ptr(_path);
+        return item ? *item : _def;
     }
 }
 

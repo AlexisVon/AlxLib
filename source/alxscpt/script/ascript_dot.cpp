@@ -186,11 +186,12 @@ namespace alx {
                                            std::string("not a map")};
                 alx::varmap dummy;
                 auto& map = r.parent->to(dummy);
-                std::string key = elem.to<std::string>();
-                if (!map.contain(key))
+                const std::string& key = elem.to<std::string>();
+                variant* slot = map.peek(key);
+                if (!slot)
                     throw script_exception{error_type::KeyError,
                                            std::string("map key not found: " + key)};
-                r.parent = &map[key];
+                r.parent = slot;
                 set_parent_kind(r);
                 return;
             }
@@ -500,12 +501,10 @@ namespace alx {
                     if (!parent->is<varmap>()) return nullptr;
                     alx::varmap dummy;
                     auto& map = parent->to(dummy);
-                    std::string k = key.to<std::string>();
-                    if (!map.contain(k)) {
-                        if (!_readonly) return &map[k];
-                        return nullptr;
-                    }
-                    return &map[k];
+                    const std::string& k = key.to<std::string>();
+                    variant* slot = map.peek(k);
+                    if (slot) return slot;
+                    return _readonly ? nullptr : &map[k];
                 }
 
                 if (key.is<int_64>()) {

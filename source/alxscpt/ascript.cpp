@@ -93,6 +93,7 @@ namespace alx {
                 m_w.mgr = &m_mod;
                 m_w.reset();
                 m_w.state.m_engine = this;
+                m_w.m_extends = &m_extend;
                 m_w.state.m_search_paths = &m_cfg.search_paths;
                 m_w.state.on_cerr = &on_cerr;
             }
@@ -383,11 +384,11 @@ namespace alx {
 
             engine_config m_cfg;
             mod_mng m_mod;
+            // must precede m_w: m_w.m_extends points into m_extend
+            script_map_readmore<std::string, native_func> m_extend;
+            script_map_readmore<std::string, variant> m_define;
             walker m_w;
             varmap m_compiled_vm;
-
-            map_read<std::string, native_func> m_extend;
-            map_read<std::string, variant> m_define;
 
             std::atomic<bool> m_running{false};
 
@@ -474,16 +475,18 @@ namespace alx {
         std::vector<std::string> hook_info::wkfm_data_keys(uint_64 _i) {
             const auto& f = (*static_cast<const walker*>(wkdt)->state.frames)[_i];
             std::vector<std::string> keys;
-            // promoted: the slot array is frozen and the hash holds the live names
+            // promoted: the slot array is released and the map holds the live names
             if (f.var_map.is_promoted()) {
 
                 const auto& hm = f.var_map.get_hash();
                 keys.reserve(hm.size());
-                for (auto& p : hm) keys.push_back(p.first);
+                for (auto& p : hm)
+                    if (!scope_frame::is_root_tag(p.second)) keys.push_back(p.first);
             } else {
                 const auto& sa = f.var_map.get_slot();
                 for (uint_64 i = 0; i < sa.size; i++)
-                    if (sa.val[i] != uint_64_npos) keys.push_back(sa.key[i]);
+                    if (sa.val[i] != uint_64_npos && !scope_frame::is_root_tag(sa.val[i]))
+                        keys.push_back(sa.key[i]);
             }
             return keys;
         }
@@ -491,7 +494,7 @@ namespace alx {
         const variant* hook_info::wkfm_data_cptr(uint_64 _i, const char* _key) const {
             const auto& f = (*static_cast<const walker*>(wkdt)->state.frames)[_i];
             uint_64 idx = f.var_map.get(_key);
-            if (idx == uint_64_npos) return nullptr;
+            if (idx == uint_64_npos || scope_frame::is_root_tag(idx)) return nullptr;
             return &f.ent->m_store.m_data[idx];
         }
 

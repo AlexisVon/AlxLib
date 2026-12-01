@@ -1,6 +1,7 @@
 /*****************************************************************/ /**
  * \file   gt_amap.cpp
- * \brief  map_btree / map_hash / map_read: functionality, std differential tests, conver
+ * \brief  map_btree / map_hash / map_read / map_std / map_ustd: functionality, std
+ *         differential tests, conver
  *
  * \author alexis
  *
@@ -13,7 +14,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstdlib>
 #include <map>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -25,6 +29,8 @@ namespace {
     using Tree = map_btree<std::string, int>;
     using Hash = map_hash<std::string, int>;
     using Read = map_read<std::string, int>;
+    using Ustd = map_ustd<std::string, int>;
+    using Smap = map_std<std::string, int>;
     using Flat = std::unordered_map<std::string, int>;
     using Ordered = std::map<std::string, int>;
 
@@ -37,6 +43,42 @@ namespace {
         ~owned() { --live; }
     };
     int owned::live = 0;
+
+    struct throwing_copy {
+        static int live;
+        int value;
+
+        throwing_copy() : value(0) { ++live; }
+        explicit throwing_copy(int _v) : value(_v) { ++live; }
+        throwing_copy(const throwing_copy& _o) : value(_o.value) {
+            if (_o.value < 0) throw 42;
+            ++live;
+        }
+        throwing_copy(throwing_copy&& _o) noexcept : value(_o.value) { ++live; }
+        throwing_copy& operator=(const throwing_copy& _o) {
+            value = _o.value;
+            return *this;
+        }
+        throwing_copy& operator=(throwing_copy&& _o) noexcept {
+            value = _o.value;
+            return *this;
+        }
+        ~throwing_copy() { --live; }
+    };
+    int throwing_copy::live = 0;
+
+    struct throwing_pointee {
+        static int live;
+        int value;
+
+        explicit throwing_pointee(int _v) : value(_v) { ++live; }
+        throwing_pointee(const throwing_pointee& _o) : value(_o.value) {
+            if (_o.value < 0) throw 43;
+            ++live;
+        }
+        ~throwing_pointee() { --live; }
+    };
+    int throwing_pointee::live = 0;
 
     std::string key_of(int _i) { return "k" + std::to_string(_i); }
 
@@ -1285,11 +1327,11 @@ TEST(gt_amap, ReadEraseReturnsSuccessor) {
 }
 
 TEST(gt_amap, ReadEraseDuringScan) {
-    // Homes 13/14/15/13 put key 29 past the table end; erasing 13 used to shift it into the
-    // freed slot, so a forward scan met it twice
+    // Keys 13/14/15 home to 5/6/7 and 29 back to 5, so its probe wraps past the table end;
+    // erasing 13 used to shift it into the freed slot, so a forward scan met it twice
     using Id = map_read<int, int, false, id_hash>;
     Id map;
-    map.reserve(4); // capacity 16
+    map.reserve(4); // capacity 8
     map.insert(13, 1);
     map.insert(14, 2);
     map.insert(15, 3);
@@ -1694,4 +1736,605 @@ TEST(gt_amap, ReadStressChurn) {
         if (0 == step % 4099) ASSERT_EQ(map.size(), ref.size());
     }
     ASSERT_EQ(conver<Flat>(map), ref);
+}
+
+namespace {
+    // The same body must compile and answer the same for every backend: this is the family gate
+    template <typename MapT>
+    void check_family_contract() {
+        typedef typename MapT::key_type key_t;
+        typedef typename MapT::mapped_type value_t;
+        typedef typename MapT::value_type entry_t;
+        typedef typename MapT::iterator iterator_t;
+
+        const key_t ka("alpha");
+        const key_t kb("beta");
+        const key_t kc("gamma");
+        const key_t kd("delta");
+        const key_t kx("missing");
+        const value_t va(1);
+        const value_t vb(2);
+
+        MapT m;
+        ASSERT_TRUE(m.empty());
+        ASSERT_EQ(size_t(0), m.size());
+        ASSERT_TRUE(m.cannot_contain(kx)); // empty: certainly absent
+        m.reserve(8);
+
+        m.insert(ka, va);
+        ASSERT_EQ(va, m.value(ka));
+        ASSERT_FALSE(m.cannot_contain(ka)); // present: never "certainly absent"
+        m.insert(ka, vb); // insert overwrites a known key
+        ASSERT_EQ(vb, m.value(ka));
+
+        m[kb] = va;
+        ASSERT_EQ(va, m.value(kb));
+
+        ASSERT_NE(m.end(), m.find(ka));
+        ASSERT_TRUE(m.contains(kb));
+        ASSERT_EQ(size_t(1), m.count(kb));
+        ASSERT_FALSE(m.contains(kx));
+
+        ASSERT_EQ(nullptr, m.peek(kx));
+        value_t* pv = m.peek(kb);
+        ASSERT_NE(nullptr, pv);
+        *pv = vb;
+        ASSERT_EQ(vb, m.value(kb));
+
+        ASSERT_EQ(value_t(), m.value(kx));
+
+        std::pair<iterator_t, bool> r = m.try_emplace(ka, value_t(9));
+        ASSERT_FALSE(r.second); // try_emplace keeps a known key untouched
+        ASSERT_EQ(vb, r.first->second);
+        r = m.try_emplace(kc, value_t(3));
+        ASSERT_TRUE(r.second);
+        ASSERT_EQ(value_t(3), m.value(kc));
+
+        iterator_t eit = m.emplace(kc, value_t(4));
+        ASSERT_EQ(value_t(4), eit->second); // emplace overwrites a known key
+
+        entry_t entry(kd, value_t(5));
+        m.insert(entry);
+        ASSERT_EQ(value_t(5), m.value(kd));
+
+        size_t visited = 0;
+        for (iterator_t it = m.begin(); it != m.end(); ++it) ++visited;
+        ASSERT_EQ(m.size(), visited);
+
+        const MapT& cm = m;
+        size_t cvisited = 0;
+        for (typename MapT::const_iterator it = cm.cbegin(); it != cm.cend(); ++it) ++cvisited;
+        ASSERT_EQ(m.size(), cvisited);
+
+        MapT copy(m);
+        ASSERT_EQ(m.size(), copy.size());
+        MapT swapped;
+        swapped.swap(copy);
+        ASSERT_EQ(m.size(), swapped.size());
+        MapT moved(std::move(swapped));
+        ASSERT_EQ(m.size(), moved.size());
+
+        iterator_t del = m.find(ka);
+        ASSERT_NE(m.end(), del);
+        m.erase(del);
+        ASSERT_FALSE(m.contains(ka));
+        ASSERT_EQ(size_t(1), m.erase(kb));
+        ASSERT_EQ(size_t(0), m.erase(kb));
+
+        ASSERT_EQ(value_t(4), m.take(kc));
+        ASSERT_FALSE(m.contains(kc));
+        ASSERT_EQ(value_t(), m.take(kc));
+
+        m[kd] = value_t(6);
+        ASSERT_EQ(value_t(6), m.value(kd));
+        m.clear();
+        ASSERT_TRUE(m.empty());
+    }
+
+    template <typename MapT>
+    void check_reserve() {
+        MapT m;
+        m.reserve(64);
+        for (int i = 0; i < 32; ++i) m.emplace("k" + std::to_string(i), i);
+        ASSERT_EQ(size_t(32), m.size());
+        for (int i = 0; i < 32; ++i) ASSERT_EQ(i, m.value("k" + std::to_string(i)));
+    }
+
+    template <typename MapT, typename BaseT>
+    void check_base_round_trip() {
+        MapT m;
+        m.insert(std::string("x"), 1);
+        BaseT out = m.base();
+        ASSERT_EQ(1, out.at("x"));
+
+        out["y"] = 2;
+        m.base() = std::move(out);
+        ASSERT_EQ(2, m.value("y"));
+        ASSERT_EQ(1, m.value("x"));
+        ASSERT_EQ(size_t(2), m.size());
+
+        BaseT moved = std::move(m.base());
+        ASSERT_EQ(size_t(2), moved.size());
+        m.clear();
+        ASSERT_TRUE(m.empty());
+    }
+
+    template <typename MapT>
+    void check_initializer_list() {
+        MapT m = {{"a", 1}, {"b", 2}};
+        ASSERT_EQ(size_t(2), m.size());
+        ASSERT_EQ(1, m.value("a"));
+        ASSERT_EQ(2, m.value("b"));
+
+        MapT dup = {{"a", 1}, {"a", 2}}; // a later duplicate overwrites the earlier one
+        ASSERT_EQ(size_t(1), dup.size());
+        ASSERT_EQ(2, dup.value("a"));
+    }
+
+    template <typename MapT>
+    void check_copy_move_swap() {
+        MapT a;
+        a.insert(std::string("k"), 3);
+        MapT b(a);
+        ASSERT_EQ(3, b.value("k"));
+
+        MapT c;
+        c.swap(b);
+        ASSERT_EQ(3, c.value("k"));
+        ASSERT_TRUE(b.empty());
+
+        MapT d(std::move(c));
+        ASSERT_EQ(3, d.value("k"));
+    }
+
+    template <typename T>
+    class has_base {
+        template <typename U>
+        static auto test(int) -> decltype(std::declval<U&>().base(), std::true_type());
+        template <typename U>
+        static std::false_type test(...);
+
+    public:
+        static const bool value = decltype(test<T>(0))::value;
+    };
+
+    // An explicit template argument must not flip base() on an owning adapter
+    template <typename T>
+    class has_base_knob {
+        template <typename U>
+        static auto test(int) -> decltype(std::declval<U&>().template base<false>(), std::true_type());
+        template <typename U>
+        static std::false_type test(...);
+
+    public:
+        static const bool value = decltype(test<T>(0))::value;
+    };
+
+    template <typename MapT>
+    void check_owning_pointer_values() {
+        MapT m;
+
+        owned* a = new owned(1);
+        m.insert(std::string("a"), a); // lvalue -> clone
+        ASSERT_EQ(2, owned::live);
+        delete a;
+        ASSERT_EQ(1, owned::live);
+        ASSERT_EQ(1, m.value("a")->value);
+
+        owned* b = new owned(2);
+        m.insert(std::string("a"), b); // overwrite clones b and deletes the old clone
+        ASSERT_EQ(2, owned::live);
+        delete b;
+        ASSERT_EQ(1, owned::live);
+        ASSERT_EQ(2, m.value("a")->value);
+
+        owned* adopted = new owned(3);
+        m.insert(std::string("b"), static_cast<owned*&&>(adopted)); // rvalue -> adopt, source null
+        ASSERT_EQ(2, owned::live);
+        ASSERT_EQ(nullptr, adopted);
+
+        m.insert(std::string("c"), static_cast<owned*>(nullptr)); // a null pointer stays null
+        ASSERT_EQ(2, owned::live);
+        ASSERT_EQ(nullptr, m.value("c"));
+        ASSERT_EQ(size_t(1), m.erase("c"));
+        ASSERT_EQ(2, owned::live);
+
+        MapT n(m); // copy clones every pointee
+        ASSERT_EQ(4, owned::live);
+
+        owned* taken = n.take(std::string("a")); // take hands the pointee over
+        ASSERT_EQ(4, owned::live);
+        ASSERT_EQ(2, taken->value);
+        delete taken;
+        ASSERT_EQ(3, owned::live);
+
+        ASSERT_EQ(size_t(1), n.erase("b")); // erase deletes
+        ASSERT_EQ(2, owned::live);
+
+        MapT o(std::move(m)); // move transfers without cloning or deleting
+        ASSERT_EQ(2, owned::live);
+        ASSERT_EQ(2, o.value("a")->value);
+        m = MapT();
+        ASSERT_EQ(2, owned::live);
+
+        o = MapT();
+        ASSERT_EQ(0, owned::live);
+    }
+
+    template <typename MapT>
+    void check_owning_adoption_and_clear() {
+        {
+            MapT m;
+
+            owned* adopted = new owned(1);
+            m.emplace(std::string("e"), adopted); // emplace adopts
+            ASSERT_EQ(1, owned::live);
+            ASSERT_EQ(1, m.value("e")->value);
+
+            owned* untouched = new owned(2);
+            std::pair<typename MapT::iterator, bool> r = m.try_emplace(std::string("e"), untouched);
+            ASSERT_FALSE(r.second); // hit: the argument stays the caller's
+            ASSERT_EQ(2, owned::live);
+            ASSERT_EQ(2, untouched->value);
+            delete untouched;
+            ASSERT_EQ(1, owned::live);
+
+            ASSERT_EQ(size_t(1), m.erase(std::string("e")));
+            ASSERT_EQ(0, owned::live);
+
+            m.emplace(std::string("a"), new owned(3));
+            m.emplace(std::string("b"), new owned(4));
+            ASSERT_EQ(2, owned::live);
+            m.clear(); // clear deletes every pointee
+            ASSERT_EQ(0, owned::live);
+
+            m.emplace(std::string("a"), new owned(5));
+            MapT other;
+            other.emplace(std::string("b"), new owned(6));
+            m = other; // non-empty copy assignment releases the old pointee and clones the source
+            ASSERT_EQ(2, owned::live);
+            ASSERT_EQ(6, m.value("b")->value);
+
+            MapT scanned;
+            scanned.emplace(std::string("x"), new owned(7));
+            typename MapT::iterator it = scanned.find(std::string("x"));
+            ASSERT_NE(scanned.end(), it);
+            scanned.erase(it); // erase(iterator) deletes
+            ASSERT_EQ(2, owned::live);
+        }
+        ASSERT_EQ(0, owned::live);
+    }
+
+    template <typename MapT>
+    void check_owning_initializer_list_throw() {
+        throwing_pointee* a = new throwing_pointee(1);
+        throwing_pointee* b = new throwing_pointee(-1);
+        bool threw = false;
+        try {
+            MapT m = {{"a", a}, {"b", b}};
+        } catch (int) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+        ASSERT_EQ(2, throwing_pointee::live); // the clone of a was released; a and b stay the caller's
+        delete a;
+        delete b;
+        ASSERT_EQ(0, throwing_pointee::live);
+    }
+}
+
+TEST(gt_amap, FamilyContractAcrossBackends) {
+    check_family_contract<Tree>();
+    check_family_contract<Hash>();
+    check_family_contract<Read>();
+    check_family_contract<Ustd>();
+    check_family_contract<Smap>();
+}
+
+TEST(gt_amap, ReserveOnEveryMap) {
+    check_reserve<Tree>();
+    check_reserve<Hash>();
+    check_reserve<Read>();
+    check_reserve<Ustd>();
+    check_reserve<Smap>();
+}
+
+TEST(gt_amap, AdapterBaseRoundTrip) {
+    check_base_round_trip<Ustd, std::unordered_map<std::string, int>>();
+    check_base_round_trip<Smap, std::map<std::string, int>>();
+}
+
+TEST(gt_amap, InitializerListConstruct) {
+    check_initializer_list<Tree>();
+    check_initializer_list<Hash>();
+    check_initializer_list<Read>();
+    check_initializer_list<Ustd>();
+    check_initializer_list<Smap>();
+}
+
+TEST(gt_amap, HashInitializerListThrowDoesNotLeak) {
+    bool threw = false;
+    try {
+        map_hash<std::string, throwing_copy> m = {{"a", throwing_copy(1)}, {"b", throwing_copy(-1)}};
+    } catch (int) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+    ASSERT_EQ(0, throwing_copy::live);
+}
+
+TEST(gt_amap, AdapterCopyMoveSwap) {
+    check_copy_move_swap<Ustd>();
+    check_copy_move_swap<Smap>();
+}
+
+TEST(gt_amap, AdapterOwningPointers) {
+    check_owning_pointer_values<map_ustd<std::string, owned*, true>>();
+    check_owning_pointer_values<map_std<std::string, owned*, true>>();
+    check_owning_adoption_and_clear<map_ustd<std::string, owned*, true>>();
+    check_owning_adoption_and_clear<map_std<std::string, owned*, true>>();
+    check_owning_initializer_list_throw<map_ustd<std::string, throwing_pointee*, true>>();
+    check_owning_initializer_list_throw<map_std<std::string, throwing_pointee*, true>>();
+}
+
+TEST(gt_amap, AdapterBaseOnlyWhenNonOwning) {
+    static_assert(has_base<Ustd>::value, "a non-owning adapter offers base()");
+    static_assert(has_base<Smap>::value, "a non-owning adapter offers base()");
+    static_assert(!has_base<map_ustd<std::string, owned*, true>>::value, "an owning adapter hides base()");
+    static_assert(!has_base<map_std<std::string, owned*, true>>::value, "an owning adapter hides base()");
+    static_assert(has_base_knob<Ustd>::value, "the knob is not needed on a non-owning adapter");
+    static_assert(!has_base_knob<map_ustd<std::string, owned*, true>>::value, "the knob cannot enable base() on an owning adapter");
+    static_assert(!has_base_knob<map_std<std::string, owned*, true>>::value, "the knob cannot enable base() on an owning adapter");
+}
+
+TEST(gt_amap, AdapterConverRefusesOwning) {
+    static_assert(!amap_std_detail::conver_plain<map_ustd<std::string, owned*, true>, Flat>::value, "an owning adapter target is refused");
+    static_assert(!amap_std_detail::conver_plain<Ustd, map_ustd<std::string, owned*, true>>::value, "an owning adapter source is refused");
+    static_assert(!amap_std_detail::conver_plain<map_std<std::string, owned*, true>, Flat>::value, "an owning adapter target is refused");
+    static_assert(!amap_std_detail::conver_plain<Smap, map_std<std::string, owned*, true>>::value, "an owning adapter source is refused");
+    static_assert(amap_std_detail::conver_plain<Ustd, Flat>::value, "a plain adapter converts");
+}
+
+namespace {
+    struct throwing_text {
+        static bool armed;
+        std::string text;
+
+        throwing_text() = default;
+        throwing_text(const char* _s) : text(_s) {}
+        throwing_text(const throwing_text& _o) : text(_o.text) {
+            if (armed) throw 55;
+        }
+        throwing_text(throwing_text&& _o) noexcept : text(std::move(_o.text)) {}
+        throwing_text& operator=(const throwing_text& _o) {
+            text = _o.text;
+            return *this;
+        }
+        throwing_text& operator=(throwing_text&& _o) noexcept {
+            text = std::move(_o.text);
+            return *this;
+        }
+
+        const char* data() const { return text.data(); }
+        std::size_t size() const { return text.size(); }
+    };
+    bool throwing_text::armed = false;
+
+    bool operator==(const throwing_text& _a, const throwing_text& _b) { return _a.text == _b.text; }
+    bool operator<(const throwing_text& _a, const throwing_text& _b) { return _a.text < _b.text; }
+
+    template <typename MapT>
+    void check_insert_copy_throw() {
+        typedef typename MapT::key_type key_t;
+        {
+            MapT empty; // an empty map stays empty when the first insert throws
+            const key_t ka("b");
+            owned* p = new owned(7);
+            throwing_text::armed = true;
+            bool threw = false;
+            try {
+                empty.insert(ka, p); // the clone is released; p is still the caller's
+            } catch (int) {
+                threw = true;
+            }
+            throwing_text::armed = false;
+            ASSERT_TRUE(threw);
+            ASSERT_TRUE(empty.empty());
+            ASSERT_EQ(1, owned::live);
+            delete p;
+            ASSERT_EQ(0, owned::live);
+
+            empty.insert(ka, new owned(8)); // and the empty map is usable
+            ASSERT_EQ(1, owned::live);
+            ASSERT_EQ(8, empty.value(ka)->value);
+        }
+        ASSERT_EQ(0, owned::live);
+
+        {
+            MapT m;
+
+            const key_t ka("b");
+            const key_t kb("d");
+            m.insert(ka, new owned(1));
+            m.insert(kb, new owned(2));
+            ASSERT_EQ(2, owned::live);
+
+            const key_t kc("c"); // sorts between ka and kb, so the btree shift is exercised
+            owned* p = new owned(3);
+            throwing_text::armed = true;
+            bool threw = false;
+            try {
+                m.insert(kc, p); // clone p, then the key copy throws
+            } catch (int) {
+                threw = true;
+            }
+            throwing_text::armed = false;
+            ASSERT_TRUE(threw);
+            ASSERT_EQ(3, owned::live); // the clone was released; p is still the caller's
+            delete p;
+            ASSERT_EQ(2, owned::live);
+
+            ASSERT_EQ(size_t(2), m.size()); // the map is unchanged
+            owned* va = m.value(ka);
+            ASSERT_NE(nullptr, va);
+            ASSERT_EQ(1, va->value);
+            owned* vb = m.value(kb);
+            ASSERT_NE(nullptr, vb);
+            ASSERT_EQ(2, vb->value);
+
+            owned* q = new owned(5);
+            const typename MapT::value_type entry(kc, q);
+            throwing_text::armed = true;
+            bool threw_entry = false;
+            try {
+                m.insert(entry); // the entry form clones q, then the key copy throws
+            } catch (int) {
+                threw_entry = true;
+            }
+            throwing_text::armed = false;
+            ASSERT_TRUE(threw_entry);
+            ASSERT_EQ(3, owned::live); // the clone was released; q is still the caller's
+            delete q;
+            ASSERT_EQ(2, owned::live);
+            ASSERT_EQ(size_t(2), m.size());
+
+            m.insert(kc, new owned(4)); // and still works
+            ASSERT_EQ(3, owned::live);
+            ASSERT_EQ(4, m.value(kc)->value);
+        }
+        ASSERT_EQ(0, owned::live);
+    }
+}
+
+namespace std {
+    template <>
+    struct hash<throwing_text> {
+        size_t operator()(const throwing_text& _v) const { return hash<std::string>()(_v.text); }
+    };
+}
+
+TEST(gt_amap, InsertCopyThrowKeepsMapIntact) {
+    check_insert_copy_throw<map_btree<throwing_text, owned*, true>>();
+    check_insert_copy_throw<map_hash<throwing_text, owned*, true>>();
+    check_insert_copy_throw<map_read<throwing_text, owned*, true>>();
+    check_insert_copy_throw<map_std<throwing_text, owned*, true>>();
+    check_insert_copy_throw<map_ustd<throwing_text, owned*, true>>();
+}
+
+namespace {
+    size_t allocations_until_failure = SIZE_MAX; // SIZE_MAX disarms; 0 fails the next allocation, a positive count lets that many through
+
+    void* test_allocate(std::size_t _n) {
+        if (0 == allocations_until_failure) {
+            allocations_until_failure = SIZE_MAX;
+            throw std::bad_alloc();
+        }
+        if (SIZE_MAX != allocations_until_failure) --allocations_until_failure;
+        void* p = std::malloc(_n ? _n : 1);
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+}
+
+// Inject allocation failures to reach the split paths; the scalar new/delete family goes through malloc/free,
+// so a nothrow new and its delete stay a matched pair under a sanitizer
+void* operator new(std::size_t _n) { return test_allocate(_n); }
+void* operator new[](std::size_t _n) { return test_allocate(_n); }
+void* operator new(std::size_t _n, const std::nothrow_t&) noexcept {
+    try {
+        return test_allocate(_n);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t _n, const std::nothrow_t&) noexcept {
+    try {
+        return test_allocate(_n);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void operator delete(void* _p) noexcept { std::free(_p); }
+void operator delete[](void* _p) noexcept { std::free(_p); }
+void operator delete(void* _p, std::size_t) noexcept { std::free(_p); }
+void operator delete[](void* _p, std::size_t) noexcept { std::free(_p); }
+void operator delete(void* _p, const std::nothrow_t&) noexcept { std::free(_p); }
+void operator delete[](void* _p, const std::nothrow_t&) noexcept { std::free(_p); }
+
+TEST(gt_amap, BtreeSplitAllocFailureKeepsMapIntact) {
+    map_btree<uint_64, uint_64> m;
+    for (uint_64 k = 0; k < 30; ++k) m.insert(k, k);
+
+    bool threw = false;
+    uint_64 failed_key = 0;
+    for (uint_64 k = 30; k < 400 && !threw; ++k) {
+        allocations_until_failure = 0; // the reservation's first node fails
+        try {
+            m.insert(k, k);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+            failed_key = k;
+        }
+        allocations_until_failure = SIZE_MAX;
+    }
+    ASSERT_TRUE(threw); // a split could not reserve its nodes
+    ASSERT_EQ(size_t(failed_key), m.size()); // the tree is intact, not cleared
+    ASSERT_FALSE(m.contains(failed_key));
+    for (uint_64 k = 0; k < failed_key; ++k) ASSERT_EQ(k, m.value(k));
+
+    m.insert(failed_key, failed_key); // the retry succeeds
+    ASSERT_EQ(uint_64(failed_key), m.value(failed_key));
+    ASSERT_EQ(size_t(failed_key) + 1, m.size());
+}
+
+TEST(gt_amap, BtreeRootSplitReservationFailureKeepsMapIntact) {
+    bool threw = false;
+    for (uint_64 k = 1; k < 64 && !threw; ++k) {
+        map_btree<uint_64, uint_64> m;
+        for (uint_64 j = 0; j < k; ++j) m.insert(j, j); // k <= CAPACITY keeps the root a single leaf
+
+        allocations_until_failure = 1; // the right sibling gets through, the fresh root fails
+        try {
+            m.insert(k, k);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        allocations_until_failure = SIZE_MAX;
+
+        if (threw) {
+            ASSERT_EQ(size_t(k), m.size()); // the partial reservation was released, every entry survives
+            ASSERT_FALSE(m.contains(k));
+            m.insert(k, k);
+            ASSERT_EQ(size_t(k) + 1, m.size());
+        }
+    }
+    ASSERT_TRUE(threw); // the root leaf overflowed once it stood at CAPACITY
+}
+
+TEST(gt_amap, BtreePartialReservationFailureKeepsMapIntact) {
+    map_btree<std::string, uint_64> m;
+    for (uint_64 k = 0; k < 20; ++k) m.insert(std::string(64, 'k') + std::to_string(k), k);
+
+    bool threw = false;
+    std::string failed_key;
+    size_t size_before = 0;
+    for (uint_64 k = 20; k < 600 && !threw; ++k) {
+        std::string key = std::string(64, 'k') + std::to_string(k);
+        size_before = m.size();
+        allocations_until_failure = 1; // one reserved node gets through, then the next allocation fails
+        try {
+            m.insert(key, k);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+            failed_key = key;
+        }
+        allocations_until_failure = SIZE_MAX;
+    }
+    ASSERT_TRUE(threw);
+    ASSERT_EQ(size_before, m.size()); // every entry survives
+    ASSERT_FALSE(m.contains(failed_key));
+
+    m.insert(failed_key, uint_64(999)); // and the retry succeeds
+    ASSERT_EQ(uint_64(999), m.value(failed_key));
+    ASSERT_EQ(size_before + 1, m.size());
 }

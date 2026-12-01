@@ -355,6 +355,7 @@ namespace alx {
             sub.state.root_entity = &fly->m_root;
 
             sub.state.m_engine = _w->state.m_engine;
+            sub.m_extends = _w->m_extends;
             sub.state.m_search_paths = _w->state.m_search_paths;
             sub.state.m_cfg = _w->state.m_cfg;
             sub.state.on_cerr = _w->state.on_cerr;

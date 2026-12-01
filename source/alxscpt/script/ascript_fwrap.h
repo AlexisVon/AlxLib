@@ -60,8 +60,8 @@ namespace alx {
         // A native call: the full interface
         class fwrap_native : public fwrap_common_impl {
         public:
-            // _ret is null when the call site drops the value
-            fwrap_native(std::vector<variant*>&& _args, variant* _ret,
+            // _args is a non-owning view backed by the call site; _ret is null when the call site drops the value
+            fwrap_native(variant* const* _args, size_t _argc, variant* _ret,
                          data_store* _store, walker* _ws);
 
             size_t size() const override;
@@ -81,7 +81,8 @@ namespace alx {
             link_area* m_area = nullptr;
 
         private:
-            std::vector<variant*> m_args;
+            variant* const* m_args;
+            size_t m_argc;
             variant* m_ret;
         };
 

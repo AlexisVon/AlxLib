@@ -1,7 +1,6 @@
 (function () {
     'use strict';
 
-    const MAX_UPLOAD = 64 * 1024 * 1024;
     const PANE_TEXT_MAX = 64 * 1024;
     const VIEWER_TEXT_MAX = 1024 * 1024;
     const IMAGE_PREVIEW_MAX = 16 * 1024 * 1024;
@@ -1078,11 +1077,6 @@
     }
 
     async function uploadFile(file, dir) {
-        if (file.size > MAX_UPLOAD) {
-            UI.toast(I18N.t('toast.too_large', { name: file.name, size: UI.formatSize(MAX_UPLOAD) }), 'error');
-            return;
-        }
-
         const controller = new AbortController();
         const item = UI.addDockItem(file.name, 'up');
         item.onCancel(function () { controller.abort(); });

@@ -1,7 +1,7 @@
 /*****************************************************************/ /**
  * \file   amap.h
- * \brief  Ordered B-tree map, two-zone hash map and read-optimized sparse hash map:
- *         map_btree / map_hash / map_read
+ * \brief  Ordered B-tree map, two-zone hash map, read-optimized sparse hash map and
+ *         std-backed adapters: map_btree / map_hash / map_read / map_std / map_ustd
  *
  * \author alexis
  *
@@ -16,7 +16,10 @@
 #include "ahash.h"
 
 #include <cstddef>
+#include <initializer_list>
+#include <map>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 #if defined(_MSC_VER)
@@ -29,11 +32,36 @@
 
 namespace alx {
 
+    /*
+     * Map family contract. The five containers below are interchangeable in a role: same
+     * surface and semantics, different storage, speed and memory.
+     *
+     * Surface: size, empty, clear, reserve, swap, find, contains, count, cannot_contain, value,
+     * peek, insert, emplace, try_emplace, operator[], erase(key), erase(iterator), take,
+     * begin / end / cbegin / cend, copy, move, and construction from an initializer_list.
+     *
+     * Semantics: insert and emplace overwrite a known key and answer an iterator; try_emplace
+     * keeps the first value and leaves its arguments untouched on a hit; erase(key) answers 0/1;
+     * erase(iterator) answers the successor; take removes without releasing its value (Value()
+     * when absent); value(key, default) never inserts (the default is a shared static); peek
+     * answers a pointer or nullptr; cannot_contain answers true only when the key is certainly
+     * absent -- false never proves presence (exact on the ordered and std-backed maps,
+     * structural on the two hash maps); reserve is a capacity hint, a no-op on map_btree and
+     * map_std. Iteration order is contractual only for map_btree (key order). Any insert or
+     * erase may invalidate iterators and references; overwriting a known key leaves them in
+     * place. A throwing insert releases what it allocated and leaves the map's entries
+     * unchanged: map_btree reserves the nodes its split chain will consume before placing an
+     * entry, and a throw rolls the slot shift back (Key and Value moves must not throw).
+     * Never modify a key through an iterator. IsOwnPtr exists on every map; Hash only on the
+     * native maps; base() exists only on a non-owning std-backed adapter. No container
+     * synchronizes internally.
+     */
+
     /**
      * \brief Ordered map on a high-fanout B-tree
      *
      * A subset of the std::map interface, not a drop-in replacement. insert() gives
-     * insert_or_assign semantics: an existing key is overwritten and an insert never fails.
+     * insert_or_assign semantics: an existing key is overwritten and an insert never rejects a key.
      * value_type keeps the key non-const, and the caller must not modify it once inserted.
      * Inserting a new entry or erasing shifts entries inside a node and moves them between
      * nodes on a split or merge, invalidating iterators and any reference or pointer into an
@@ -72,6 +100,8 @@ namespace alx {
         static constexpr size_t CAPACITY = NODE_FIT < 4 ? 4 : NODE_FIT;
         /// Entries a non-root node keeps at least, so a merge never overflows
         static constexpr uint_16 MIN = (uint_16) (CAPACITY / 2);
+        /// Split-chain spares: one per level plus a fresh root; the narrowest node has 3 children, so 2^64 entries stay under 42 levels
+        static constexpr uint_16 SPLIT_MAX = 64;
 
         struct node {
             node* parent;
@@ -178,6 +208,15 @@ namespace alx {
     public:
         /// Construct an empty map
         map_btree() noexcept = default;
+        /// Construct from entries; a later duplicate overwrites the earlier one
+        map_btree(std::initializer_list<value_type> _l) {
+            try {
+                for (const value_type& v : _l) insert(v);
+            } catch (...) {
+                clear();
+                throw;
+            }
+        }
         /// Copy; the sorted entries are appended in one pass, O(n)
         map_btree(const map_btree& _v) {
             try {
@@ -233,6 +272,8 @@ namespace alx {
             std::swap(m_root, _v.m_root);
             std::swap(m_size, _v.m_size);
         }
+        /// No-op: the ordered storage has no capacity to reserve
+        void reserve(size_type) {}
 
     public:
         /// Look up _key, yielding end() when it is absent
@@ -249,6 +290,8 @@ namespace alx {
         }
         /// True when _key is present
         bool contains(const Key& _key) const { return find(_key) != cend(); }
+        /// True only when _key is certainly absent; false means only that absence was not proven
+        bool cannot_contain(const Key& _key) const { return find(_key) == cend(); }
         /// 1 when _key is present, 0 otherwise
         size_type count(const Key& _key) const { return find(_key) == cend() ? 0 : 1; }
         /// The value stored under _key, or the shared default when it is absent; nothing is inserted
@@ -277,8 +320,10 @@ namespace alx {
         /// Insert a copy of _val under _key; an owning map clones the pointee
         iterator insert(const Key& _key, const Value& _val) {
             return insert_impl(
-                       _key, [&](Value& _slot) { Value fresh = copy_value(_val); drop_value(_slot); _slot = fresh; },
-                       [&](value_type& _slot) { _slot = value_type(_key, copy_value(_val)); })
+                       _key, [&](Value& _slot) { Value fresh = copy_value(_val); drop_value(_slot); _slot = std::move(fresh); },
+                       [&](value_type& _slot) {
+                           place_copy(_slot, _key, _val, std::integral_constant<bool, IsOwnPtr>());
+                       })
                 .first;
         }
         /// Insert by moving the value under a copied key; the source value is left null
@@ -298,8 +343,10 @@ namespace alx {
         /// Insert a copy of an entry; an owning map clones the pointee
         iterator insert(const value_type& _v) {
             return insert_impl(
-                       _v.first, [&](Value& _slot) { Value fresh = copy_value(_v.second); drop_value(_slot); _slot = fresh; },
-                       [&](value_type& _slot) { _slot = value_type(_v.first, copy_value(_v.second)); })
+                       _v.first, [&](Value& _slot) { Value fresh = copy_value(_v.second); drop_value(_slot); _slot = std::move(fresh); },
+                       [&](value_type& _slot) {
+                           place_copy(_slot, _v.first, _v.second, std::integral_constant<bool, IsOwnPtr>());
+                       })
                 .first;
         }
         /// Insert by moving an entry; the source pointer is left null (do not move an entry out of a map)
@@ -494,7 +541,13 @@ namespace alx {
         std::pair<iterator, bool> insert_impl(const Key& _key, Assign _assign, Place _place) {
             if (!m_root) {
                 m_root = new node(nullptr, true);
-                _place(m_root->e[0]);
+                try {
+                    _place(m_root->e[0]);
+                } catch (...) {
+                    delete m_root;
+                    m_root = nullptr;
+                    throw;
+                }
                 m_root->n = 1;
                 ++m_size;
                 return {iterator(m_root, 0), true};
@@ -512,18 +565,29 @@ namespace alx {
                 c = c->child[i];
             }
 
+            node* spare[SPLIT_MAX];
+            const uint_16 need = reserve_splits(c, spare);
+
             for (uint_16 k = c->n; k > i; --k) c->e[k] = std::move(c->e[k - 1]);
-            _place(c->e[i]);
+            try {
+                _place(c->e[i]);
+            } catch (...) {
+                for (uint_16 k = i; k < c->n; ++k) c->e[k] = std::move(c->e[k + 1]);
+                release_splits(spare, need);
+                throw;
+            }
             ++c->n;
             ++m_size;
 
             node* tracked = c;
             uint_16 tracked_idx = i;
+            uint_16 used = 0;
             while (c->n > CAPACITY) {
-                node* right = nullptr;
-                uint_16 mid_pos = 0;
                 const uint_16 mid = (uint_16) (CAPACITY / 2);
-                node* p = split(c, right, mid_pos);
+                node* right = spare[used++];
+                node* root = c->parent ? nullptr : spare[used++];
+                uint_16 mid_pos = 0;
+                node* p = split(c, right, root, mid_pos);
                 if (tracked == c) {
                     if (tracked_idx == mid) {
                         tracked = p;
@@ -538,15 +602,67 @@ namespace alx {
             return {iterator(tracked, tracked_idx), true};
         }
 
+        /// Build the fresh entry; an owning map releases the clone when the build throws
+        static void place_copy(value_type& _slot, const Key& _key, const Value& _val, std::false_type) {
+            _slot = value_type(_key, _val);
+        }
+        static void place_copy(value_type& _slot, const Key& _key, const Value& _val, std::true_type) {
+            Value fresh = copy_value(_val);
+            try {
+                _slot = value_type(_key, fresh);
+            } catch (...) {
+                drop_value(fresh);
+                throw;
+            }
+        }
+
+        /// Release the spares a failed reservation left behind
+        static void release_splits(node** _spare, uint_16 _n) {
+            for (uint_16 k = 0; k < _n; ++k) delete _spare[k];
+        }
+
+        /**
+         * \brief Reserve every node the split chain above _leaf will consume
+         *
+         * The chain is exact: the full leaf plus each ancestor standing at CAPACITY, and a
+         * fresh root when the chain reaches the root. A failed reservation releases what it
+         * built and rethrows with the tree untouched.
+         */
+        static uint_16 reserve_splits(node* _leaf, node** _spare) {
+            uint_16 n = 0;
+            if (_leaf->n < CAPACITY) return 0;
+            try {
+                _spare[n] = new node(_leaf->parent, _leaf->leaf);
+                ++n;
+                if (!_leaf->parent) {
+                    _spare[n] = new node(nullptr, false);
+                    ++n;
+                }
+                for (node* p = _leaf->parent; p && p->n == CAPACITY; p = p->parent) {
+                    _spare[n] = new node(p->parent, p->leaf);
+                    ++n;
+                    if (!p->parent) {
+                        _spare[n] = new node(nullptr, false);
+                        ++n;
+                        break;
+                    }
+                }
+            } catch (...) {
+                release_splits(_spare, n);
+                throw;
+            }
+            return n;
+        }
+
         /**
          * \brief Split the overfull node _c, moving its median into the parent
          *
-         * The upper half becomes a fresh right sibling returned through _right; the median
-         * lands at _mid_pos of the returned parent, which is a fresh root when _c was the root.
+         * The upper half becomes the prepared _right; the median lands at _mid_pos of the
+         * returned parent, which is the prepared _root when _c was the root. Allocates nothing.
          */
-        node* split(node* _c, node*& _right, uint_16& _mid_pos) {
+        node* split(node* _c, node* _right, node* _root, uint_16& _mid_pos) {
             const uint_16 mid = (uint_16) (CAPACITY / 2);
-            _right = new node(_c->parent, _c->leaf);
+            node* p = _c->parent;
             for (uint_16 k = mid + 1; k <= CAPACITY; ++k) _right->e[k - mid - 1] = std::move(_c->e[k]);
             _right->n = (uint_16) (CAPACITY - mid);
             if (!_c->leaf) {
@@ -557,9 +673,8 @@ namespace alx {
             }
             _c->n = mid;
 
-            node* p = _c->parent;
             if (!p) {
-                p = new node(nullptr, false);
+                p = _root;
                 p->e[0] = std::move(_c->e[mid]);
                 p->n = 1;
                 p->child[0] = _c;
@@ -693,13 +808,22 @@ namespace alx {
                 c = rightmost_leaf(m_root);
                 _leaf = c;
             }
-            copy_entry(c->e[c->n], _v);
+            node* spare[SPLIT_MAX];
+            const uint_16 need = reserve_splits(c, spare);
+            try {
+                copy_entry(c->e[c->n], _v);
+            } catch (...) {
+                release_splits(spare, need);
+                throw;
+            }
             ++c->n;
             ++m_size;
+            uint_16 used = 0;
             while (c->n > CAPACITY) {
-                node* right = nullptr;
+                node* right = spare[used++];
+                node* root = c->parent ? nullptr : spare[used++];
                 uint_16 mid_pos = 0;
-                node* p = split(c, right, mid_pos);
+                node* p = split(c, right, root, mid_pos);
                 if (c->leaf) _leaf = right;
                 c = p;
             }
@@ -721,7 +845,7 @@ namespace alx {
      * occupied home marks the slot demoted and moves the entry to the L1 slot picked by the
      * high half, then to that slot's chain of at most four entries. The linear block, a bucket
      * and a chain each bound a scan to four key comparisons. insert() gives insert_or_assign
-     * semantics: an existing key is overwritten and an insert never fails. value_type keeps the
+     * semantics: an existing key is overwritten and an insert never rejects a key. value_type keeps the
      * key non-const, and the caller must not modify it once inserted. Any insert or erase
      * invalidates iterators and references into entries; a pointer Value's pointee is stable.
      * The iteration order is an implementation detail. Key must be default constructible,
@@ -934,6 +1058,15 @@ namespace alx {
     public:
         /// Construct an empty map; the slot arrays are built on the first insertion
         map_hash() noexcept = default;
+        /// Construct from entries; a later duplicate overwrites the earlier one
+        map_hash(std::initializer_list<value_type> _l) {
+            try {
+                for (const value_type& v : _l) insert(v);
+            } catch (...) {
+                destroy();
+                throw;
+            }
+        }
         /// Copy; the entries are cloned position by position in one pass
         map_hash(const map_hash& _v) {
             try {
@@ -1024,6 +1157,8 @@ namespace alx {
             if (locate(_key, zone, idx, blk, bidx)) return const_iterator(this, zone, idx, blk, bidx);
             return cend();
         }
+        /// True when _key is present
+        bool contains(const Key& _key) const { return find(_key) != cend(); }
         /// True only when _key is certainly absent; false means "not proven absent", never "present",
         /// so ask contains() when the answer matters. The linear block compares keys; the bucket
         /// and the two-zone shape answer from slot flags and fragments, with no key comparison.
@@ -1057,8 +1192,6 @@ namespace alx {
             }
             }
         }
-        /// True when _key is present
-        bool contains(const Key& _key) const { return find(_key) != cend(); }
         /// 1 when _key is present, 0 otherwise
         size_type count(const Key& _key) const { return find(_key) == cend() ? 0 : 1; }
         /// The value stored under _key, or the shared default when it is absent; nothing is inserted
@@ -1094,8 +1227,10 @@ namespace alx {
         /// Insert a copy of _val under _key; an owning map clones the pointee
         iterator insert(const Key& _key, const Value& _val) {
             return insert_impl(
-                       _key, [&](Value& _slot) { Value fresh = copy_value(_val); drop_value(_slot); _slot = fresh; },
-                       [&](value_type& _slot) { _slot = value_type(_key, copy_value(_val)); })
+                       _key, [&](Value& _slot) { Value fresh = copy_value(_val); drop_value(_slot); _slot = std::move(fresh); },
+                       [&](value_type& _slot) {
+                           place_copy(_slot, _key, _val, std::integral_constant<bool, IsOwnPtr>());
+                       })
                 .first;
         }
         /// Insert by moving the value under a copied key; the source value is left null
@@ -1115,8 +1250,10 @@ namespace alx {
         /// Insert a copy of an entry; an owning map clones the pointee
         iterator insert(const value_type& _v) {
             return insert_impl(
-                       _v.first, [&](Value& _slot) { Value fresh = copy_value(_v.second); drop_value(_slot); _slot = fresh; },
-                       [&](value_type& _slot) { _slot = value_type(_v.first, copy_value(_v.second)); })
+                       _v.first, [&](Value& _slot) { Value fresh = copy_value(_v.second); drop_value(_slot); _slot = std::move(fresh); },
+                       [&](value_type& _slot) {
+                           place_copy(_slot, _v.first, _v.second, std::integral_constant<bool, IsOwnPtr>());
+                       })
                 .first;
         }
         /// Insert by moving an entry; the source pointer is left null (do not move an entry out of a map)
@@ -1190,7 +1327,7 @@ namespace alx {
 
     public:
         /// Iterator to the first entry, in iteration order
-        iterator begin() {
+        iterator begin() noexcept {
             uint_8 zone = ZONE_END;
             size_t idx = 0;
             block* blk = nullptr;
@@ -1199,9 +1336,9 @@ namespace alx {
             return iterator(this, zone, idx, blk, bidx);
         }
         /// One past the last entry
-        iterator end() { return iterator(this, ZONE_END, 0, nullptr, 0); }
+        iterator end() noexcept { return iterator(this, ZONE_END, 0, nullptr, 0); }
         /// Const iterator to the first entry, in iteration order
-        const_iterator begin() const {
+        const_iterator begin() const noexcept {
             uint_8 zone = ZONE_END;
             size_t idx = 0;
             block* blk = nullptr;
@@ -1210,11 +1347,11 @@ namespace alx {
             return const_iterator(this, zone, idx, blk, bidx);
         }
         /// Const one past the last entry
-        const_iterator end() const { return const_iterator(this, ZONE_END, 0, nullptr, 0); }
+        const_iterator end() const noexcept { return const_iterator(this, ZONE_END, 0, nullptr, 0); }
         /// Const iterator to the first entry, in iteration order
-        const_iterator cbegin() const { return begin(); }
+        const_iterator cbegin() const noexcept { return begin(); }
         /// Const one past the last entry
-        const_iterator cend() const { return end(); }
+        const_iterator cend() const noexcept { return end(); }
 
     private:
         /// Hash a key; a pointer key is hashed by its address
@@ -1434,6 +1571,20 @@ namespace alx {
             if (MODE_LINE == mode()) return insert_line(_key, _assign, _place);
             if (MODE_BUCKET == mode()) return insert_bucket(_key, _assign, _place);
             return insert_zone(_key, _assign, _place);
+        }
+
+        /// Build the fresh entry; an owning map releases the clone when the build throws
+        static void place_copy(value_type& _slot, const Key& _key, const Value& _val, std::false_type) {
+            _slot = value_type(_key, _val);
+        }
+        static void place_copy(value_type& _slot, const Key& _key, const Value& _val, std::true_type) {
+            Value fresh = copy_value(_val);
+            try {
+                _slot = value_type(_key, fresh);
+            } catch (...) {
+                drop_value(fresh);
+                throw;
+            }
         }
 
         /// Probe the linear block and append there; the fifth entry promotes the map
@@ -2046,16 +2197,18 @@ namespace alx {
      * The full map interface, deliberately lopsided towards lookup. A read hashes the key
      * once, touches one tag byte -- a seven-bit fingerprint -- and compares the key only on
      * a match; a miss usually stops at the first tag. Live entries plus tombstones are held
-     * within [1/8, 1/4] of a power-of-two capacity, so most slots are empty and memory runs several times a dense
-     * map's: the type is meant for a finite element set built once and then read. Writes are
+     * within [1/4, 1/2] of a power-of-two capacity, so a hit pays a short probe
+     * while memory runs twice to four times a dense map's; the type is meant for a finite
+     * element set built once and then read, and the load is where its read speed and its memory
+     * trade. Writes are
      * plain open addressing: an erased slot keeps a tombstone that the probe skips and a
      * later insert reuses, so an erase costs one probe and erase(iterator) answers the next
      * occupied slot -- a conditional delete during iteration never sees an entry twice. The
-     * table grows once live entries plus tombstones pass a quarter of the capacity, and a
+     * table grows once live entries plus tombstones pass half the capacity, and a
      * rehash clears the tombstones once they outnumber the live entries; an iterator erase
      * never resizes, so a drained map keeps its slots for reuse until clear(). insert() gives
      * insert_or_assign semantics: an existing key is
-     * overwritten and an insert never fails.
+     * overwritten and an insert never rejects a key.
      * value_type keeps the key non-const, and the caller must not modify it once inserted.
      * Any insert or erase invalidates iterators and references into entries; a pointer
      * Value's pointee is stable. The iteration order is an implementation detail. Key must
@@ -2079,7 +2232,7 @@ namespace alx {
         using pointee_type = typename std::remove_pointer<Value>::type;
         using hasher = hash::func<Hash, uint_64>;
 
-        /// Slots in the smallest table; the load stays within [1/8, 1/4] of the capacity
+        /// Slots in the smallest table; the load stays within [1/4, 1/2] of the capacity
         static constexpr size_t MIN_CAP = 4;
         /// Zero marks an empty slot; every other value is a seven-bit fingerprint of the hash
         static constexpr uint_8 SLOT_EMPTY = 0;
@@ -2184,6 +2337,15 @@ namespace alx {
     public:
         /// Construct an empty map; the table is built on the first insertion
         map_read() noexcept = default;
+        /// Construct from entries; a later duplicate overwrites the earlier one
+        map_read(std::initializer_list<value_type> _l) {
+            try {
+                for (const value_type& v : _l) insert(v);
+            } catch (...) {
+                clear();
+                throw;
+            }
+        }
         /// Copy; the entries are cloned slot by slot
         map_read(const map_read& _v) {
             try {
@@ -2232,7 +2394,7 @@ namespace alx {
         /// Build enough storage that _n insertions do not grow the table
         void reserve(size_type _n) {
             if (0 == _n) return;
-            const size_t want = pow2_at_least(_n * 4);
+            const size_t want = pow2_at_least(_n * 2);
             if (want > m_cap) rehash(want);
         }
 
@@ -2249,6 +2411,20 @@ namespace alx {
         }
         /// True when _key is present
         bool contains(const Key& _key) const { return nullptr != peek(_key); }
+        /// True only when _key is certainly absent; a fingerprint hit answers false without comparing the key
+        bool cannot_contain(const Key& _key) const {
+            if (!m_cap) return true;
+            const uint_64 h = key_hash(_key);
+            const uint_8 t = tag_of(h);
+            const size_t mask = m_cap - 1;
+            size_t i = (size_t) h & mask;
+            for (;;) {
+                const uint_8 s = m_tag[i];
+                if (SLOT_EMPTY == s) return true;
+                if (s == t) return false;
+                i = (i + 1) & mask;
+            }
+        }
         /// 1 when _key is present, 0 otherwise
         size_type count(const Key& _key) const { return nullptr != peek(_key) ? 1 : 0; }
         /// The value stored under _key, or the shared default when it is absent; nothing is inserted
@@ -2275,8 +2451,10 @@ namespace alx {
         /// Insert a copy of _val under _key; an owning map clones the pointee
         iterator insert(const Key& _key, const Value& _val) {
             return insert_impl(
-                       _key, [&](Value& _slot) { Value fresh = copy_value(_val); drop_value(_slot); _slot = fresh; },
-                       [&](value_type& _slot) { _slot = value_type(_key, copy_value(_val)); })
+                       _key, [&](Value& _slot) { Value fresh = copy_value(_val); drop_value(_slot); _slot = std::move(fresh); },
+                       [&](value_type& _slot) {
+                           place_copy(_slot, _key, _val, std::integral_constant<bool, IsOwnPtr>());
+                       })
                 .first;
         }
         /// Insert by moving the value under a copied key; the source value is left null
@@ -2296,8 +2474,10 @@ namespace alx {
         /// Insert a copy of an entry; an owning map clones the pointee
         iterator insert(const value_type& _v) {
             return insert_impl(
-                       _v.first, [&](Value& _slot) { Value fresh = copy_value(_v.second); drop_value(_slot); _slot = fresh; },
-                       [&](value_type& _slot) { _slot = value_type(_v.first, copy_value(_v.second)); })
+                       _v.first, [&](Value& _slot) { Value fresh = copy_value(_v.second); drop_value(_slot); _slot = std::move(fresh); },
+                       [&](value_type& _slot) {
+                           place_copy(_slot, _v.first, _v.second, std::integral_constant<bool, IsOwnPtr>());
+                       })
                 .first;
         }
         /// Insert by moving an entry; the source pointer is left null (do not move an entry out of a map)
@@ -2434,7 +2614,7 @@ namespace alx {
         /// this always lands back in the band
         void shrink() {
             if (m_tomb <= m_size) return;
-            const size_t want = pow2_at_least(m_size * 4);
+            const size_t want = pow2_at_least(m_size * 2);
             if (want < m_cap) rehash(want);
         }
 
@@ -2462,7 +2642,7 @@ namespace alx {
                 if (SLOT_DELETED == s && m_cap == reused) reused = i;
                 i = (i + 1) & mask;
             }
-            if ((m_size + m_tomb + 1) * 4 > m_cap) {
+            if ((m_size + m_tomb + 1) * 2 > m_cap) {
                 rehash(m_cap * 2);
                 mask = m_cap - 1;
                 i = (size_t) h & mask;
@@ -2475,6 +2655,20 @@ namespace alx {
             if (pos != i) --m_tomb;
             ++m_size;
             return {iterator(this, pos), true};
+        }
+
+        /// Build the fresh entry; an owning map releases the clone when the build throws
+        static void place_copy(value_type& _slot, const Key& _key, const Value& _val, std::false_type) {
+            _slot = value_type(_key, _val);
+        }
+        static void place_copy(value_type& _slot, const Key& _key, const Value& _val, std::true_type) {
+            Value fresh = copy_value(_val);
+            try {
+                _slot = value_type(_key, fresh);
+            } catch (...) {
+                drop_value(fresh);
+                throw;
+            }
         }
 
         /// Allocate a fresh table of _cap slots and replay every entry into it
@@ -2504,7 +2698,7 @@ namespace alx {
             m_tomb = 0;
         }
 
-        /// Smallest power-of-two capacity that holds a load of _n / 4
+        /// Smallest power-of-two capacity of at least _n slots
         static size_t pow2_at_least(size_t _n) {
             size_t p = MIN_CAP;
             while (p < _n) p <<= 1;
@@ -2572,6 +2766,499 @@ namespace alx {
         size_t m_cap = 0;
         size_t m_size = 0;
         size_t m_tomb = 0;
+    };
+
+    /**
+     * \brief std::unordered_map storage behind map_hash's surface
+     *
+     * A family map, not a std container: the base is private, so the public section is exactly
+     * map_hash's overwrite-on-insert surface, reserve included, and no std method leaks. The
+     * class adds no data members. IsOwnPtr carries map_btree's ownership contract; base() is
+     * offered only on a non-owning map, because a raw std view of an owning one would let the
+     * caller hand in pointers the map later deletes. The hash is std::hash.
+     */
+    template <typename Key, typename Value, bool IsOwnPtr = false>
+    class map_ustd : private std::unordered_map<Key, Value> {
+        using base_type = std::unordered_map<Key, Value>;
+        using pointee_type = typename std::remove_pointer<Value>::type;
+        using own_tag = std::integral_constant<bool, IsOwnPtr>;
+
+        static_assert(!IsOwnPtr || std::is_pointer<Value>::value, "map_ustd: IsOwnPtr requires a pointer Value");
+
+    public:
+        using key_type = Key;
+        using mapped_type = Value;
+        using value_type = typename base_type::value_type;
+        using size_type = typename base_type::size_type;
+        using iterator = typename base_type::iterator;
+        using const_iterator = typename base_type::const_iterator;
+
+        map_ustd() = default;
+        /// Construct from entries; a later duplicate overwrites the earlier one
+        map_ustd(std::initializer_list<value_type> _l) {
+            try {
+                for (const value_type& v : _l) insert(v);
+            } catch (...) {
+                release();
+                throw;
+            }
+        }
+        /// Copy; an owning map clones every pointee
+        map_ustd(const map_ustd& _v) { copy_from(_v, own_tag()); }
+        /// Take over the entries of _v, which is left empty
+        map_ustd(map_ustd&& _v) noexcept : base_type(std::move(_v)) { static_cast<base_type&>(_v).clear(); }
+        /// Copy; the previous contents are released first
+        map_ustd& operator=(const map_ustd& _v) {
+            if (this != &_v) {
+                map_ustd temp(_v);
+                swap(temp);
+            }
+            return *this;
+        }
+        /// Take over the entries of _v, which is left empty
+        map_ustd& operator=(map_ustd&& _v) noexcept {
+            if (this != &_v) {
+                release();
+                base_type::operator=(std::move(static_cast<base_type&>(_v)));
+                static_cast<base_type&>(_v).clear();
+            }
+            return *this;
+        }
+        /// Release every entry; an owning map deletes its pointees
+        ~map_ustd() { release(); }
+
+        /// The std view, explicit: assignment and move convert the whole table; non-owning only,
+        /// and the parameter is not a knob -- it must repeat the class setting
+        template <bool O = IsOwnPtr>
+        typename std::enable_if<!O && O == IsOwnPtr, base_type&>::type base() noexcept { return *this; }
+        template <bool O = IsOwnPtr>
+        typename std::enable_if<!O && O == IsOwnPtr, const base_type&>::type base() const noexcept { return *this; }
+
+        iterator begin() noexcept { return base_type::begin(); }
+        iterator end() noexcept { return base_type::end(); }
+        const_iterator begin() const noexcept { return base_type::begin(); }
+        const_iterator end() const noexcept { return base_type::end(); }
+        const_iterator cbegin() const noexcept { return base_type::cbegin(); }
+        const_iterator cend() const noexcept { return base_type::cend(); }
+
+        size_type size() const noexcept { return base_type::size(); }
+        bool empty() const noexcept { return base_type::empty(); }
+        void clear() {
+            release();
+            base_type::clear();
+        }
+        /// Room for _n entries without a rehash
+        void reserve(size_type _n) { base_type::reserve(_n); }
+
+        iterator find(const Key& _key) { return base_type::find(_key); }
+        const_iterator find(const Key& _key) const { return base_type::find(_key); }
+        bool contains(const Key& _key) const { return base_type::find(_key) != base_type::end(); }
+        /// True only when _key is certainly absent; false means only that absence was not proven
+        bool cannot_contain(const Key& _key) const { return base_type::find(_key) == base_type::end(); }
+        size_type count(const Key& _key) const { return base_type::count(_key); }
+
+        /// The stored value of _key, or nullptr when it is absent
+        Value* peek(const Key& _key) {
+            iterator it = base_type::find(_key);
+            return it == base_type::end() ? nullptr : &it->second;
+        }
+        /// The stored value of _key, or nullptr when it is absent
+        const Value* peek(const Key& _key) const {
+            const_iterator it = base_type::find(_key);
+            return it == base_type::cend() ? nullptr : &it->second;
+        }
+        /// The stored value of _key, or _def when it is absent; nothing is inserted
+        const Value& value(const Key& _key, const Value& _def = def_value()) const {
+            const Value* v = peek(_key);
+            return v ? *v : _def;
+        }
+        /// The shared default value() answers, so a reference kept from an absent key stays valid
+        static const Value& def_value() {
+            static const Value s_val = Value();
+            return s_val;
+        }
+
+        /// The value stored under _key, default-constructing and inserting one when absent
+        Value& operator[](const Key& _key) { return base_type::operator[](_key); }
+
+        /// Insert a copy of _val under _key, overwriting a known key; an owning map clones the pointee
+        iterator insert(const Key& _key, const Value& _val) {
+            Value fresh = copy_value(_val);
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(fresh);
+                return it;
+            }
+            try {
+                return base_type::emplace(_key, std::move(fresh)).first;
+            } catch (...) {
+                drop_value(fresh);
+                throw;
+            }
+        }
+        /// Insert by moving the value under a copied key, overwriting a known key
+        iterator insert(const Key& _key, Value&& _val) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(_val);
+                detach_value(_val);
+                return it;
+            }
+            iterator placed = base_type::emplace(_key, std::move(_val)).first;
+            detach_value(_val);
+            return placed;
+        }
+        /// Insert by moving key and value, overwriting a known key
+        iterator insert(Key&& _key, Value&& _val) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(_val);
+                detach_value(_val);
+                return it;
+            }
+            iterator placed = base_type::emplace(std::move(_key), std::move(_val)).first;
+            detach_value(_val);
+            return placed;
+        }
+        /// Insert a copy of an entry, overwriting a known key
+        iterator insert(const value_type& _v) { return insert(_v.first, _v.second); }
+        /// Insert by moving an entry's value, overwriting a known key
+        iterator insert(value_type&& _v) { return insert(_v.first, std::move(_v.second)); }
+
+        /// Construct an entry from _args and insert it, overwriting a known key
+        template <typename... Args>
+        iterator emplace(Args&&... _args) {
+            value_type v(std::forward<Args>(_args)...);
+            iterator it = base_type::find(v.first);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(v.second);
+                return it;
+            }
+            return base_type::emplace(std::move(v)).first;
+        }
+        /// Insert a value built from _args only when _key is absent
+        template <typename... Args>
+        std::pair<iterator, bool> try_emplace(const Key& _key, Args&&... _args) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) return {it, false};
+            return {base_type::emplace(_key, Value(std::forward<Args>(_args)...)).first, true};
+        }
+        /// As try_emplace(), moving the key on the insert path only
+        template <typename... Args>
+        std::pair<iterator, bool> try_emplace(Key&& _key, Args&&... _args) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) return {it, false};
+            return {base_type::emplace(std::move(_key), Value(std::forward<Args>(_args)...)).first, true};
+        }
+
+        /// Erase the entry of _key, returning 1 when it was there
+        size_type erase(const Key& _key) {
+            iterator it = base_type::find(_key);
+            if (it == base_type::end()) return 0;
+            drop_value(it->second);
+            base_type::erase(it);
+            return 1;
+        }
+        /// Erase the entry _it points at, returning its successor
+        iterator erase(iterator _it) {
+            drop_value(_it->second);
+            return base_type::erase(_it);
+        }
+
+        /// Remove the entry of _key, handing its value over; the answer is Value() when absent
+        Value take(const Key& _key) {
+            iterator it = base_type::find(_key);
+            if (it == base_type::end()) return Value();
+            Value out = std::move(it->second);
+            detach_value(it->second);
+            base_type::erase(it);
+            return out;
+        }
+
+        /// Exchange the contents with _v
+        void swap(map_ustd& _v) noexcept { base_type::swap(_v); }
+
+    private:
+        static void drop_value(Value& _v, std::false_type) {}
+        static void drop_value(Value& _v, std::true_type) { delete _v; }
+        static void drop_value(Value& _v) { drop_value(_v, own_tag()); }
+
+        static void detach_value(Value& _v, std::false_type) {}
+        static void detach_value(Value& _v, std::true_type) { _v = nullptr; }
+        static void detach_value(Value& _v) { detach_value(_v, own_tag()); }
+
+        static Value copy_value(const Value& _v, std::false_type) { return _v; }
+        static Value copy_value(const Value& _v, std::true_type) { return _v ? new pointee_type(*_v) : nullptr; }
+        static Value copy_value(const Value& _v) { return copy_value(_v, own_tag()); }
+
+        void release(std::false_type) {}
+        void release(std::true_type) {
+            for (iterator it = base_type::begin(); it != base_type::end(); ++it) delete it->second;
+        }
+        void release() { release(own_tag()); }
+
+        void copy_from(const map_ustd& _v, std::false_type) {
+            base_type temp(static_cast<const base_type&>(_v));
+            base_type::swap(temp);
+        }
+        void copy_from(const map_ustd& _v, std::true_type) {
+            try {
+                for (const_iterator it = _v.cbegin(); it != _v.cend(); ++it) insert(it->first, it->second);
+            } catch (...) {
+                release();
+                throw;
+            }
+        }
+    };
+
+    /**
+     * \brief std::map storage behind map_btree's surface
+     *
+     * The ordered twin of map_ustd, over std::map: map_btree's surface, reserve included as
+     * a no-op. A family map, not a std container: the base is private, and std semantics stay
+     * behind base(), which exists only on a non-owning map. The class adds no data members.
+     * IsOwnPtr carries map_btree's ownership contract; the order is std::less.
+     */
+    template <typename Key, typename Value, bool IsOwnPtr = false>
+    class map_std : private std::map<Key, Value> {
+        using base_type = std::map<Key, Value>;
+        using pointee_type = typename std::remove_pointer<Value>::type;
+        using own_tag = std::integral_constant<bool, IsOwnPtr>;
+
+        static_assert(!IsOwnPtr || std::is_pointer<Value>::value, "map_std: IsOwnPtr requires a pointer Value");
+
+    public:
+        using key_type = Key;
+        using mapped_type = Value;
+        using value_type = typename base_type::value_type;
+        using size_type = typename base_type::size_type;
+        using iterator = typename base_type::iterator;
+        using const_iterator = typename base_type::const_iterator;
+
+        map_std() = default;
+        /// Construct from entries; a later duplicate overwrites the earlier one
+        map_std(std::initializer_list<value_type> _l) {
+            try {
+                for (const value_type& v : _l) insert(v);
+            } catch (...) {
+                release();
+                throw;
+            }
+        }
+        /// Copy; an owning map clones every pointee
+        map_std(const map_std& _v) { copy_from(_v, own_tag()); }
+        /// Take over the entries of _v, which is left empty
+        map_std(map_std&& _v) noexcept : base_type(std::move(_v)) { static_cast<base_type&>(_v).clear(); }
+        /// Copy; the previous contents are released first
+        map_std& operator=(const map_std& _v) {
+            if (this != &_v) {
+                map_std temp(_v);
+                swap(temp);
+            }
+            return *this;
+        }
+        /// Take over the entries of _v, which is left empty
+        map_std& operator=(map_std&& _v) noexcept {
+            if (this != &_v) {
+                release();
+                base_type::operator=(std::move(static_cast<base_type&>(_v)));
+                static_cast<base_type&>(_v).clear();
+            }
+            return *this;
+        }
+        /// Release every entry; an owning map deletes its pointees
+        ~map_std() { release(); }
+
+        /// The std view, explicit: assignment and move convert the whole table; non-owning only,
+        /// and the parameter is not a knob -- it must repeat the class setting
+        template <bool O = IsOwnPtr>
+        typename std::enable_if<!O && O == IsOwnPtr, base_type&>::type base() noexcept { return *this; }
+        template <bool O = IsOwnPtr>
+        typename std::enable_if<!O && O == IsOwnPtr, const base_type&>::type base() const noexcept { return *this; }
+
+        iterator begin() noexcept { return base_type::begin(); }
+        iterator end() noexcept { return base_type::end(); }
+        const_iterator begin() const noexcept { return base_type::begin(); }
+        const_iterator end() const noexcept { return base_type::end(); }
+        const_iterator cbegin() const noexcept { return base_type::cbegin(); }
+        const_iterator cend() const noexcept { return base_type::cend(); }
+
+        size_type size() const noexcept { return base_type::size(); }
+        bool empty() const noexcept { return base_type::empty(); }
+        void clear() {
+            release();
+            base_type::clear();
+        }
+        /// No-op: the ordered storage has no capacity to reserve
+        void reserve(size_type) {}
+
+        iterator find(const Key& _key) { return base_type::find(_key); }
+        const_iterator find(const Key& _key) const { return base_type::find(_key); }
+        bool contains(const Key& _key) const { return base_type::find(_key) != base_type::end(); }
+        /// True only when _key is certainly absent; false means only that absence was not proven
+        bool cannot_contain(const Key& _key) const { return base_type::find(_key) == base_type::end(); }
+        size_type count(const Key& _key) const { return base_type::count(_key); }
+
+        /// The stored value of _key, or nullptr when it is absent
+        Value* peek(const Key& _key) {
+            iterator it = base_type::find(_key);
+            return it == base_type::end() ? nullptr : &it->second;
+        }
+        /// The stored value of _key, or nullptr when it is absent
+        const Value* peek(const Key& _key) const {
+            const_iterator it = base_type::find(_key);
+            return it == base_type::cend() ? nullptr : &it->second;
+        }
+        /// The stored value of _key, or _def when it is absent; nothing is inserted
+        const Value& value(const Key& _key, const Value& _def = def_value()) const {
+            const Value* v = peek(_key);
+            return v ? *v : _def;
+        }
+        /// The shared default value() answers, so a reference kept from an absent key stays valid
+        static const Value& def_value() {
+            static const Value s_val = Value();
+            return s_val;
+        }
+
+        /// The value stored under _key, default-constructing and inserting one when absent
+        Value& operator[](const Key& _key) { return base_type::operator[](_key); }
+
+        /// Insert a copy of _val under _key, overwriting a known key; an owning map clones the pointee
+        iterator insert(const Key& _key, const Value& _val) {
+            Value fresh = copy_value(_val);
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(fresh);
+                return it;
+            }
+            try {
+                return base_type::emplace(_key, std::move(fresh)).first;
+            } catch (...) {
+                drop_value(fresh);
+                throw;
+            }
+        }
+        /// Insert by moving the value under a copied key, overwriting a known key
+        iterator insert(const Key& _key, Value&& _val) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(_val);
+                detach_value(_val);
+                return it;
+            }
+            iterator placed = base_type::emplace(_key, std::move(_val)).first;
+            detach_value(_val);
+            return placed;
+        }
+        /// Insert by moving key and value, overwriting a known key
+        iterator insert(Key&& _key, Value&& _val) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(_val);
+                detach_value(_val);
+                return it;
+            }
+            iterator placed = base_type::emplace(std::move(_key), std::move(_val)).first;
+            detach_value(_val);
+            return placed;
+        }
+        /// Insert a copy of an entry, overwriting a known key
+        iterator insert(const value_type& _v) { return insert(_v.first, _v.second); }
+        /// Insert by moving an entry's value, overwriting a known key
+        iterator insert(value_type&& _v) { return insert(_v.first, std::move(_v.second)); }
+
+        /// Construct an entry from _args and insert it, overwriting a known key
+        template <typename... Args>
+        iterator emplace(Args&&... _args) {
+            value_type v(std::forward<Args>(_args)...);
+            iterator it = base_type::find(v.first);
+            if (it != base_type::end()) {
+                drop_value(it->second);
+                it->second = std::move(v.second);
+                return it;
+            }
+            return base_type::emplace(std::move(v)).first;
+        }
+        /// Insert a value built from _args only when _key is absent
+        template <typename... Args>
+        std::pair<iterator, bool> try_emplace(const Key& _key, Args&&... _args) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) return {it, false};
+            return {base_type::emplace(_key, Value(std::forward<Args>(_args)...)).first, true};
+        }
+        /// As try_emplace(), moving the key on the insert path only
+        template <typename... Args>
+        std::pair<iterator, bool> try_emplace(Key&& _key, Args&&... _args) {
+            iterator it = base_type::find(_key);
+            if (it != base_type::end()) return {it, false};
+            return {base_type::emplace(std::move(_key), Value(std::forward<Args>(_args)...)).first, true};
+        }
+
+        /// Erase the entry of _key, returning 1 when it was there
+        size_type erase(const Key& _key) {
+            iterator it = base_type::find(_key);
+            if (it == base_type::end()) return 0;
+            drop_value(it->second);
+            base_type::erase(it);
+            return 1;
+        }
+        /// Erase the entry _it points at, returning its successor
+        iterator erase(iterator _it) {
+            drop_value(_it->second);
+            return base_type::erase(_it);
+        }
+
+        /// Remove the entry of _key, handing its value over; the answer is Value() when absent
+        Value take(const Key& _key) {
+            iterator it = base_type::find(_key);
+            if (it == base_type::end()) return Value();
+            Value out = std::move(it->second);
+            detach_value(it->second);
+            base_type::erase(it);
+            return out;
+        }
+
+        /// Exchange the contents with _v
+        void swap(map_std& _v) noexcept { base_type::swap(_v); }
+
+    private:
+        static void drop_value(Value& _v, std::false_type) {}
+        static void drop_value(Value& _v, std::true_type) { delete _v; }
+        static void drop_value(Value& _v) { drop_value(_v, own_tag()); }
+
+        static void detach_value(Value& _v, std::false_type) {}
+        static void detach_value(Value& _v, std::true_type) { _v = nullptr; }
+        static void detach_value(Value& _v) { detach_value(_v, own_tag()); }
+
+        static Value copy_value(const Value& _v, std::false_type) { return _v; }
+        static Value copy_value(const Value& _v, std::true_type) { return _v ? new pointee_type(*_v) : nullptr; }
+        static Value copy_value(const Value& _v) { return copy_value(_v, own_tag()); }
+
+        void release(std::false_type) {}
+        void release(std::true_type) {
+            for (iterator it = base_type::begin(); it != base_type::end(); ++it) delete it->second;
+        }
+        void release() { release(own_tag()); }
+
+        void copy_from(const map_std& _v, std::false_type) {
+            base_type temp(static_cast<const base_type&>(_v));
+            base_type::swap(temp);
+        }
+        void copy_from(const map_std& _v, std::true_type) {
+            try {
+                for (const_iterator it = _v.cbegin(); it != _v.cend(); ++it) insert(it->first, it->second);
+            } catch (...) {
+                release();
+                throw;
+            }
+        }
     };
 }
 

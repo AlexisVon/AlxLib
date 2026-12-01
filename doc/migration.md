@@ -342,3 +342,19 @@ Version ALXLIB 1.6.0 → 1.6.1.
 - **Documentation policy**: `api.md`, `design.md` and `notice.md` describe the current state only -- no dates, no "was / used to / moved from / first cut" narrative, no before-after deltas; rationale and current measurements stay there in present tense. Change history lives in this file alone, with the reasons and what a host has to redo.
 
 Version ALXLIB 1.6.1 → 1.7.0.
+
+**Migration log (2026-12-01, version 1.7.1: map_ustd/map_std, varmap::peek, and script engine optimization)**:
+
+- **Map container family (`amap.h` / `amap_std.h`)**: `map_ustd` and `map_std` join the family with `IsOwnPtr` support (`base()` restricted to non-owning views, `conver` refuses owning adapters). `map_read` halves its load band to `[1/4, 1/2]` of capacity (halving memory footprint) and renames internal scratch pointers away from `slots` (Qt macro conflict); throwing inserts across the map family leave the container unchanged.
+- **Variant & varmap (`avariant.h`)**: `__varmap_impl` gains `peek(key)` (const and mutable) for one-descent lookup. The eight `def_val()` default-argument accessors (`__variant_impl::to`, non-numeric `variant::to`, `to_string`, `to_map`, `to_vec`, `to_lst`, `select`, `__varmap_impl::value`) split into zero-arg and explicit-fallback overloads so type hits never evaluate `__def_meta<T>()` (note: taking the raw address of `varmap::value`, `variant::to_string`, or `variant::select` without an explicit member-pointer type now requires specifying the overload signature). Numeric `variant::to<T>()` isolates the 10-way conversion switch into `to_number_slow()`, and `__variant_impl` typed accessors dispatch `m_dptr`/`m_dstk` via constexpr `heap_mode<T>()`.
+- **Script engine performance (`alxscpt`)**:
+  - `slot_map<4>` becomes a tagged union in `ascript_map.h` (`ALX_SCRIPT_INL`), and private script containers route through a four-row configuration table.
+  - Computed `op_index` subscripts index the live slot in place without copying the container; walker map accesses switch from `contain` + `value`/`operator[]` to `peek`.
+  - `op_load`/`op_var`/`op_foreach`/`store_raw`/`assign_raw` avoid name copies and `op_store` reuses `assign_raw`'s returned pointer; `op_pre/post_inc/dec` add an `O_LOAD` fast path writing `int_64` in place; `checkpoint()` moves inline and `walk_tree` drops its duplicate `seq_cst` interrupt load.
+  - `fwrap_native` switches to a non-owning `(variant* const*, size_t)` view backed by caller stack buffers (up to 8 args); `op_excall` takes a direct 0-arg / 1..8-arg fast path; `call_arg::name` stores a non-owning `const std::string*` in an 8-slot `call_arg_buf`; `eval_and_bind_args` uses an 8-slot positional stack buffer and constructs spread containers lazily.
+  - `walk_state::var_ptr` splits into an inline top-frame fast path and `var_ptr_slow`, promoting `current->m_store` hits into the top frame tagged with `ROOT_TAG` and validated against monotonic `data_store::m_remove_ver`; `walker` peeks `engine_impl::m_extend` directly via `m_extends`; `frame_stack` wraps `std::deque<scope_frame>` as a high-water-mark reuse pool with a cached `m_top` pointer.
+  - `cmake/alxscpt.cmake` enables `-fno-semantic-interposition` on `alxscpt_obj` when supported by the compiler (all exported symbols remain intact, internal PLT hops are eliminated).
+- **Hfs**: upload streams in 4 MB blocks, removing the file size cap.
+- **Migration notes**: pure patch release — the SONAME **stays `.so.1.7`**, no public vtable or struct layout changed, and link modules need no rebuild. No opcode or AST change, so **vtype is untouched** and `.axp` products need no recompilation. Standard `script_bench` weighted GEOMEAN improves from 170–173 (`1.7.0`) to ~79 (`1.7.1`, >2.1× faster).
+
+Version ALXLIB 1.7.0 → 1.7.1.

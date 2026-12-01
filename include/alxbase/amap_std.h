@@ -20,7 +20,7 @@
 namespace alx {
 
     namespace amap_std_detail {
-        /// Reserve room in the targets that have a reserve; the ordered ones have none
+        /// Reserve room in the targets that preallocate; any other target takes the no-op
         template <typename To>
         void reserve_for(To&, size_t) {}
         template <typename K, typename V, typename H, typename E>
@@ -39,6 +39,10 @@ namespace alx {
         struct owns_pointees<map_hash<K, V, true, H>> : std::true_type {};
         template <typename K, typename V, typename H>
         struct owns_pointees<map_read<K, V, true, H>> : std::true_type {};
+        template <typename K, typename V>
+        struct owns_pointees<map_ustd<K, V, true>> : std::true_type {};
+        template <typename K, typename V>
+        struct owns_pointees<map_std<K, V, true>> : std::true_type {};
 
         template <typename To, typename From>
         struct conver_plain : std::integral_constant<bool, !owns_pointees<To>::value && !owns_pointees<typename std::remove_cv<typename std::remove_reference<From>::type>::type>::value> {};

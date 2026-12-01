@@ -555,7 +555,7 @@ bool alx::varsolid::to_bytes(const varmap& _vmap, ostream& _ostm, variant** _err
     const uint_64 bsize{_ostm.total()};
     map_read<const variant*, BIT64> dsize_map;
     // the visited-variant count is at least the root size; the headroom halves the load and skips growth.
-    // map_read reserves four slots per entry, so the cap keeps the transient table near the old bound
+    // map_read reserves two slots per entry, so the cap keeps the transient table near the ~70 MB bound
     size_t hint = _vmap.size() * 2;
     if (hint < (4u << 10)) hint = 4u << 10;
     if (hint > (2u << 20)) hint = 2u << 20;

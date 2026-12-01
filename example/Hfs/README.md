@@ -2,7 +2,7 @@
 
 One page, one process: browse the host filesystem over `alx::http`, select an item to
 inspect it in a persistent right-hand pane, open folders, view text and images in a
-large overlay, download in 4 MB blocks, upload, and delete when compiled in (off by
+large overlay, download and upload in 4 MB blocks, and delete when compiled in (off by
 default). Light theme by default, a
 dark theme and an English/Chinese toggle in the header. No external fonts, CDNs or JS
 libraries.
@@ -16,7 +16,8 @@ stability, **not for security**:
 - no TLS; plain HTTP only
 - without a `root_dir` the API reaches anywhere the process can; with one, `/` maps to
   that directory and web paths containing `.` or `..` segments are rejected
-- uploads are capped by the HTTP server's 64 MB request-body limit
+- uploads go in 4 MB blocks, one POST each, so the file size is not capped; a failed or
+  cancelled upload leaves the blocks already written under the target name
 - downloads are assembled in browser memory from 4 MB blocks; very large files can
   exhaust the tab
 
@@ -95,7 +96,7 @@ running until Ctrl+C.
 | GET | `/filesys/root` | `{"virtual":bool,"delete":bool,"name":"…","path":"…"}` |
 | GET | `/filesys/list?path=` | directory listing as JSON |
 | GET | `/filesys/read?path=` + `FileBlockIndex` header | one 4 MB block, with `FileBlockIndex` / `FileBlockTotal` reply headers |
-| POST | `/filesys/upload?path=&name=[&overwrite=1]` | raw body as the file content, 64 MB cap |
+| POST | `/filesys/upload?path=&name=[&overwrite=1]` + `FileBlockIndex` header | one 4 MB block; block 0 creates or truncates, later blocks write at their offset |
 | DELETE | `/filesys/remove?path=` | file or empty folder; `405 not_supported` when built with `HFS_ENABLE_DELETE=OFF` |
 
 Errors are JSON `{"error":"code"}` with a matching HTTP status; the page maps the code
@@ -125,8 +126,11 @@ so the asset copy runs.
   with line numbers, each with a truncation note. Images up to 16 MB are shown from
   their blocks with their pixel dimensions; larger images show a type card and a
   download button.
-- Upload sends the raw body with the filename in the query string. A name collision
-  returns `exists`; the page asks, then retries with `overwrite=1`.
+- Upload slices the file into 4 MB blocks and posts them in order with their index in the
+  `FileBlockIndex` header; block 0 creates or truncates the target. A name collision
+  returns `exists` on block 0; the page asks, then retries the whole file with
+  `overwrite=1`. A block whose offset does not match the current file size is refused
+  with `bad_block`.
 - Symlinks are skipped in listings and refused by read, upload and delete (the last
   when compiled in).
 - On Windows, paths follow the process ANSI code page: `file_info` and `fopen` use the

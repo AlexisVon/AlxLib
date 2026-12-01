@@ -7,9 +7,9 @@
  * Copyright (c) 2026 AlexisVon
  * SPDX-License-Identifier: MIT
  ******************************************************************************/
+#include "ascript_base.h"
 #include "ascript_trace.h"
 #include <algorithm>
-#include <unordered_map>
 
 namespace alx {
     namespace script {
@@ -119,10 +119,10 @@ namespace alx {
             std::vector<std::string> texts;
             id_seq ids(n);
             // Equal text shares an id: identity is the map's string equality, so a hash collision cannot merge two frames
-            std::unordered_map<std::string, size_t> interned;
+            script_map_writemore<std::string, size_t> interned;
             interned.reserve(n * 2);
             for (size_t k = 0; k < n; k++) {
-                auto [it, inserted] = interned.emplace(_seq[k], texts.size());
+                auto [it, inserted] = interned.try_emplace(_seq[k], texts.size());
                 if (inserted) texts.push_back(_seq[k]);
                 ids[k] = it->second;
             }

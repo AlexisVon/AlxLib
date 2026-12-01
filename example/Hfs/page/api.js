@@ -47,18 +47,20 @@ var Api = (function () {
         };
     }
 
-    function upload(path, file, overwrite, options) {
-        options = options || {};
+    const UPLOAD_BLOCK = 4 * 1024 * 1024;
+
+    function uploadBlock(path, name, overwrite, index, blob, options) {
         return new Promise(function (resolve, reject) {
             const xhr = new XMLHttpRequest();
             const query = '/filesys/upload?path=' + encodeURIComponent(path) +
-                '&name=' + encodeURIComponent(file.name) +
+                '&name=' + encodeURIComponent(name) +
                 (overwrite ? '&overwrite=1' : '');
             xhr.open('POST', query);
             xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.setRequestHeader('FileBlockIndex', String(index));
             xhr.upload.onprogress = function (event) {
                 if (event.lengthComputable && options.onProgress)
-                    options.onProgress(event.loaded, event.total);
+                    options.onProgress(event.loaded);
             };
             xhr.onload = function () {
                 if (xhr.status >= 200 && xhr.status < 300) {
@@ -82,8 +84,27 @@ var Api = (function () {
                 }
                 options.signal.addEventListener('abort', function () { xhr.abort(); });
             }
-            xhr.send(file);
+            xhr.send(blob);
         });
+    }
+
+    async function upload(path, file, overwrite, options) {
+        options = options || {};
+        const total = file.size;
+        const count = Math.max(1, Math.ceil(total / UPLOAD_BLOCK));
+        let last = {};
+        for (let index = 0; index < count; ++index) {
+            if (options.signal && options.signal.aborted) throw new ApiError('aborted', 0);
+            const begin = index * UPLOAD_BLOCK;
+            const blob = file.slice(begin, Math.min(begin + UPLOAD_BLOCK, total));
+            last = await uploadBlock(path, file.name, overwrite, index, blob, {
+                signal: options.signal,
+                onProgress: function (loaded) {
+                    if (options.onProgress) options.onProgress(begin + loaded, total);
+                }
+            });
+        }
+        return last;
     }
 
     async function remove(path) {

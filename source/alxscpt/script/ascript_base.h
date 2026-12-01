@@ -15,16 +15,21 @@
 #include "arefcount.h"
 #include "ascript.h"
 #include "ascript_enum.h"
+#include "ascript_map.h"
 #include "autility.h"
 #include <atomic>
+#include <cstddef>
 #include <deque>
+#include <iterator>
 #include <list>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
 namespace alx {
     namespace script {
+
 
         struct link_area;
 
@@ -72,7 +77,7 @@ namespace alx {
         struct link_area {
             anyptr m_object;
             // each value is an anyptr holding a call_able, keyed by native method name
-            map_read<std::string, variant> m_natives;
+            script_map_readmore<std::string, variant> m_natives;
 
             link_area() = default;
             // An area belongs to its instance — like a callable it is not a value, and any copy is refused
@@ -106,19 +111,29 @@ namespace alx {
 
         struct data_store {
             std::vector<variant> m_data;
-            map_read<std::string, size_t> m_map;
+            script_map_readmore<std::string, size_t> m_map;
             std::vector<size_t> m_free;
+            // bumped on remove()/clear() so frame-cached root indices can detect slot recycling in O(1)
+            uint_64 m_remove_ver = 0;
 
             void clear() {
                 m_data.clear();
                 m_map.clear();
                 m_free.clear();
+                ++m_remove_ver;
             }
 
             variant* find(const std::string& _name) {
                 const size_t* idx = m_map.peek(_name);
                 if (!idx) return nullptr;
                 return (*idx < m_data.size()) ? &m_data[*idx] : nullptr;
+            }
+
+            variant* find_idx(const std::string& _name, size_t& _idx) {
+                const size_t* idx = m_map.peek(_name);
+                if (!idx || *idx >= m_data.size()) return nullptr;
+                _idx = *idx;
+                return &m_data[*idx];
             }
 
             variant* store(const std::string& _name, const variant& _val) {
@@ -166,6 +181,7 @@ namespace alx {
                 m_data[it->second] = variant();
                 m_free.push_back(it->second);
                 m_map.erase(it);
+                ++m_remove_ver;
                 return true;
             }
         };
@@ -285,118 +301,6 @@ namespace alx {
             FF_TAIL = 1 << 3,
         };
 
-        // the hash pointer itself is the promoted flag: once promoted the slot array is dead, and clear() keeps it dead
-        template <uint_64 SLOT_SIZE>
-        class slot_map {
-        public:
-            using hash_type = map_read<std::string, uint_64>;
-
-            static_assert(SLOT_SIZE > 0 && SLOT_SIZE <= 8, "SLOT_SIZE invalid!");
-
-            struct slot_array {
-                static constexpr uint_64 size = SLOT_SIZE;
-                std::string key[SLOT_SIZE];
-                uint_64 val[SLOT_SIZE];
-                slot_array() {
-                    for (uint_64 i = 0; i < SLOT_SIZE; i++) val[i] = uint_64_npos;
-                }
-            };
-
-            slot_map() = default;
-            ~slot_map() { delete hash; }
-
-            slot_map(const slot_map& _o) : slot(_o.slot), hash(_o.hash ? new hash_type(*_o.hash) : nullptr) {}
-            slot_map& operator=(const slot_map& _o) {
-                if (this != &_o) {
-                    slot = _o.slot;
-                    delete hash;
-                    hash = _o.hash ? new hash_type(*_o.hash) : nullptr;
-                }
-                return *this;
-            }
-            slot_map(slot_map&& _o) noexcept : slot(std::move(_o.slot)), hash(_o.hash) { _o.hash = nullptr; }
-            slot_map& operator=(slot_map&& _o) noexcept {
-                if (this != &_o) {
-                    slot = std::move(_o.slot);
-                    delete hash;
-                    hash = _o.hash;
-                    _o.hash = nullptr;
-                }
-                return *this;
-            }
-
-            void set(const std::string& _name, uint_64 _idx) {
-                if (hash) {
-                    (*hash)[_name] = _idx;
-                    return;
-                }
-                uint_64 empty = SLOT_SIZE;
-                for (uint_64 i = 0; i < SLOT_SIZE; i++) {
-                    if (slot.val[i] == uint_64_npos) {
-                        if (empty == SLOT_SIZE) empty = i;
-                        continue;
-                    }
-                    if (slot.key[i] == _name) {
-                        slot.val[i] = _idx;
-                        return;
-                    }
-                }
-                if (empty < SLOT_SIZE) {
-                    slot.key[empty] = _name;
-                    slot.val[empty] = _idx;
-                    return;
-                }
-                hash = new hash_type();
-                for (uint_64 i = 0; i < SLOT_SIZE; i++) (*hash)[slot.key[i]] = slot.val[i];
-                (*hash)[_name] = _idx;
-            }
-
-            uint_64 get(const std::string& _name) const {
-                if (hash) {
-                    const uint_64* v = hash->peek(_name);
-                    return v ? *v : uint_64_npos;
-                }
-                for (uint_64 i = 0; i < SLOT_SIZE; i++)
-                    if (slot.val[i] != uint_64_npos && slot.key[i] == _name) return slot.val[i];
-                return uint_64_npos;
-            }
-
-            bool has(const std::string& _name) const { return get(_name) != uint_64_npos; }
-
-            uint_64 take(const std::string& _name) {
-                if (hash) {
-                    auto it = hash->find(_name);
-                    if (it == hash->end()) return uint_64_npos;
-                    uint_64 idx = it->second;
-                    hash->erase(it);
-                    return idx;
-                }
-                for (uint_64 i = 0; i < SLOT_SIZE; i++)
-                    if (slot.val[i] != uint_64_npos && slot.key[i] == _name) {
-                        uint_64 idx = slot.val[i];
-                        slot.val[i] = uint_64_npos;
-                        return idx;
-                    }
-                return uint_64_npos;
-            }
-
-            void clear() {
-                if (hash) {
-                    hash->clear();
-                    return;
-                }
-                for (uint_64 i = 0; i < SLOT_SIZE; i++) slot.val[i] = uint_64_npos;
-            }
-
-            bool is_promoted() const { return hash != nullptr; }
-            const slot_array& get_slot() const { return slot; }
-            const hash_type& get_hash() const { return *hash; }
-
-        private:
-            slot_array slot;
-            hash_type* hash = nullptr;
-        };
-
         // row/col are 1-based; row 0 means no position has been recorded
         struct src_pos {
             uint_32 row = 0;
@@ -405,8 +309,14 @@ namespace alx {
         };
 
         struct scope_frame {
+            // high bit marks a promoted entity-store (root) index in var_map, never a frame-owned slot
+            static constexpr uint_64 ROOT_TAG = uint_64(1) << 63;
+            static constexpr bool is_root_tag(uint_64 _vi) { return (_vi & ROOT_TAG) != 0; }
+
             impl_import* ent = nullptr;
             size_t base = 0;
+            // stamped once at frame creation; ROOT_TAG cache entries stay valid while equal to ent->m_store.m_remove_ver
+            uint_64 root_ver = 0;
             // free slot offsets relative to base (data_store::m_free holds absolute indices)
             std::vector<size_t> free;
             slot_map<4> var_map;
@@ -425,11 +335,12 @@ namespace alx {
                 : ent(_ent) {
                 if (!ent) return;
                 base = ent->m_store.m_data.size();
+                root_ver = ent->m_store.m_remove_ver;
             }
 
             // _other.ent is nulled so the moved-from frame's dtor does not truncate the store under the new owner
             scope_frame(scope_frame&& _other) noexcept
-                : ent(_other.ent), base(_other.base),
+                : ent(_other.ent), base(_other.base), root_ver(_other.root_ver),
                   free(std::move(_other.free)),
                   var_map(std::move(_other.var_map)),
                   def(_other.def), prot(_other.prot), flags(_other.flags), pos(_other.pos) {
@@ -440,6 +351,7 @@ namespace alx {
                 if (this != &_other) {
                     ent = _other.ent;
                     base = _other.base;
+                    root_ver = _other.root_ver;
                     free = std::move(_other.free);
                     var_map = std::move(_other.var_map);
                     def = _other.def;
@@ -457,11 +369,48 @@ namespace alx {
                 ent->m_store.m_data.resize(base);
             }
 
-            variant* find(const std::string& _name, size_t* _idx = nullptr) const {
+            // Rebind a parked frame in place for reuse without reconstructing slot_array or free vector
+            void rebind(impl_import* _ent) {
+                ent = _ent;
+                base = _ent ? _ent->m_store.m_data.size() : 0;
+                root_ver = _ent ? _ent->m_store.m_remove_ver : 0;
+                def = nullptr;
+                prot = nullptr;
+                flags = FF_NONE;
+                pos = src_pos();
+            }
+
+            // Truncate owned store slots and park the frame cleanly for later reuse
+            void release() {
+                if (ent) {
+                    ent->m_store.m_data.resize(base);
+                    ent = nullptr;
+                }
+                base = 0;
+                root_ver = 0;
+                free.clear();
+                var_map.clear();
+                def = nullptr;
+                prot = nullptr;
+                flags = FF_NONE;
+                pos = src_pos();
+            }
+
+            ALX_SCRIPT_INL variant* find(const std::string& _name, size_t* _idx = nullptr, bool* _is_root = nullptr) const {
                 if (!ent) return nullptr;
                 uint_64 vi = var_map.get(_name);
-                if (vi == uint_64_npos || vi >= ent->m_store.m_data.size()) return nullptr;
+                if (vi == uint_64_npos) return nullptr;
+                if (vi & ROOT_TAG) {
+                    if (root_ver != ent->m_store.m_remove_ver) return nullptr;
+                    size_t ri = static_cast<size_t>(vi & ~ROOT_TAG);
+                    if (ri >= ent->m_store.m_data.size()) return nullptr;
+                    if (_idx) *_idx = vi;
+                    if (_is_root) *_is_root = true;
+                    return const_cast<variant*>(&ent->m_store.m_data[ri]);
+                }
+                if (vi >= ent->m_store.m_data.size()) return nullptr;
                 if (_idx) *_idx = vi;
+                if (_is_root) *_is_root = false;
                 return const_cast<variant*>(&ent->m_store.m_data[vi]);
             }
 
@@ -470,7 +419,7 @@ namespace alx {
                 if (prot && prot->has(_name)) return false;
                 uint_64 vi = var_map.take(_name);
                 if (vi == uint_64_npos) return false;
-                if (vi < base) return false;
+                if ((vi & ROOT_TAG) || vi < base) return false;
                 free.push_back(vi - base);
                 return true;
             }
@@ -530,6 +479,91 @@ namespace alx {
             _dst.m_free = _src.m_free;
         }
 
+        // High-water-mark frame stack over std::deque<scope_frame>: preserves reference stability
+        // while parking popped frames so repeated calls avoid deque chunk allocs and slot_array churn
+        class frame_stack {
+        public:
+            using iterator = std::deque<scope_frame>::iterator;
+            using const_iterator = std::deque<scope_frame>::const_iterator;
+            using reverse_iterator = std::reverse_iterator<iterator>;
+            using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+            frame_stack() = default;
+            frame_stack(const frame_stack&) = delete;
+            frame_stack& operator=(const frame_stack&) = delete;
+
+            ~frame_stack() {
+                // unwind live frames inner-to-outer before deque destroys parked slots
+                while (m_depth > 0) pop_back();
+            }
+
+            size_t size() const { return m_depth; }
+            bool empty() const { return m_depth == 0; }
+
+            ALX_SCRIPT_INL scope_frame& back() { return *m_top; }
+            ALX_SCRIPT_INL const scope_frame& back() const { return *m_top; }
+
+            scope_frame& operator[](size_t _i) { return m_buf[_i]; }
+            const scope_frame& operator[](size_t _i) const { return m_buf[_i]; }
+
+            iterator begin() { return m_buf.begin(); }
+            iterator end() { return m_buf.begin() + static_cast<std::ptrdiff_t>(m_depth); }
+            const_iterator begin() const { return m_buf.begin(); }
+            const_iterator end() const { return m_buf.begin() + static_cast<std::ptrdiff_t>(m_depth); }
+            const_iterator cbegin() const { return m_buf.cbegin(); }
+            const_iterator cend() const { return m_buf.cbegin() + static_cast<std::ptrdiff_t>(m_depth); }
+
+            reverse_iterator rbegin() { return reverse_iterator(end()); }
+            reverse_iterator rend() { return reverse_iterator(begin()); }
+            const_reverse_iterator rbegin() const { return const_reverse_iterator(end()); }
+            const_reverse_iterator rend() const { return const_reverse_iterator(begin()); }
+            const_reverse_iterator crbegin() const { return const_reverse_iterator(cend()); }
+            const_reverse_iterator crend() const { return const_reverse_iterator(cbegin()); }
+
+            scope_frame& emplace_back(impl_import* _ent) {
+                if (m_depth < m_buf.size()) {
+                    scope_frame& f = m_buf[m_depth++];
+                    f.rebind(_ent);
+                    m_top = &f;
+                    return f;
+                }
+                m_buf.emplace_back(_ent);
+                ++m_depth;
+                m_top = &m_buf.back();
+                return *m_top;
+            }
+
+            void push_back(scope_frame&& _f) {
+                if (m_depth < m_buf.size()) {
+                    scope_frame& dst = m_buf[m_depth++];
+                    dst = std::move(_f);
+                    m_top = &dst;
+                    return;
+                }
+                m_buf.push_back(std::move(_f));
+                ++m_depth;
+                m_top = &m_buf.back();
+            }
+
+            void pop_back() {
+                if (m_depth == 0) return;
+                m_buf[--m_depth].release();
+                m_top = m_depth ? &m_buf[m_depth - 1] : nullptr;
+            }
+
+            // Release parked slots too (called on walk_state::clear() / engine reset)
+            void shrink_clear() {
+                while (m_depth > 0) pop_back();
+                m_buf.clear();
+                m_top = nullptr;
+            }
+
+        private:
+            std::deque<scope_frame> m_buf;
+            size_t m_depth = 0;
+            scope_frame* m_top = nullptr;
+        };
+
         struct walk_state {
             const varvec* code = nullptr;
 
@@ -537,8 +571,8 @@ namespace alx {
             impl_import* root_entity = nullptr;
 
             // the storage the pointer defaults to; a yield service parks the walk by repointing it, never by moving this
-            std::deque<scope_frame> frames_main;
-            std::deque<scope_frame>* frames = &frames_main;
+            frame_stack frames_main;
+            frame_stack* frames = &frames_main;
 
             impl_import* current = nullptr;
 
@@ -565,7 +599,7 @@ namespace alx {
             walk_state& operator=(const walk_state&) = delete;
             ~walk_state() { clear(); }
             void clear() {
-                unwind_frames();
+                frames->shrink_clear();
                 current = nullptr;
                 root = nullptr;
                 root_entity = nullptr;
@@ -622,21 +656,59 @@ namespace alx {
             }
 
             // a callable's frame is the activation boundary: the walk continues where that callable was declared;
-            // any frame hit below the top is cached into the top frame
-            variant* var_ptr(const std::string& _name, bool* _in_frame = nullptr, int_32 _from = -1) {
+            // any hit below the top (frame or entity store) is cached into the top frame
+            ALX_SCRIPT_INL variant* var_ptr(const std::string& _name, bool* _in_frame = nullptr, int_32 _from = -1) {
+                if (_from < 0 && !frames->empty()) {
+                    bool is_root = false;
+                    auto& top = frames->back();
+                    if (variant* p = top.find(_name, nullptr, &is_root)) {
+                        if (!is_root || top.ent == current) {
+                            if (_in_frame) *_in_frame = !is_root;
+                            return p;
+                        }
+                    }
+                }
+                return var_ptr_slow(_name, _in_frame, _from);
+            }
 
+            // Called only from var_ptr(): when _from < 0, the top frame was already checked above
+            variant* var_ptr_slow(const std::string& _name, bool* _in_frame, int_32 _from) {
                 if (_in_frame) *_in_frame = false;
                 if (!frames->empty()) {
                     int_32 top = static_cast<int_32>(frames->size()) - 1;
                     int_32 i = _from < 0 ? top : _from;
+                    if (_from < 0) {
+                        auto& tf = (*frames)[top];
+                        if (tf.def) {
+                            int_32 home = tf.def->home;
+                            if (home >= top)
+                                throw script_exception{error_type::RuntimeError,
+                                                       "frame home out of order: " + _name};
+                            i = home;
+                        } else {
+                            i = top - 1;
+                        }
+                    }
                     while (i >= 0) {
                         auto& f = (*frames)[i];
                         size_t idx;
-                        if (variant* p = f.find(_name, &idx)) {
-                            // an anchored walk skips the frames above its start, so its hit must not seed the top cache
-                            if (_from < 0 && i != top) frames->back().var_map.set(_name, idx);
-                            if (_in_frame) *_in_frame = true;
-                            return p;
+                        bool is_root = false;
+                        if (variant* p = f.find(_name, &idx, &is_root)) {
+                            // a root tag cached in another entity's frame never shadows current->m_store
+                            if (!is_root || f.ent == current) {
+                                // an anchored walk skips the frames above its start, so its hit must not seed the top cache
+                                if (_from < 0 && i != top) {
+                                    if (!is_root) {
+                                        frames->back().var_map.set(_name, idx);
+                                    } else {
+                                        auto& bf = frames->back();
+                                        if (bf.ent == current && bf.root_ver == current->m_store.m_remove_ver)
+                                            bf.var_map.set(_name, idx);
+                                    }
+                                }
+                                if (_in_frame) *_in_frame = !is_root;
+                                return p;
+                            }
                         }
                         if (f.def) {
                             int_32 home = f.def->home;
@@ -652,15 +724,25 @@ namespace alx {
                 }
 
                 if (!root) {
-
                     return nullptr;
                 }
-                if (current) return current->m_store.find(_name);
+                if (current) {
+                    size_t idx = 0;
+                    if (variant* p = current->m_store.find_idx(_name, idx)) {
+                        if (_from < 0 && !frames->empty()) {
+                            auto& bf = frames->back();
+                            if (bf.ent == current && bf.root_ver == current->m_store.m_remove_ver)
+                                bf.var_map.set(_name, static_cast<uint_64>(idx) | scope_frame::ROOT_TAG);
+                        }
+                        return p;
+                    }
+                }
                 return nullptr;
             }
         };
 
     }
 }
+
 
 #endif

@@ -273,6 +273,9 @@ alx::http::reply filesys::upload(const alx::http::request& _req) {
     const std::string dir_web = alx::map_value<std::string, std::string>(_req.get_param(), "path", "");
     const std::string name = alx::map_value<std::string, std::string>(_req.get_param(), "name", "");
     const bool overwrite = "1" == alx::map_value<std::string, std::string>(_req.get_param(), "overwrite", "0");
+    alx::uint_64 block{0};
+    if (!parse_block(alx::map_value<std::string, std::string>(_req.get_field(), "FileBlockIndex", "0"), block))
+        return fail(_req, alx::http::state::BAD_REQUEST, "bad_request");
     if (!safe_web(dir_web) || !valid_name(name))
         return fail(_req, alx::http::state::BAD_REQUEST, "bad_name");
     if ("/" == dir_web && g_root.empty())
@@ -294,16 +297,31 @@ alx::http::reply filesys::upload(const alx::http::request& _req) {
 
     const alx::file_info target(target_path);
     if (target.is_link()) return fail(_req, alx::http::state::CONFLICT, "is_link");
-    if (target.is_exist()) {
+
+    const alx::uint_64 offset = block * block_size;
+    if (0 == block) {
+        if (target.is_exist()) {
+            if (target.is_dir()) return fail(_req, alx::http::state::CONFLICT, "is_dir");
+            if (!overwrite) return fail(_req, alx::http::state::CONFLICT, "exists");
+        }
+        if (!alx::file::write_all(target_path, _req.get_content(), false))
+            return fail(_req, alx::http::state::INTERNAL_SERVER_ERROR, "write_failed");
+    } else {
+        if (!target.is_exist()) return fail(_req, alx::http::state::NOT_FOUND, "not_found");
         if (target.is_dir()) return fail(_req, alx::http::state::CONFLICT, "is_dir");
-        if (!overwrite) return fail(_req, alx::http::state::CONFLICT, "exists");
+        // blocks arrive in order, so the file must end exactly at this offset
+        if (target.size() != offset) return fail(_req, alx::http::state::CONFLICT, "bad_block");
+
+        alx::file handle;
+        if (!handle.open(target, alx::file::READ | alx::file::R__W))
+            return fail(_req, alx::http::state::INTERNAL_SERVER_ERROR, "open_failed");
+        if (!handle.write(alx::bytes_view(_req.get_content()), offset))
+            return fail(_req, alx::http::state::INTERNAL_SERVER_ERROR, "write_failed");
     }
-    if (!alx::file::write_all(target_path, _req.get_content(), false))
-        return fail(_req, alx::http::state::INTERNAL_SERVER_ERROR, "write_failed");
 
     alx::json_object json;
     json.insert("ok", true);
-    json.insert("size", static_cast<alx::int_64>(_req.get_content().size()));
+    json.insert("size", static_cast<alx::int_64>(offset + _req.get_content().size()));
     return ok_json(_req, json);
 }
 

@@ -91,6 +91,16 @@ namespace alx {
             walk_state state;
             // non-owning back pointer to the module layer; import/link silently no-op while it is null
             mod_mng* mgr = nullptr;
+            // non-owning pointer to engine_impl::m_extend; bypasses virtual engine::get_extend when set
+            const script_map_readmore<std::string, native_func>* m_extends = nullptr;
+
+            ALX_SCRIPT_INL native_func find_extend(const std::string& _name) const {
+                if (m_extends) {
+                    const native_func* h = m_extends->peek(_name);
+                    return h ? *h : nullptr;
+                }
+                return state.m_engine ? state.m_engine->get_extend(_name) : nullptr;
+            }
 
             // host-side writers (set_hook/set_interrupt) against the exec thread: each field is atomic on its own
             std::atomic<hook_fn> m_hook{nullptr};
@@ -119,10 +129,16 @@ namespace alx {
             static void fill_ops();
             void reset();
             variant walk_tree(const varvec& _tree);
+            // false = interrupted; the due hook_event::exec fires from inside checkpoint_fire()
+            ALX_SCRIPT_INL bool checkpoint() {
+                if (m_interrupted.load(std::memory_order_relaxed)) return false;
+                uint_64 interval = m_hook_interval.load(std::memory_order_relaxed);
+                if (!interval || ++m_insn < interval) return true;
+                return checkpoint_fire();
+            }
+            bool checkpoint_fire();
             // stops at the first statement that sets a control-flow flag (return/break/continue/tail)
             variant walk_forest(const varvec& _forest);
-            // false = interrupted; the due hook_event::exec fires from inside here
-            bool checkpoint();
 
             /// A walk body run_entry drives; _ud carries the entry's own context
             using entry_fn = variant (walker::*)(void*);
@@ -276,8 +292,8 @@ namespace alx {
             // position order, and its length must equal the position count
             static void store_slice(const target_resolved& _t, const variant& _val);
             static void store_raw(walker& _w, const variant& _name, variant&& _init_val);
-            static void assign_raw(walker& _w, const variant& _name, const variant& _val);
-            static void assign_raw(walker& _w, const variant& _name, variant&& _val);
+            static variant* assign_raw(walker& _w, const variant& _name, const variant& _val);
+            static variant* assign_raw(walker& _w, const variant& _name, variant&& _val);
             static const call_able* find_def(walker& _w, const std::string& _name);
             static variant eval_arg(const variant& _node, walker& _w);
             // call()'s look-up, shared by the yield service: a root-scope name to its def; null
@@ -296,26 +312,57 @@ namespace alx {
                 };
                 kind_enum kind = V_VALUE;
                 variant val;
-                std::string name;
+                // non-owning pointer into the live AST node for the duration of the call
+                const std::string* name = nullptr;
             };
-            static std::vector<call_arg> scan_call_args(const varvec& _tree, size_t _arg_start, walker& _w);
-            // deferred names resolve to their slots; the vector was reserved once, so its pointers stay valid
-            static std::vector<variant*> native_arg_ptrs(std::vector<call_arg>& _args, walker& _w);
+
+            // Inline 8-arg buffer so typical calls avoid heap allocation; spills to heap vector above 8
+            struct call_arg_buf {
+                static constexpr size_t INLINE_CAP = 8;
+                call_arg sbuf[INLINE_CAP];
+                size_t count = 0;
+                std::vector<call_arg> heap;
+
+                void reserve(size_t _n) {
+                    if (_n > INLINE_CAP) heap.reserve(_n);
+                }
+                void push_back(call_arg&& _a) {
+                    if (heap.empty() && count < INLINE_CAP) {
+                        sbuf[count++] = std::move(_a);
+                        return;
+                    }
+                    if (heap.empty()) {
+                        if (heap.capacity() < count + 1) heap.reserve(INLINE_CAP * 2);
+                        for (size_t i = 0; i < count; ++i) heap.push_back(std::move(sbuf[i]));
+                    }
+                    heap.push_back(std::move(_a));
+                    count = heap.size();
+                }
+                size_t size() const { return count; }
+                bool empty() const { return count == 0; }
+                call_arg* data() { return heap.empty() ? sbuf : heap.data(); }
+                call_arg* begin() { return data(); }
+                call_arg* end() { return data() + count; }
+            };
+
+            static void scan_call_args(const varvec& _tree, size_t _arg_start, walker& _w, call_arg_buf& _out);
+            // deferred names resolve to their slots into caller-owned storage of at least _args.size()
+            static void native_arg_ptrs(call_arg_buf& _args, walker& _w, variant** _out);
 
             static bool is_bare_ext_name(const std::string& _s);
             static variant invoke_extend(walker& _w, const std::string& _name,
-                                         std::vector<call_arg>& _args);
+                                         call_arg_buf& _args);
             // _tco reuses _tco_frame (or the top frame) instead of pushing: params are written in place
             static void eval_and_bind_args(impl_import* _ent, const call_able* _ca,
                                            const std::string& _func_name,
                                            const varvec& _tree, walker& _w, bool _tco,
-                                           scope_frame* _tco_frame, std::vector<call_arg>& _args);
+                                           scope_frame* _tco_frame, call_arg_buf& _args);
             static variant invoke_def(impl_import* _ent, const call_able* _ca,
                                       const std::string& _func_name,
                                       const varvec& _tree, walker& _w,
-                                      std::vector<call_arg>& _args);
+                                      call_arg_buf& _args);
             static variant invoke_dot(const dot_resolved& _r, const varvec& _tree, walker& _w,
-                                      std::vector<call_arg>& _args);
+                                      call_arg_buf& _args);
             static bool del_name(const variant& _target, walker& _w);
             static bool del_dot(const varvec& _tree, walker& _w);
             static bool del_index(const varvec& _tree, walker& _w);

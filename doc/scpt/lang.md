@@ -507,6 +507,8 @@ m1 += m2;    // m1 = m1 + m2  (map merge, right overwrites)
 >
 > **A string / bytes element is its byte value (int 0-255), read and write alike**: the read gives the int, the write takes one. The value goes through the ordinary integer conversion, then the 0-255 write-back policy — wrap (`& 0xFF`) by default, an `OverflowError` under `overflow_check`. **The position is checked before the value**: `s[5] = 300` reports the `IndexError` under `overflow_check` (a `[null]` append has no position, so its value converts first). `+=` / `++` on a byte element is a run-time `TypeError` (a byte is not a variant slot): write the explicit `s[0] = s[0] + 1`. `delete` refuses a byte element too.
 > A map key must be a string; a non-string (including `null` and numbers) → `TypeError` — it is not silently turned into `""`.
+>
+> **Evaluation order**: the index expression evaluates before the base is read, so whatever it does to the container is what the read sees (`v[f()]` runs `f()` first) — the same order an assignment target uses (§6.2).
 
 ## 6.4 Slicing `[from, to]` / `[from, to, step]`
 

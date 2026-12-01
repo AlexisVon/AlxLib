@@ -25,6 +25,7 @@
 #include <cctype>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <utility>
 
 namespace alx {
@@ -99,7 +100,8 @@ namespace alx {
 
             // Read-side element access, shared by every level of an index chain: [i] / [-1] / [null] /
             // key. A string or bytes element reads as its byte value (0-255)
-            variant index_value(const variant& _obj, const variant& _idx) {
+            /// Force-inlined: the op_index fast path and the generic chain both index through it
+            ALX_SCRIPT_INL variant index_value(const variant& _obj, const variant& _idx) {
                 if (_obj.is<varvec>()) {
                     auto& vec = _obj.to<varvec>();
                     if (_idx.null()) return variant(static_cast<int_64>(vec.size()));
@@ -125,8 +127,8 @@ namespace alx {
                     if (_idx.null()) return variant(static_cast<int_64>(m.size()));
                     if (!_idx.is<std::string>())
                         throw script_exception{error_type::TypeError, std::string("map key must be a string")};
-                    std::string key = _idx.to<std::string>();
-                    if (m.contain(key)) return m.value(key);
+                    const std::string& key = _idx.to<std::string>();
+                    if (const variant* p = m.peek(key)) return *p;
                     throw script_exception{error_type::KeyError, std::string("map key not found: " + key)};
                 }
                 if (_obj.is<std::string>()) {
@@ -154,8 +156,8 @@ namespace alx {
             // pointer is restored on the way out, so nested service levels unwind naturally
             struct context_guard {
                 walker& w;
-                std::deque<scope_frame> spare;
-                std::deque<scope_frame>* saved_frames;
+                frame_stack spare;
+                frame_stack* saved_frames;
                 impl_import* saved_current;
                 bool saved_break, saved_cont, saved_ret, saved_tail;
                 src_pos saved_pos;
@@ -473,17 +475,19 @@ namespace alx {
         }
 
         variant walker::walk_tree(const varvec& _tree) {
-            if (m_interrupted) return variant();
             if (_tree.empty()) return variant();
             if (!_tree[0].is<OPTYPE>()) {
-                return _tree[0];
+                return m_interrupted.load(std::memory_order_relaxed) ? variant() : _tree[0];
             }
 
             op_enum op = static_cast<op_enum>(_tree[0].to<OPTYPE>());
 
             // Debug markers are not instructions: they skip both the dispatch table and the step budget
-            if (op == O_DEBUG) return op_debug(_tree, *this);
-            else if (!checkpoint()) return variant();
+            if (op == O_DEBUG) {
+                if (m_interrupted.load(std::memory_order_relaxed)) return variant();
+                return op_debug(_tree, *this);
+            }
+            if (!checkpoint()) return variant();
 
             if (op < O_ENUMSIZE && s_ops[op]) {
                 return s_ops[op](_tree, *this);
@@ -493,13 +497,7 @@ namespace alx {
             return variant();
         }
 
-        // The interrupt flag is tested first: interval 0 disables exec events but not set_interrupt()
-        bool walker::checkpoint() {
-            if (m_interrupted.load(std::memory_order_relaxed)) return false;
-
-            uint_64 interval = m_hook_interval.load(std::memory_order_relaxed);
-            if (!interval || ++m_insn < interval) return true;
-
+        bool walker::checkpoint_fire() {
             m_insn = 0;
             ++m_insn_total;
             return call_hook(*this, hook_event::exec, variant(static_cast<int_64>(m_insn_total)));
@@ -522,7 +520,8 @@ namespace alx {
 
         variant walker::entry_call(void* _ud) {
             auto& c = *static_cast<call_ctx*>(_ud);
-            auto args = scan_call_args(c.tree, 2, *this);
+            call_arg_buf args;
+            scan_call_args(c.tree, 2, *this, args);
             return invoke_def(state.current, c.ca, c.name, c.tree, *this, args);
         }
 
@@ -836,7 +835,7 @@ namespace alx {
         }
 
         variant walker::op_load(const varvec& _tree, walker& _w) {
-            std::string name = _tree[1].to<std::string>();
+            const std::string& name = _tree[1].to<std::string>();
             variant* p = _w.state.var_ptr(name);
             if (!p) throw script_exception{error_type::NameError, std::string("Undefined: " + name)};
             return *p;
@@ -892,7 +891,7 @@ namespace alx {
         variant walker::op_var(const varvec& _tree, walker& _w) {
 
             for (size_t i = 1; i < _tree.size(); i += 2) {
-                variant name = _tree[i];
+                const variant& name = _tree[i];
                 variant init_val;
                 if (i + 1 < _tree.size() && _tree[i + 1].is_vec())
                     init_val = _w.walk_tree(_tree[i + 1].to<varvec>());
@@ -909,11 +908,8 @@ namespace alx {
 
             if (lhs[0].is<OPTYPE>() &&
                 static_cast<op_enum>(lhs[0].to<OPTYPE>()) == O_LOAD) {
-
-                // val was moved into the slot, so the result has to be read back from it
-                walker::assign_raw(_w, lhs[1], std::move(val));
-                variant* stored = _w.state.var_ptr(lhs[1].to<std::string>());
-                return nullptr != stored ? *stored : variant();
+                variant* stored = walker::assign_raw(_w, lhs[1], std::move(val));
+                return *stored;
             }
 
             target_resolved t = walker::resolve_target(lhs, _w, resolve_mode::write, false);
@@ -956,7 +952,8 @@ namespace alx {
         variant walker::op_call(const varvec& _tree, walker& _w) {
             if (_tree.size() < 2) return variant();
 
-            auto args = walker::scan_call_args(_tree, 2, _w);
+            call_arg_buf args;
+            walker::scan_call_args(_tree, 2, _w, args);
             if (!_tree[1].is<std::string>()) {
                 // the arguments have run; the callee expression runs now and names nothing callable
                 variant target = walker::eval_arg(_tree[1], _w);
@@ -976,7 +973,8 @@ namespace alx {
 
         variant walker::op_ncall(const varvec& _tree, walker& _w) {
             if (_tree.size() < 2) return variant();
-            auto args = walker::scan_call_args(_tree, 2, _w);
+            call_arg_buf args;
+            walker::scan_call_args(_tree, 2, _w, args);
             varvec dot_ast;
             dot_ast.push_back(variant(OPTYPE(O_DOT)));
             auto& keys = _tree[1].to<varvec>();
@@ -988,7 +986,8 @@ namespace alx {
         variant walker::op_icall(const varvec& _tree, walker& _w) {
             if (_tree.size() < 2) return variant();
 
-            auto args = walker::scan_call_args(_tree, 2, _w);
+            call_arg_buf args;
+            walker::scan_call_args(_tree, 2, _w, args);
 
             variant name_val = walker::eval_arg(_tree[1], _w);
             std::string path;
@@ -1057,7 +1056,8 @@ namespace alx {
         }
 
         variant walker::op_tcall(const varvec& _tree, walker& _w) {
-            auto args = walker::scan_call_args(_tree, 2, _w);
+            call_arg_buf args;
+            walker::scan_call_args(_tree, 2, _w, args);
 
             const call_able* def = nullptr;
             scope_frame* def_frame = nullptr;
@@ -1203,7 +1203,7 @@ namespace alx {
             auto& target = _tree[1].to<varvec>();
             bool is_var = (target[0].is<OPTYPE>() && static_cast<op_enum>(target[0].to<OPTYPE>()) == O_VAR);
 
-            variant vname = target[1];
+            const variant& vname = target[1];
 
             if (is_var) walker::store_raw(_w, vname, variant());
 
@@ -1362,6 +1362,7 @@ namespace alx {
                 scope_frame sf;
                 sf.ent = _w.state.current;
                 sf.base = data_snap;
+                sf.root_ver = _w.state.current->m_store.m_remove_ver;
 
                 sf.var_map.set(catch_name, data_snap);
 
@@ -1969,49 +1970,61 @@ namespace alx {
             return variant(ai % bi);
         }
 
+        // Fast path for bare variable targets; complex LHS falls back to resolve_slot
+        static variant* resolve_inc_slot(const varvec& _lhs, walker& _w) {
+            if (_lhs.size() == 2 && _lhs[0].is<OPTYPE>() &&
+                static_cast<op_enum>(_lhs[0].to<OPTYPE>()) == O_LOAD && _lhs[1].is<std::string>()) {
+                const std::string& name = _lhs[1].to<std::string>();
+                variant* p = _w.state.var_ptr(name);
+                if (!p) throw script_exception{error_type::NameError, std::string("Undefined: " + name)};
+                return p;
+            }
+            return walker::resolve_slot(_lhs, _w, true);
+        }
+
         variant walker::op_pre_inc(const varvec& _tree, walker& _w) {
-            variant* p_ = resolve_slot(_tree[1].to<varvec>(), _w, true);
+            variant* p_ = resolve_inc_slot(_tree[1].to<varvec>(), _w);
             if (!p_)
                 throw script_exception{error_type::TypeError, std::string("not an lvalue")};
             int_64 old = to_int_strict(*p_);
             if (_w.m_cfg.overflow_check && (old == max_int_64))
                 throw script_exception{error_type::OverflowError, std::string("Integer increment overflow")};
             int_64 val = wrap_add(old, 1);
-            *p_ = variant(val);
+            p_->as<int_64>() = val;
             return variant(val);
         }
 
         variant walker::op_pre_dec(const varvec& _tree, walker& _w) {
-            variant* p_ = resolve_slot(_tree[1].to<varvec>(), _w, true);
+            variant* p_ = resolve_inc_slot(_tree[1].to<varvec>(), _w);
             if (!p_)
                 throw script_exception{error_type::TypeError, std::string("not an lvalue")};
             int_64 old = to_int_strict(*p_);
             if (_w.m_cfg.overflow_check && (old == min_int_64))
                 throw script_exception{error_type::OverflowError, std::string("Integer decrement overflow")};
             int_64 val = wrap_sub(old, 1);
-            *p_ = variant(val);
+            p_->as<int_64>() = val;
             return variant(val);
         }
 
         variant walker::op_post_inc(const varvec& _tree, walker& _w) {
-            variant* p_ = resolve_slot(_tree[1].to<varvec>(), _w, true);
+            variant* p_ = resolve_inc_slot(_tree[1].to<varvec>(), _w);
             if (!p_)
                 throw script_exception{error_type::TypeError, std::string("not an lvalue")};
             int_64 old = to_int_strict(*p_);
             if (_w.m_cfg.overflow_check && (old == max_int_64))
                 throw script_exception{error_type::OverflowError, std::string("Integer increment overflow")};
-            *p_ = variant(wrap_add(old, 1));
+            p_->as<int_64>() = wrap_add(old, 1);
             return variant(old);
         }
 
         variant walker::op_post_dec(const varvec& _tree, walker& _w) {
-            variant* p_ = resolve_slot(_tree[1].to<varvec>(), _w, true);
+            variant* p_ = resolve_inc_slot(_tree[1].to<varvec>(), _w);
             if (!p_)
                 throw script_exception{error_type::TypeError, std::string("not an lvalue")};
             int_64 old = to_int_strict(*p_);
             if (_w.m_cfg.overflow_check && (old == min_int_64))
                 throw script_exception{error_type::OverflowError, std::string("Integer decrement overflow")};
-            *p_ = variant(wrap_sub(old, 1));
+            p_->as<int_64>() = wrap_sub(old, 1);
             return variant(old);
         }
 
@@ -2238,35 +2251,19 @@ namespace alx {
                     }
 
                     if (pv->is<varmap>() && !_tree[2].is_vec() && _tree[2].is<std::string>()) {
-                        std::string key = _tree[2].to<std::string>();
+                        const std::string& key = _tree[2].to<std::string>();
                         auto& m = pv->to<varmap>();
-                        if (m.contain(key)) {
-                            const variant& elem = m.value(key);
-                            return elem;
-                        }
+                        if (const variant* p = m.peek(key)) return *p;
                         throw script_exception{error_type::KeyError, std::string("map key not found: " + key)};
                     }
 
-                    if (pv->is<varmap>() && _tree[2].is_vec()) {
-                        variant key = walker::eval_arg(_tree[2], _w);
-                        // Re-resolved: evaluating the key may run script code and realloc the store
-                        variant* pv2 = _w.state.var_ptr(lhs[1].to<std::string>());
-                        if (pv2 && pv2->is<varmap>()) {
-                            auto& m = pv2->to<varmap>();
-                            if (key.null()) return variant(static_cast<int_64>(m.size()));
-                            if (!key.is<std::string>())
-                                throw script_exception{error_type::TypeError,
-                                                       std::string("map key must be a string")};
-                            std::string ks = key.to<std::string>();
-                            if (m.contain(ks)) {
-                                const variant& elem = m.value(ks);
-                                return elem;
-                            }
-                            throw script_exception{
-                                error_type::KeyError,
-                                std::string("map key not found: " + ks)};
-                        }
-                    }
+                    // Any other key form: the key evaluates first and may rebind, move or delete the
+                    // slot, so the base is re-resolved afterwards and indexed in place (no copy)
+                    variant key = walker::eval_arg(_tree[2], _w);
+                    const std::string& name = lhs[1].to<std::string>();
+                    variant* cur = _w.state.var_ptr(name);
+                    if (!cur) throw script_exception{error_type::NameError, std::string("Undefined: " + name)};
+                    return index_value(*cur, key);
                 }
             }
 
@@ -2423,8 +2420,84 @@ namespace alx {
         }
 
         variant walker::op_excall(const varvec& _tree, walker& _w) {
-            auto args = walker::scan_call_args(_tree, 2, _w);
-            return invoke_extend(_w, _tree[1].to<std::string>(), args);
+            const std::string& name = _tree[1].to<std::string>();
+            const size_t argc = _tree.size() > 2 ? _tree.size() - 2 : 0;
+
+            if (argc == 0) {
+                native_func handler = _w.find_extend(name);
+                if (!handler)
+                    throw script_exception{error_type::NameError,
+                                           std::string("extension function not found: $" + name)};
+                variant ret_slot;
+                fwrap_native fw(nullptr, 0, &ret_slot, &_w.state.current->m_store, &_w);
+                handler(fw);
+                return ret_slot;
+            }
+
+            if (argc <= call_arg_buf::INLINE_CAP) {
+                variant vals[call_arg_buf::INLINE_CAP];
+                variant* ptrs[call_arg_buf::INLINE_CAP];
+                const std::string* names[call_arg_buf::INLINE_CAP];
+                bool has_name = false;
+                bool has_eval = false;
+
+                for (size_t i = 0; i < argc; ++i) {
+                    const variant& node = _tree[2 + i];
+                    if (node.is_vec()) {
+                        auto& v = node.to<varvec>();
+                        if (v.size() == 2 && v[0].is<OPTYPE>() &&
+                            static_cast<op_enum>(v[0].to<OPTYPE>()) == O_LOAD && v[1].is<std::string>()) {
+                            const std::string& vname = v[1].to<std::string>();
+                            variant* p = _w.state.var_ptr(vname);
+                            if (!p)
+                                throw script_exception{error_type::NameError,
+                                                       std::string("Undefined: " + vname)};
+                            ptrs[i] = p;
+                            names[i] = &vname;
+                            has_name = true;
+                            continue;
+                        }
+                        if (!v.empty() && v[0].is<OPTYPE>() &&
+                            static_cast<op_enum>(v[0].to<OPTYPE>()) == O_UNPACK) {
+                            vals[i] = _w.walk_tree(v[1].to<varvec>());
+                        } else {
+                            vals[i] = _w.walk_tree(v);
+                        }
+                        ptrs[i] = &vals[i];
+                        names[i] = nullptr;
+                        has_eval = true;
+                    } else {
+                        vals[i] = node;
+                        ptrs[i] = &vals[i];
+                        names[i] = nullptr;
+                    }
+                }
+
+                // Every branch that runs walk_tree must set has_eval; re-resolve bare names if m_data may have moved
+                if (has_name && has_eval) {
+                    for (size_t i = 0; i < argc; ++i) {
+                        if (!names[i]) continue;
+                        variant* p = _w.state.var_ptr(*names[i]);
+                        if (!p)
+                            throw script_exception{error_type::NameError,
+                                                   std::string("Undefined: " + *names[i])};
+                        ptrs[i] = p;
+                    }
+                }
+
+                native_func handler = _w.find_extend(name);
+                if (!handler)
+                    throw script_exception{error_type::NameError,
+                                           std::string("extension function not found: $" + name)};
+                variant ret_slot;
+                fwrap_native fw(ptrs, argc, &ret_slot, &_w.state.current->m_store, &_w);
+                handler(fw);
+                return ret_slot;
+            }
+
+            call_arg_buf args;
+            walker::scan_call_args(_tree, 2, _w, args);
+            return invoke_extend(_w, name, args);
         }
 
         // Every compound assignment writes through here, so a function binding can never be overwritten
@@ -2880,10 +2953,11 @@ namespace alx {
                         if (!key.is<std::string>())
                             return fail(error_type::TypeError, "map key must be a string");
                         varmap& m = v->as<varmap>();
-                        std::string ks = key.to<std::string>();
-                        if (!m.contain(ks))
+                        const std::string& ks = key.to<std::string>();
+                        variant* slot = m.peek(ks);
+                        if (!slot)
                             return fail(error_type::KeyError, "map key not found: " + ks);
-                        v = &m[ks];
+                        v = slot;
                         continue;
                     }
                     return fail(error_type::TypeError, "Type does not support [i]");
@@ -2938,11 +3012,14 @@ namespace alx {
                     if (!key.is<std::string>())
                         return fail(error_type::TypeError, "map key must be a string");
                     varmap& m = v->as<varmap>();
-                    std::string ks = key.to<std::string>();
-                    if (!m.contain(ks) && !_tail_create)
-                        return fail(error_type::KeyError, "map key not found: " + ks);
+                    const std::string& ks = key.to<std::string>();
+                    variant* slot = m.peek(ks);
+                    if (!slot) {
+                        if (!_tail_create) return fail(error_type::KeyError, "map key not found: " + ks);
+                        slot = &m[ks];
+                    }
                     r.type = target_resolved::kind::slot;
-                    r.slot = &m[ks];
+                    r.slot = slot;
                     return r;
                 }
                 if (writing && (v->is<std::string>() || v->is<bytes>())) {
@@ -3055,7 +3132,7 @@ namespace alx {
         }
 
         void walker::store_raw(walker& _w, const variant& _name, variant&& _init_val) {
-            std::string name = _name.to<std::string>();
+            const std::string& name = _name.to<std::string>();
             walker::check_name_conflict(_w, name);
             if (_w.state.frames->empty()) {
                 variant* p = _w.state.current->m_store.store(name, std::move(_init_val));
@@ -3073,24 +3150,26 @@ namespace alx {
                 throw script_exception{error_type::NameError, std::string("Cannot assign to function: " + _name)};
         }
 
-        void walker::assign_raw(walker& _w, const variant& _name, const variant& _val) {
-            std::string name = _name.to<std::string>();
+        variant* walker::assign_raw(walker& _w, const variant& _name, const variant& _val) {
+            const std::string& name = _name.to<std::string>();
             variant* p = _w.state.var_ptr(name);
             if (!p) throw script_exception{error_type::NameError, std::string("Undefined: " + name)};
 
             assign_name_guard(*p, name);
             *p = _val;
             bind_owner(*p, _w.state.current);
+            return p;
         }
 
-        void walker::assign_raw(walker& _w, const variant& _name, variant&& _val) {
-            std::string name = _name.to<std::string>();
+        variant* walker::assign_raw(walker& _w, const variant& _name, variant&& _val) {
+            const std::string& name = _name.to<std::string>();
             variant* p = _w.state.var_ptr(name);
             if (!p) throw script_exception{error_type::NameError, std::string("Undefined: " + name)};
 
             assign_name_guard(*p, name);
             *p = std::move(_val);
             bind_owner(*p, _w.state.current);
+            return p;
         }
 
         const call_able* walker::find_def(walker& _w, const std::string& _name) {
@@ -3151,11 +3230,10 @@ namespace alx {
             return tree;
         }
 
-        std::vector<walker::call_arg> walker::scan_call_args(const varvec& _tree,
-                                                             size_t _arg_start,
-                                                             walker& _w) {
-            std::vector<call_arg> args;
-            args.reserve(_tree.size() > _arg_start ? _tree.size() - _arg_start : 0);
+        void walker::scan_call_args(const varvec& _tree, size_t _arg_start,
+                                    walker& _w, call_arg_buf& _out) {
+            size_t argc = _tree.size() > _arg_start ? _tree.size() - _arg_start : 0;
+            _out.reserve(argc);
 
             for (size_t ai = _arg_start; ai < _tree.size(); ai++) {
                 const variant& node = _tree[ai];
@@ -3169,41 +3247,56 @@ namespace alx {
                             throw script_exception{error_type::NameError,
                                                    std::string("Undefined: " + name)};
                         a.kind = call_arg::V_NAME;
-                        a.name = name;
-                        args.push_back(std::move(a));
+                        a.name = &name;
+                        _out.push_back(std::move(a));
                         continue;
                     }
                     if (!v.empty() && v[0].is<OPTYPE>() &&
                         static_cast<op_enum>(v[0].to<OPTYPE>()) == O_UNPACK) {
                         a.kind = call_arg::V_UNPACK;
                         a.val = _w.walk_tree(v[1].to<varvec>());
-                        args.push_back(std::move(a));
+                        _out.push_back(std::move(a));
                         continue;
                     }
                     a.val = _w.walk_tree(v);
                 } else {
                     a.val = node;
                 }
-                args.push_back(std::move(a));
+                _out.push_back(std::move(a));
             }
-            return args;
         }
 
-        std::vector<variant*> walker::native_arg_ptrs(std::vector<call_arg>& _args, walker& _w) {
-            std::vector<variant*> ptrs;
-            ptrs.reserve(_args.size());
+        void walker::native_arg_ptrs(call_arg_buf& _args, walker& _w, variant** _out) {
+            size_t i = 0;
             for (auto& a : _args) {
                 if (a.kind == call_arg::V_NAME) {
-                    variant* p = _w.state.var_ptr(a.name);
+                    variant* p = _w.state.var_ptr(*a.name);
                     if (!p)
                         throw script_exception{error_type::NameError,
-                                               std::string("Undefined: " + a.name)};
-                    ptrs.push_back(p);
+                                               std::string("Undefined: " + *a.name)};
+                    _out[i++] = p;
                     continue;
                 }
-                ptrs.push_back(&a.val);
+                _out[i++] = &a.val;
             }
-            return ptrs;
+        }
+
+        static variant invoke_native(native_func _fn, walker::call_arg_buf& _args,
+                                     data_store* _store, link_area* _area, walker& _w) {
+            variant ret_slot;
+            const size_t n = _args.size();
+            variant* sbuf[walker::call_arg_buf::INLINE_CAP];
+            std::vector<variant*> hbuf;
+            variant** ptrs = sbuf;
+            if (n > walker::call_arg_buf::INLINE_CAP) {
+                hbuf.resize(n);
+                ptrs = hbuf.data();
+            }
+            walker::native_arg_ptrs(_args, _w, ptrs);
+            fwrap_native fw(ptrs, n, &ret_slot, _store, &_w);
+            fw.m_area = _area;
+            _fn(fw);
+            return ret_slot;
         }
 
         bool walker::is_bare_ext_name(const std::string& _s) {
@@ -3214,50 +3307,50 @@ namespace alx {
         }
 
         variant walker::invoke_extend(walker& _w, const std::string& _name,
-                                      std::vector<call_arg>& _args) {
-            native_func handler = _w.state.m_engine->get_extend(_name);
+                                      call_arg_buf& _args) {
+            native_func handler = _w.find_extend(_name);
             if (!handler)
                 throw script_exception{error_type::NameError,
                                        std::string("extension function not found: $" + _name)};
-            variant ret_slot;
-            fwrap_native fw(walker::native_arg_ptrs(_args, _w),
-                            &ret_slot, &_w.state.current->m_store, &_w);
-            handler(fw);
-            return ret_slot;
+            return invoke_native(handler, _args, &_w.state.current->m_store, nullptr, _w);
         }
 
         void walker::eval_and_bind_args(impl_import* _ent, const call_able* _ca,
                                         const std::string& _func_name,
                                         const varvec& _tree, walker& _w,
                                         bool _tco, scope_frame* _tco_frame,
-                                        std::vector<call_arg>& _args) {
+                                        call_arg_buf& _args) {
             const varvec& _def = *_ca->m_def;
             auto& params = _def[2].to<varvec>();
 
-            std::vector<variant> pos_args;
-            pos_args.reserve(_args.size());
+            variant pos_sbuf[call_arg_buf::INLINE_CAP];
+            std::vector<variant> pos_heap;
+            const bool pos_on_heap = _args.size() > call_arg_buf::INLINE_CAP;
+            if (pos_on_heap) pos_heap.reserve(_args.size());
+            size_t pos_count = 0;
 
             bool has_spread = false;
             bool is_map_spread = false;
             size_t spread_idx = 0;
-            varvec spread_vec;
-            varmap spread_map;
+            std::unique_ptr<varvec> spread_vec;
+            std::unique_ptr<varmap> spread_map;
 
             // Runs before the frame push: after it the callee's activation boundary hides caller locals and a TCO resize wipes slots
             for (auto& a : _args) {
                 if (a.kind == call_arg::V_UNPACK) {
                     switch (a.val.type()) {
                     case variant::id<varmap>():
-                        spread_map = std::move(a.val.to<varmap>());
+                        spread_map.reset(new varmap(std::move(a.val.as<varmap>())));
                         is_map_spread = true;
                         has_spread = true;
                         break;
                     case variant::id<varvec>():
-                        spread_vec = std::move(a.val.to<varvec>());
+                        spread_vec.reset(new varvec(std::move(a.val.as<varvec>())));
                         has_spread = true;
                         break;
                     case variant::id<varlst>():
-                        for (auto& e : a.val.to<varlst>()) spread_vec.push_back(std::move(e));
+                        if (!spread_vec) spread_vec.reset(new varvec());
+                        for (auto& e : a.val.as<varlst>()) spread_vec->push_back(std::move(e));
                         has_spread = true;
                         break;
                     default:
@@ -3267,15 +3360,20 @@ namespace alx {
                     continue;
                 }
                 if (a.kind == call_arg::V_NAME) {
-                    variant* p = _w.state.var_ptr(a.name);
+                    variant* p = _w.state.var_ptr(*a.name);
                     if (!p)
                         throw script_exception{error_type::NameError,
-                                               std::string("Undefined: " + a.name)};
-                    pos_args.push_back(*p);
+                                               std::string("Undefined: " + *a.name)};
+                    if (pos_on_heap) pos_heap.push_back(*p);
+                    else pos_sbuf[pos_count++] = *p;
                     continue;
                 }
-                pos_args.push_back(std::move(a.val));
+                if (pos_on_heap) pos_heap.push_back(std::move(a.val));
+                else pos_sbuf[pos_count++] = std::move(a.val);
             }
+
+            variant* pos_data = pos_on_heap ? pos_heap.data() : pos_sbuf;
+            if (pos_on_heap) pos_count = pos_heap.size();
 
             const char* tag = _tco ? "Tail call: " : "";
             scope_frame* frame;
@@ -3300,21 +3398,21 @@ namespace alx {
             for (size_t pi = 0; pi < params.size(); pi++) {
                 const std::string& pname = params[pi].to<std::string>();
 
-                if (pos_i < pos_args.size()) {
-                    frame->store(pname, std::move(pos_args[pos_i++]));
+                if (pos_i < pos_count) {
+                    frame->store(pname, std::move(pos_data[pos_i++]));
                     continue;
                 }
 
                 if (has_spread) {
                     if (is_map_spread) {
-                        if (spread_map.contain(pname)) {
-                            frame->store(pname, std::move(spread_map[pname]));
+                        if (variant* spread = spread_map->peek(pname)) {
+                            frame->store(pname, std::move(*spread));
                             spread_used++;
                             continue;
                         }
                     } else {
-                        if (spread_idx < spread_vec.size()) {
-                            frame->store(pname, std::move(spread_vec[spread_idx++]));
+                        if (spread_idx < spread_vec->size()) {
+                            frame->store(pname, std::move((*spread_vec)[spread_idx++]));
                             spread_used++;
                             continue;
                         }
@@ -3323,8 +3421,8 @@ namespace alx {
 
                 if (_def[3].is<varmap>()) {
                     auto& defmap = _def[3].to<varmap>();
-                    if (defmap.contain(pname)) {
-                        auto dv = defmap.value(pname);
+                    if (const variant* dp = defmap.peek(pname)) {
+                        variant dv = *dp;
                         frame->store(pname, dv.is<varvec>() ? _w.walk_tree(dv.to<varvec>()) : dv);
                         continue;
                     }
@@ -3335,7 +3433,7 @@ namespace alx {
                                            (_func_name.empty() ? "" : " for " + _func_name)};
             }
 
-            if (pos_i < pos_args.size())
+            if (pos_i < pos_count)
                 throw script_exception{error_type::ArgError,
                                        std::string(tag) + "Too many arguments" +
                                            (_func_name.empty() ? "" : " for " + _func_name)};
@@ -3348,7 +3446,7 @@ namespace alx {
         variant walker::invoke_def(impl_import* _ent, const call_able* _ca,
                                    const std::string& _func_name,
                                    const varvec& _tree, walker& _w,
-                                   std::vector<call_arg>& _args) {
+                                   call_arg_buf& _args) {
             walker::eval_and_bind_args(_ent, _ca, _func_name, _tree, _w, false, nullptr, _args);
 
             // The def frame is already the body's scope, so the body block is walked without another frame
@@ -3376,7 +3474,7 @@ namespace alx {
         }
 
         variant walker::invoke_dot(const dot_resolved& r, const varvec& _tree, walker& _w,
-                                   std::vector<call_arg>& _args) {
+                                   call_arg_buf& _args) {
             std::string func_name = r.key.is<std::string>() ? r.key.to<std::string>() : "";
             if (func_name.empty())
                 throw script_exception{error_type::NameError, std::string("empty function name")};
@@ -3390,13 +3488,8 @@ namespace alx {
                             impl_import* ent = r.slot_owner ? r.slot_owner : _w.state.current;
                             return walker::invoke_def(ent, ca, func_name, _tree, _w, _args);
                         }
-                        if (ca->is_native()) {
-                            variant ret_slot;
-                            fwrap_native fw(walker::native_arg_ptrs(_args, _w),
-                                            &ret_slot, &_w.state.current->m_store, &_w);
-                            ca->m_fn(fw);
-                            return ret_slot;
-                        }
+                        if (ca->is_native())
+                            return invoke_native(ca->m_fn, _args, &_w.state.current->m_store, nullptr, _w);
                     }
                 }
                 throw script_exception{error_type::NameError,
@@ -3413,13 +3506,8 @@ namespace alx {
                             if (auto* ca = anyptr_ex<call_able>::as(ap)) {
                                 if (ca->is_def())
                                     return walker::invoke_def(_w.state.current, ca, func_name, _tree, _w, _args);
-                                if (ca->is_native()) {
-                                    variant ret_slot;
-                                    fwrap_native fw(walker::native_arg_ptrs(_args, _w), &ret_slot,
-                                                    &_w.state.current->m_store, &_w);
-                                    ca->m_fn(fw);
-                                    return ret_slot;
-                                }
+                                if (ca->is_native())
+                                    return invoke_native(ca->m_fn, _args, &_w.state.current->m_store, nullptr, _w);
                             }
                         }
                         dot_call_fail(r, p, DotMiss::None);
@@ -3434,13 +3522,8 @@ namespace alx {
                                 if (ca->is_def())
                                     return walker::invoke_def(r.slot_owner, ca, func_name,
                                                               _tree, _w, _args);
-                                if (ca->is_native()) {
-                                    variant ret_slot;
-                                    fwrap_native fw(walker::native_arg_ptrs(_args, _w), &ret_slot,
-                                                    &r.slot_owner->m_store, &_w);
-                                    ca->m_fn(fw);
-                                    return ret_slot;
-                                }
+                                if (ca->is_native())
+                                    return invoke_native(ca->m_fn, _args, &r.slot_owner->m_store, nullptr, _w);
                             }
                         }
 
@@ -3458,13 +3541,8 @@ namespace alx {
                         if (lv && lv->is<anyptr>()) {
                             const anyptr& lap = lv->to<anyptr>();
                             if (auto* ca = anyptr_ex<call_able>::as(lap)) {
-                                if (ca->is_native()) {
-                                    variant ret_slot;
-                                    fwrap_native fw(walker::native_arg_ptrs(_args, _w),
-                                                    &ret_slot, &link->m_store, &_w);
-                                    ca->m_fn(fw);
-                                    return ret_slot;
-                                }
+                                if (ca->is_native())
+                                    return invoke_native(ca->m_fn, _args, &link->m_store, nullptr, _w);
                             }
                         }
                         throw script_exception{error_type::NameError,
@@ -3476,13 +3554,8 @@ namespace alx {
                         if (native && native->is<anyptr>()) {
                             auto* ca = anyptr_ex<call_able>::as(native->to<anyptr>());
                             if (ca && ca->is_native()) {
-                                variant ret_slot;
                                 data_store* store = r.link_owner ? &r.link_owner->m_store : &_w.state.current->m_store;
-                                fwrap_native fw(walker::native_arg_ptrs(_args, _w),
-                                                &ret_slot, store, &_w);
-                                fw.m_area = ca->m_area;
-                                ca->m_fn(fw);
-                                return ret_slot;
+                                return invoke_native(ca->m_fn, _args, store, ca->m_area, _w);
                             }
                         }
                         throw script_exception{error_type::NameError,
@@ -3850,7 +3923,7 @@ namespace alx {
             if (!_w.state.frames->empty()) {
                 auto& cf = _w.state.frames->back();
                 uint_64 vi = cf.var_map.get(_name);
-                if (vi != uint_64_npos && vi >= cf.base)
+                if (vi != uint_64_npos && !(vi & scope_frame::ROOT_TAG) && vi >= cf.base)
                     throw script_exception{error_type::NameError,
                                            std::string("Name conflict: '" + _name + "' already defined as variable")};
             } else {

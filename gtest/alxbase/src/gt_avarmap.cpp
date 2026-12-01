@@ -187,3 +187,17 @@ TEST(gt_avarmap, mixed_operations) {
     vmap["null"] = alx::variant();
     ASSERT_TRUE(vmap["null"].null());
 }
+
+TEST(gt_avarmap, peek) {
+    alx::varmap vmap{{"a", 1}, {"s", "text"}};
+    ASSERT_EQ(vmap.peek("a")->to<int>(), 1);
+    ASSERT_EQ(vmap.peek("s")->to<std::string>(), "text");
+    ASSERT_EQ(vmap.peek("absent"), nullptr);
+
+    const alx::varmap& cvmap = vmap;
+    ASSERT_EQ(cvmap.peek("a")->to<int>(), 1);
+    ASSERT_EQ(cvmap.peek("absent"), nullptr);
+
+    *vmap.peek("a") = 7;
+    ASSERT_EQ(vmap.value("a").to<int>(), 7);
+}

@@ -7,15 +7,15 @@
  * Copyright (c) 2026 AlexisVon
  * SPDX-License-Identifier: MIT
  ******************************************************************************/
+#include "ascript_base.h"
 #include "ascript_lex.h"
 #include "astring.h"
-#include <unordered_map>
 
 namespace alx {
     namespace script {
 
         // Reserved words: is_reserved_name() and the host-side set_extend/set_define gate on this table.
-        static const std::unordered_map<std::string, tk_enum> s_keywords = {
+        static const script_map_readmore<std::string, tk_enum> s_keywords = {
             {"var", T_VAR},
             {"def", T_DEF},
             {"if", T_IF},

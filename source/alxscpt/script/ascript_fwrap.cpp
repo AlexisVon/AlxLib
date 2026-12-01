@@ -177,14 +177,14 @@ namespace alx {
             return true;
         }
 
-        fwrap_native::fwrap_native(std::vector<variant*>&& _args, variant* _ret,
+        fwrap_native::fwrap_native(variant* const* _args, size_t _argc, variant* _ret,
                                    data_store* _store, walker* _ws)
-            : fwrap_common_impl(_store, _ws), m_args(std::move(_args)), m_ret(_ret) {}
+            : fwrap_common_impl(_store, _ws), m_args(_args), m_argc(_argc), m_ret(_ret) {}
 
-        size_t fwrap_native::size() const { return m_args.size(); }
+        size_t fwrap_native::size() const { return m_argc; }
 
         variant& fwrap_native::operator[](size_t _i) const {
-            if (_i >= m_args.size() || !m_args[_i])
+            if (_i >= m_argc || !m_args[_i])
                 throw script_exception{error_type::IndexError,
                                        std::string("argument index out of range: ") +
                                            std::to_string(_i)};
@@ -243,10 +243,15 @@ namespace alx {
                 variant ret;
                 // A local copy: the callee writes through pointers into it, not into the caller's vector
                 varvec va(_args);
-                std::vector<variant*> ptrs;
-                ptrs.reserve(va.size());
-                for (auto& a : va) ptrs.push_back(&a);
-                fwrap_native fw(std::move(ptrs), &ret, m_store, m_ws);
+                variant* sbuf[walker::call_arg_buf::INLINE_CAP];
+                std::vector<variant*> hbuf;
+                variant** ptrs = sbuf;
+                if (va.size() > walker::call_arg_buf::INLINE_CAP) {
+                    hbuf.resize(va.size());
+                    ptrs = hbuf.data();
+                }
+                for (size_t i = 0; i < va.size(); ++i) ptrs[i] = &va[i];
+                fwrap_native fw(ptrs, va.size(), &ret, m_store, m_ws);
                 fw.m_area = ca->m_area;
                 ca->m_fn(fw);
                 delete rl;
@@ -264,7 +269,8 @@ namespace alx {
             std::string fn = ca->m_def->size() >= 2 && (*ca->m_def)[1].is<std::string>()
                                  ? (*ca->m_def)[1].to<std::string>()
                                  : std::string();
-            auto args = walker::scan_call_args(tree, 2, *m_ws);
+            walker::call_arg_buf args;
+            walker::scan_call_args(tree, 2, *m_ws, args);
             variant result = walker::invoke_def(m_ws->state.current, ca, fn, tree, *m_ws, args);
             delete rl;
             return result;

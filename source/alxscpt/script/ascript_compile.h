@@ -12,17 +12,16 @@
 
 #include "abytes.h"
 #include "ascript.h"
-#include "avariant.h"
+#include "ascript_base.h"
 #include <list>
 #include <string>
-#include <unordered_map>
 
 namespace alx {
     namespace script {
 
         struct compile_result {
             // Module key ("@" + 16 hex of path+content hash) -> varmap {path, resolved, ast}
-            std::unordered_map<std::string, variant> modules;
+            script_map_readmore<std::string, variant> modules;
             // Paths nothing resolved: a non-empty list marks the product not self-contained
             std::list<std::string> imports;
             std::list<std::string> links;

@@ -43,8 +43,8 @@ namespace alx {
                        const std::string& _file_path,
                        const std::list<std::string>& _search_paths,
                        size_t _max_nest,
-                       const map_read<std::string, native_func>* _ext_table,
-                       const map_read<std::string, variant>* _def_table,
+                       const script_map_readmore<std::string, native_func>* _ext_table,
+                       const script_map_readmore<std::string, variant>* _def_table,
                        compile_result* _embed_out,
                        const std::string& _embed_etype,
                        uint_64 _embed_vtype,
@@ -232,8 +232,8 @@ namespace alx {
 
         varvec parser::parse(const bytes_view& _source, const std::string& _file_path,
                              const std::list<std::string>& _search_paths,
-                             const map_read<std::string, native_func>* _ext_table,
-                             const map_read<std::string, variant>* _def_table,
+                             const script_map_readmore<std::string, native_func>* _ext_table,
+                             const script_map_readmore<std::string, variant>* _def_table,
                              const size_t _max_nest, bool _debug,
                              const alx::signal<const compile_error&>* _on_error) {
             token_list tl;
@@ -245,8 +245,8 @@ namespace alx {
 
         varvec parser::parse_body(const bytes_view& _source, const std::string& _file_path,
                                   const std::list<std::string>& _search_paths,
-                                  const map_read<std::string, native_func>* _ext_table,
-                                  const map_read<std::string, variant>* _def_table,
+                                  const script_map_readmore<std::string, native_func>* _ext_table,
+                                  const script_map_readmore<std::string, variant>* _def_table,
                                   bool _debug) {
             token_list tl;
             tl.tokenize(_source, nullptr, _file_path);

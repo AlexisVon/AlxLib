@@ -269,7 +269,7 @@ alx::varmap m;                       // ordered string -> variant map, in key or
 m.insert("port", 8080);              // a key already there is replaced; the entry comes back
 m.try_emplace("port", 9090);         // a key already there keeps its value; {it, false} comes back
 m["name"] = "alx";                   // a key that is absent is created with a default, then assigned
-m.contain("port");  m.value("port", 0);  m.erase("port");  m.clear();
+m.contain("port");  m.value("port", 0);  m.peek("port");  m.erase("port");  m.clear();
 alx::variant removed = m.take("port"); // removed and handed over by move; a null variant when absent
 for (auto it = m.begin(); it != m.end(); ++it) it.key(), it.value();
 
@@ -278,6 +278,8 @@ alx::varlst lst;   lst.push_back(1);                        // std::list<variant
 ```
 
 `varmap` / `varvec` / `varlst` are all **deep-copy value types** and can be built straight from a standard container: `varmap(std::map<std::string,int>)`, `varvec(std::vector<T>)`, `varlst(std::list<T>)`.
+
+**`peek(key)`** is the pointer read: the stored value or `nullptr` when the key is absent — `const variant*` on a const map, `variant*` otherwise. It is one lookup with no iterator, and the pointer carries the same lifetime as `value()`'s reference (`json_object` inherits the same form).
 
 ### 3.5 Path navigation `select`
 
@@ -817,11 +819,15 @@ The 24 cases of `gtest/alxbase/src/gt_ahash.cpp` pin the vectors, the constexpr/
 
 ## 15. Map containers (`amap.h` / `amap_std.h`)
 
-`alx::map_btree<Key, Value, IsOwnPtr = false>` is an ordered associative container: a subset of `std::map`'s interface, not a drop-in replacement. The storage is a high-fanout B-tree of fixed-size nodes (~512 B, fanout computed at compile time from `sizeof(value_type)`), so a lookup touches about one node per level and iteration walks entries in place. **`peek(key)`** answers a pointer to the stored value (`nullptr` when absent) instead of an iterator — `const Value*` on a const map, `Value*` otherwise — which is the form to use on a hot read path; the pointer follows the reference's lifetime (any insert or erase invalidates it).
+**Family contract.** All five containers answer the same surface and semantics, so any one can take another's role at a call site (storage, speed and memory differ): `size` / `empty` / `clear` / `reserve` / `swap`, `find` / `contains` / `count` / `cannot_contain` / `value` / `peek`, `insert` / `emplace` / `try_emplace` / `operator[]`, `erase(key)` (0/1) / `erase(iterator)` (successor) / `take`, `begin` / `end` / `cbegin` / `cend`, copy / move, and construction from an `initializer_list`. `insert` and `emplace` overwrite a known key and answer an iterator; `try_emplace` keeps the first value and leaves its arguments untouched on a hit; `take` removes without releasing; `value(key, default)` never inserts (the default is a shared static); `peek` answers a pointer or `nullptr`; `cannot_contain` answers `true` only when the key is certainly absent — `false` never proves presence (exact on the ordered and std-backed maps, structural on `map_hash` and `map_read`); `reserve` is a capacity hint, a no-op on `map_btree` and `map_std`. Iteration order is contractual only for `map_btree` (key order). Any insert or erase may invalidate iterators and references; overwriting a known key leaves them in place; a key must never be modified through an iterator. A throwing insert releases what it allocated and leaves the map's entries unchanged: `map_btree` reserves the nodes its split chain will consume before placing an entry, and a throw rolls the slot shift back (Key and Value moves must not throw). `IsOwnPtr` exists on every map; `Hash` only on the native maps; `base()` exists only on a non-owning std-backed adapter. No container synchronizes internally.
 
-`alx::map_hash<Key, Value, IsOwnPtr = false, Hash = hash::auto_64>` is the unordered sibling (§15.2): the same interface and semantics, plus `reserve`, with iteration in no contractual order.
+`alx::map_btree<Key, Value, IsOwnPtr = false>` is an ordered associative container: a subset of `std::map`'s interface, not a drop-in replacement. The storage is a high-fanout B-tree of fixed-size nodes (~512 B, fanout computed at compile time from `sizeof(value_type)`), so a lookup touches about one node per level and iteration walks entries in place. **`peek(key)`** answers a pointer to the stored value (`nullptr` when absent) instead of an iterator — `const Value*` on a const map, `Value*` otherwise — which is the form to use on a hot read path; the pointer follows the reference's lifetime (a new entry or an erase may invalidate it; overwriting a known key leaves it in place).
 
-`alx::map_read<Key, Value, IsOwnPtr = false, Hash = hash::auto_64>` is the read-optimized sparse sibling (§15.3): flat open addressing over a dense one-byte tag array, four to eight times a dense map's memory, recommended for a finite element set built once and then read; iteration is in no contractual order.
+`alx::map_hash<Key, Value, IsOwnPtr = false, Hash = hash::auto_64>` is the unordered sibling (§15.2): the same interface and semantics, with iteration in no contractual order.
+
+`alx::map_read<Key, Value, IsOwnPtr = false, Hash = hash::auto_64>` is the read-optimized sparse sibling (§15.3): flat open addressing over a dense one-byte tag array, twice to four times a dense map's memory, recommended for a finite element set built once and then read; iteration is in no contractual order.
+
+`alx::map_ustd<Key, Value, IsOwnPtr = false>` and `alx::map_std<Key, Value, IsOwnPtr = false>` are std-backed adapters (§15.5): `std::unordered_map` / `std::map` storage behind the same interface and semantics as `map_hash` / `map_btree` (`insert` and `emplace` overwrite a known key, `try_emplace` keeps the first value, `take`, `value`, `peek`), `IsOwnPtr` included, no `Hash` parameter (`std::hash` / `std::less`); `reserve` exists on both, a no-op on `map_std`. Their purpose is a backend a container choice can be swapped to without touching call sites.
 
 ### 15.1 Basic use
 
@@ -829,7 +835,7 @@ The 24 cases of `gtest/alxbase/src/gt_ahash.cpp` pin the vectors, the constexpr/
 #include "amap.h"
 
 alx::map_btree<std::string, int> m;
-m.insert("a", 1);                       // insert or overwrite -- never fails on a known key
+m.insert("a", 1);                       // insert or overwrite -- a known key is never rejected
 m["b"] = 2;                             // default-constructs the value when absent
 m.insert(std::make_pair(std::string("c"), 3));
 for (const auto& e : m) { /* key order */ }
@@ -837,7 +843,7 @@ alx::map_btree<std::string, int>::iterator it = m.find("b");
 m.erase("a");
 ```
 
-Interface subset: `size` / `empty` / `clear` / `swap`, `find` / `contains` / `count` / `value` (the stored value, or the given default when the key is absent — a shared static when the argument is omitted, so a kept reference stays valid; nothing is inserted), `insert` (five overloads), `emplace`, `try_emplace` (insert only when the key is absent; the arguments are untouched on a known key), `operator[]`, `erase(key)` (answers 0/1), `erase(iterator)` (answers the successor) and `take(key)` (removes the entry and hands its value over undeleted), `begin` / `end` / `cbegin` / `cend`, copy and move. Copy is O(n) (the sorted source is appended in one pass); move construction is O(1), while move assignment first releases the target's old entries. No `reserve`, no `at`, no internal synchronization.
+The family contract above is the interface; on this map copy is O(n) (the sorted source is appended in one pass), move construction is O(1), and move assignment first releases the target's old entries. No `at`, no internal synchronization.
 
 Semantics that differ from `std::map`:
 
@@ -845,7 +851,9 @@ Semantics that differ from `std::map`:
 - **`value_type` is `std::pair<Key, Value>`** — the key is not const. Writing through `it->first` compiles and breaks the ordering invariant; a key must not be modified once inserted.
 - **Invalidation is wider**: inserting a new entry or erasing shifts entries inside a node and moves them between nodes when a split or merge fires, so both invalidate iterators and references/pointers into entries. Overwriting a known key leaves the entries in place: a plain map keeps the pointed-to object, while an owning map deletes the replaced pointee — and with it every reference to the old value (`varmap::value()` included).
 - `erase(iterator)` answers a valid successor, but finds it again by key after the rebalance: one key copy plus one lookup. Use `erase(key)` when the successor is not needed.
-- Key and mapped type must be default constructible, copyable and movable; `Key` is ordered by `operator<`. Iteration is in key order.
+- Key and mapped type must be default constructible, copyable and movable, and their moves must not throw (an insert moves entries in place); `Key` is ordered by `operator<`. Iteration is in key order.
+
+**Exception path**: a throw from the entry's construction leaves the map unchanged (an owning map releases the clone it made, and the slot shift is rolled back); an overwrite builds its fresh value before touching the stored one, so a throwing copy leaves the stored value as it was; the nodes the split chain will consume are reserved before the entry is placed, so a failed reservation releases its spares and rethrows with the map unchanged too. None of these paths leaks or deletes twice, and the map is reusable.
 
 An optional third template argument turns pointer ownership on (the default is off):
 
@@ -857,14 +865,14 @@ With `IsOwnPtr = true` the mapped type must be a pointer: erase, clear and destr
 
 ### 15.2 Unordered map (`map_hash`)
 
-`alx::map_hash<Key, Value, IsOwnPtr = false, Hash = hash::auto_64>` is the unordered sibling, with the same interface and semantics as `map_btree` (insert overwrites, `try_emplace` keeps the first value, `erase(iterator)` answers the successor, `take`, `value(key, default)`), plus `reserve` and `cannot_contain`.
+`alx::map_hash<Key, Value, IsOwnPtr = false, Hash = hash::auto_64>` is the unordered sibling, with the same interface and semantics as `map_btree` (insert overwrites, `try_emplace` keeps the first value, `erase(iterator)` answers the successor, `take`, `value(key, default)`); its `reserve` preallocates for a known size. Its `cannot_contain` is a structural probe: the linear block compares keys, while the bucket and two-zone shapes answer from slot flags and hash fragments, so a `false` there can mean "not proven absent" rather than "present".
 
 ```cpp
 #include "amap.h"
 
 alx::map_hash<std::string, int> h;
 h.reserve(1024);                        // room for 1024 entries without a rehash
-h.insert("a", 1);                       // insert or overwrite -- never fails on a known key
+h.insert("a", 1);                       // insert or overwrite -- a known key is never rejected
 h["b"] = 2;
 for (const auto& e : h) { /* position order: an implementation detail, never promised */ }
 ```
@@ -873,7 +881,7 @@ How it differs:
 
 - **`peek(key)` is the fast read**: `const Value*` / `Value*`, `nullptr` when absent, no 40-byte iterator and no `end()` comparison. The probe behind it is the same one `find` uses, forced inline so a call site inside the `.so` does not pay an out-of-line call; the pointer follows the reference's lifetime.
 - **The storage climbs a ladder**: a map starts as four slots scanned in order with no hash, the fifth entry promotes it to a bucket table (a hash picks a bucket of four slots, a full bucket doubles the table), and past 16 buckets it becomes two zone arrays with 4-entry chains. The linear block, a bucket and a chain each bound a scan to four key comparisons; the linear block pays no hash, every other shape pays one. `clear()` returns a map to the linear shape and keeps its four-slot block for reuse; a shape never moves back down on its own.
-- **Invalidation is wider**: any insert or erase may move entries between the shapes and rebuild the table, so both invalidate every iterator and reference. No `reserve` in the middle of an iteration.
+- **Invalidation is wider**: a new entry can demote entries between the two slot zones and a growth rebuilds the table, so a new entry or an erase may invalidate iterators and references; overwriting a known key leaves them in place. No `reserve` in the middle of an iteration.
 - **The `Hash` argument must keep its low and high 32-bit halves independent** — the low half homes an entry and the high half places it after a demotion, and the bucket index mixes both halves, so a hash with one constant half still spreads (a hash equal for every key remains a contract violation and degenerates). `hash::auto_64` (the default) and its two sources carry the requirement; `fnv_64` shares the interface but not the quality gate behind the second segment.
 - **A pointer `Key` is stored, compared and hashed by address**, so a `const char*` key compares pointers and is almost never what is meant; use `std::string`. A floating-point NaN key never equals itself and cannot be found — contract, not defended.
 - **`cannot_contain(key)` is a one-sided probe**: in the linear block it compares the keys (an exact answer after at most four), in the bucket and two-zone shapes it is structural (slot flags and a six-bit hash fragment, no key comparison). `true` means the key is certainly absent; `false` means only "not proven absent" — never read it as presence, ask `contains` when the answer matters. The same fragment lets `find` and the insert probe skip the key comparison when it differs (about 63 of 64 mod conflicts).
@@ -895,8 +903,8 @@ if (const int* v = r.peek("a")) { /* the hot read */ }
 How it differs:
 
 - **A read is one hash, one tag byte, and a key compare only on a fingerprint match**: the table is flat open addressing, its slots carry a 1-byte tag (0 = empty, otherwise a seven-bit fingerprint of the hash) packed in a separate array, so 64 tags share a cache line and a miss usually stops at the first one. `peek` is force-inlined; there is no iterator and no `end()` comparison on the read path.
-- **Sparse by design**: the capacity is a power of two, and live entries plus tombstones stay within [1/8, 1/4] of it -- an insert that would take the sum past 1/4 doubles the table, and a key-erase that leaves the tombstones outnumbering the live entries rehashes them away (to a power of two of four times the live count, so live entries land in the same band). That costs several times the memory of a dense map and is the measured knee (4x sparsity is where the miss curve flattens); the type is recommended for a finite element set that is built once and then read.
-- **Writes are plain open addressing with tombstones**: an erased slot keeps a tag the probe skips at the same cost as a fingerprint mismatch, and a later insert reuses it, so `erase` costs one probe and `erase(iterator)` answers the next occupied slot -- a conditional delete during iteration never meets an entry twice. Growth counts live entries plus tombstones against the quarter capacity, and a key erase whose tombstones outnumber the live entries rehashes, which clears them; an iterator erase never resizes, so a map drained that way keeps its slots for reuse until `clear()`. Any insert or erase invalidates iterators and references, and a pointer `Value`'s pointee is stable (the `IsOwnPtr` contract is `map_btree`'s).
+- **Sparse by design**: the capacity is a power of two, and live entries plus tombstones stay within [1/4, 1/2] of it -- an insert that would take the sum past 1/2 doubles the table, and a key-erase that leaves the tombstones outnumbering the live entries rehashes them away (to a power of two of twice the live count, so live entries land in the same band). That costs twice to four times the memory of a dense map -- the band is where read speed and memory trade -- and the type is recommended for a finite element set that is built once and then read.
+- **Writes are plain open addressing with tombstones**: an erased slot keeps a tag the probe skips at the same cost as a fingerprint mismatch, and a later insert reuses it, so `erase` costs one probe and `erase(iterator)` answers the next occupied slot -- a conditional delete during iteration never meets an entry twice. Growth counts live entries plus tombstones against half the capacity, and a key erase whose tombstones outnumber the live entries rehashes, which clears them; an iterator erase never resizes, so a map drained that way keeps its slots for reuse until `clear()`. A growth or shrink rehash invalidates iterators and references; overwriting a known key leaves them in place, and an iterator erase never resizes. A pointer `Value`'s pointee is stable (the `IsOwnPtr` contract is `map_btree`'s).
 - **Conversion is `conver<To>(src)`** (§15.4): `conver<map_read<std::string, int>>(u)` copies a std container (or any container with `begin`/`end`/`size`) into a fresh map, and `conver<To>(std::move(src))` moves the entries and empties the source.
 - **Iteration order is an implementation detail**, as for `map_hash`. The `Hash` requirement is the same shape (`hash::func<Hash, uint_64>`; home from the low bits, fingerprint from the top seven), a pointer `Key` is stored/compared/hashed by address, and no internal synchronization.
 
@@ -916,9 +924,29 @@ alx::map_read<std::string, int>  r2 = alx::conver<alx::map_read<std::string, int
 
 - The copy form takes `const From&`; the move form takes a non-const rvalue, moves every key and value and clears the source. A std container's key is `const Key`, so it is copied even on the move path.
 - Both sides must be plain (non-owning) containers: the conversion hands a raw pointer over as a pointer value, so an owning map on either side would leave its pointees owned twice and is a compile-time error — detach or consume it first.
-- Targets with a `reserve` (`map_hash`, `map_read`, `std::unordered_map`) are reserved to the source size first; the ordered ones have none. The header is separate so `amap.h` pulls no std container.
+- `conver` sizes the targets it holds a capacity overload for (`map_hash`, `map_read`, `std::unordered_map`); every other target takes the no-op path (the ordered maps' `reserve` is a no-op, and the adapters convert through `base()`). The conversion machinery stays in this header; `amap.h` itself carries the std-backed adapters (§15.5) and therefore `<map>` / `<unordered_map>`.
 - A hash target defaults its `Hash`; name it in the type argument when another is wanted (`alx::conver<alx::map_hash<std::string, int, false, MyHash>>(u)`). The ordered target needs `Key` ordered by `operator<`.
 
 The benchmarks are in `doc/base/design.md` §13: `map_btree` against `std::map` (iteration 2-20x faster; the narrow slot wins throughout; erase-heavy churn is the weak spot), `map_hash` against `std::unordered_map`, and `map_read` against the direct-array ceiling, the bare hash, `map_hash` and `std::unordered_map` (`map_bench --read`).
+
+### 15.5 std-backed adapters (`map_ustd` / `map_std`)
+
+`alx::map_ustd<Key, Value, IsOwnPtr = false>` and `alx::map_std<Key, Value, IsOwnPtr = false>` put the family surface over `std::unordered_map` / `std::map`. To a user they are family maps -- `insert`/`emplace` overwrite a known key and answer an iterator, `try_emplace` leaves a known key untouched, `take` removes without releasing, `value(key, default)` reads without inserting, `cannot_contain` answers exactly -- and the std container is only the storage: the base is private, and the public section is exactly the surface a family map offers. They add no data members, so a move or swap is the base's, and a plain copy is the base's copy. `IsOwnPtr` carries map_btree's ownership contract (a copy clones every pointee, insert-by-copy clones, insert-by-move adopts with the source pointer left null, `emplace` adopts, erase/clear/destruction delete, and `take` hands the pointer over undeleted). They take no `Hash` parameter (`std::hash` / `std::less`), and both have `reserve` (`map_std`'s is a no-op). Iteration order is the std container's (unordered / key order), not contractual.
+
+`base()` is the one std view -- mutable and const -- and it exists only on a non-owning adapter: a raw std view of an owning map would let the caller hand in pointers the map later deletes.
+
+```cpp
+alx::map_ustd<std::string, int> m;
+m.insert("a", 1);
+std::unordered_map<std::string, int> out = m.base();   // copy out
+out["b"] = 2;
+m.base() = std::move(out);                             // move a whole table in
+std::unordered_map<std::string, int> moved = std::move(m.base());  // move out; m stays valid, unspecified
+```
+
+- Conversion is a whole-table copy or move through `base()`, never a per-entry re-insertion; `conver` is not the path here (it still accepts an adapter as a source, since the surface has `begin`/`end`/`size`).
+- `value_type` is the std container's `std::pair<const Key, Value>` -- the key is const, unlike the family. The family contract already forbids modifying a key, so the difference only turns a forbidden write into a compile error.
+- `std::move(m.base())` leaves the adapter valid but unspecified (normally empty); do not read it before assigning or clearing.
+- No `at`, no `bucket_*`, no own iteration contract, no internal synchronization.
 
 ---

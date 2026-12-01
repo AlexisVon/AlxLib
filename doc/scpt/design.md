@@ -76,7 +76,7 @@ flowchart TB
 - **AST node types are enumerated**: `op_enum` (`uint_8`) is defined in `ascript_enum.h`; the `varvec[0]` the parser produces is a `variant(uint_8)`; the walker dispatches by O(1) indexing into the bare `op_func[O_ENUMSIZE]` array via `O_ENUMSIZE`
 - **var_map promote cache**: once `var_ptr()` finds a variable in an outer frame it promotes it into the current frame's var_map, so later accesses hit in O(1) and the repeated cross-frame hash disappears
 - **Token enum**: `tk_enum` is a plain enum (not an `enum class`) with separate literal/type tokens (`T_INT`/`T_FLOAT`/`T_STRING`/`T_BOOL`/`T_VEC`/`T_MAP`/`T_LST`/`T_TYPE`/`T_ENV`); `tojs`/`fmjs`/`print`/`input` are extension functions, not tokens
-- **Unified data_store storage**: all data (variables / defs / native functions / sub-entities / link modules / areas) is stored in `data_store` (`vector<variant> m_data` + `map_hash m_map` + `vector m_free`), exposing `find`/`store`/`remove`/`contain`. Script objects are accessed through `anyptr` (`call_able` unifies def/native, `link_area` holds the area object + natives). `fly_link` holds `data_store m_store` directly (the template data), and `fly_import` holds its template in `m_root` — an `impl_import` the init walk runs on directly, so a child imported during that walk binds its `m_parent` to a live object; `impl_fly_import` deep-copies the template from `fly->m_root.m_store` and re-points every cloned child (recursively) at the new instance. An instance holds a fly ref (`m_ref.ref()`) so that sharing among multiple instances cannot release it early. `mod_mng::release_fly` manages the fly lifetime passively
+- **Unified data_store storage**: all data (variables / defs / native functions / sub-entities / link modules / areas) is stored in `data_store` (`vector<variant> m_data` + `script_map_readmore m_map` + `vector m_free`), exposing `find`/`store`/`remove`/`contain`. Script objects are accessed through `anyptr` (`call_able` unifies def/native, `link_area` holds the area object + natives). `fly_link` holds `data_store m_store` directly (the template data), and `fly_import` holds its template in `m_root` — an `impl_import` the init walk runs on directly, so a child imported during that walk binds its `m_parent` to a live object; `impl_fly_import` deep-copies the template from `fly->m_root.m_store` and re-points every cloned child (recursively) at the new instance. An instance holds a fly ref (`m_ref.ref()`) so that sharing among multiple instances cannot release it early. `mod_mng::release_fly` manages the fly lifetime passively
 - **walker class encapsulation**: the `walker` class holds `walk_state state` + `mod_mng* mgr` + the static op dispatch table `s_ops`; every op function and helper is a walker static method, and `walk_tree()`/`walk_forest()` are walker member functions. The Engine holds a `mod_mng` + a `walker` and exposes functionality through the `engine` class and the `fwrap` interface
 - `fwrap::bind(name, func[, area])` — register a native function: no area → `m_store.store(name, anyptr<call_able>)`; with area → create a link_area → store the native into area->m_natives; a name already bound answers false and the existing binding stays
 - `fwrap::object()` — the C++ object currently bound to the area (`&m_area->m_object`)
@@ -107,6 +107,7 @@ source/alxscpt/
   script/
     ascript_enum.h                 — op_enum + tk_enum definitions
     ascript_base.h                 — base types (data_store, call_able, link_area, fly/impl, scope_frame, walk_state)
+    ascript_map.h                  — the private container configuration (script_map_* rows) and slot_map
     ascript_utils.h                — type utilities (type_pair, eq_cmp, cov_*, type_name_script, switch dispatch)
     ascript_lex.{h,cpp}            — Lexer
     ascript_dot.{h,cpp}            — Dot chain resolution (resolve_dot / step / get)
@@ -569,10 +570,10 @@ impl_link {
 };
 
 // base types
-data_store { vector<variant> m_data; map_hash<string,size_t> m_map; vector<size_t> m_free; };
+data_store { vector<variant> m_data; script_map_readmore<string,size_t> m_map; vector<size_t> m_free; };
 call_able  { bool m_is_def; union { const varvec* m_def; native_func m_fn; }; link_area* m_area = nullptr;
              int_32 home = -1; };   // frame index the def was declared in; -1 = module top level
-link_area  { anyptr m_object; map_hash<string, variant> m_natives; }; // variant(anyptr<call_able>)
+link_area  { anyptr m_object; script_map_readmore<string, variant> m_natives; }; // variant(anyptr<call_able>)
 ```
 
 - `fly_import` holds its template in `m_root`, `fly_link` a `data_store m_store` directly, with `res_mng` managing their lifetime uniformly
@@ -610,8 +611,8 @@ walk_state {
     const varvec* code = nullptr;
     impl_import* root = nullptr;           // = &walker::m_root
     impl_import* root_entity = nullptr;    // walk origin entity; read by the position/trace mapping
-    deque<scope_frame> frames_main;        // the global flat frame stack (its storage; never moved)
-    deque<scope_frame>* frames = &frames_main;  // the active stack; a yield service parks a walk by repointing
+    frame_stack frames_main;               // the global flat frame stack (high-water-mark pool over deque; never moved)
+    frame_stack* frames = &frames_main;    // the active stack; a yield service parks a walk by repointing
     impl_import* current = nullptr;        // = frames->back().ent (or root)
     src_pos top_pos;                       // position slot while no frame is live
     bool break_flag/cont_flag/ret_flag/tail_flag;
@@ -715,7 +716,7 @@ struct scope_frame {
     impl_import* ent = nullptr;
     size_t base = 0;                       // frame start offset in ent->m_store.m_data
     vector<size_t> free;                   // free offsets relative to base
-    slot_map<4> var_map;                   // name → absolute index in ent->m_store.m_data; 4 inline slots, promoted to a map_hash when full
+    slot_map<4> var_map;                   // name → absolute index in ent->m_store.m_data; 4 inline slots, promoted to a script_map_readmore table when full
     const call_able* def = nullptr;  // the running callable (null = eval/block); non-null marks the lookup boundary
     const slot_map<4>* prot = nullptr; // loop-head names this layer may not delete
     uint_8 flags = FF_NONE;                // frame flags: which control-flow flags the pop clears
@@ -724,16 +725,18 @@ struct scope_frame {
     explicit scope_frame(impl_import*);
     scope_frame(scope_frame&&);
     ~scope_frame();                        // resize ent->m_store.m_data to base
-    variant* find(const string&, size_t* idx=nullptr);
+    void rebind(impl_import*);             // reuse a parked frame in place without reconstructing slot_array/free
+    void release();                        // truncate ent->m_store.m_data to base and park the slot cleanly
+    variant* find(const string&, size_t* idx=nullptr, bool* is_root=nullptr);
     variant* store(const string&, const variant&);   // + variant&& overload
     bool remove(const string&);
     bool contain(const string&);
 };
 ```
 
-`scope_frame` is defined in `ascript_base.h` (implemented inline). Frames lie flat globally in `walk_state::frames_main` (`deque<scope_frame>`), reached through the `frames` pointer so a context can be parked by repointing it (the yield service parks a walk this way). `push_frame(entity*)` → the `max_stack` check → `frames->emplace_back(_ent ? _ent : current)`. `pop_frame()` → `frames->pop_back()` + restores `current`. `walk_state::var_ptr()` walks the global frame stack from `_from` (the top by default, or an `^` anchor): a frame with a non-null `def` is an activation boundary, so the walk jumps to `def->home` (the declaration frame) instead of descending into the caller; frames with a null `def` (block/loop/catch/eval) are transparent; `home < 0` ends the walk in `current->m_store.find(name)`. A hit in any lower frame is promoted into the top frame's var_map cache — **only when the walk started at the top** (`_from < 0`), because an anchored walk skipped the frames above its start.
+`scope_frame` is defined in `ascript_base.h` (implemented inline). Frames lie flat globally in `walk_state::frames_main` (`frame_stack`, a high-water-mark reuse pool over `std::deque<scope_frame>` with a cached `m_top` pointer so `back()` is one dereference and `emplace_back()` preserves element references), reached through the `frames` pointer so a context can be parked by repointing it (the yield service parks a walk this way). `push_frame(entity*)` → the `max_stack` check → `frames->emplace_back(_ent ? _ent : current)` (reusing a parked slot via `rebind()` when `m_depth < m_buf.size()`, avoiding deque chunk allocation and `slot_array` string churn). `pop_frame()` → `frames->pop_back()` (which calls `release()` to truncate `m_data`, clear `var_map`/`free`, and park the slot) + restores `current`. `walk_state::var_ptr()` takes an inline top-frame fast path and falls back to `var_ptr_slow()` to walk the global frame stack from `_from` (the top by default, or an `^` anchor): a frame with a non-null `def` is an activation boundary, so the walk jumps to `def->home` (the declaration frame) instead of descending into the caller; frames with a null `def` (block/loop/catch/eval) are transparent; `home < 0` ends the walk in `current->m_store.find_idx(name)`. Hits in a lower frame or in `current->m_store` (tagged with `ROOT_TAG` and validated against `data_store::m_remove_ver` via `scope_frame::root_ver`) are promoted into the top frame's `var_map` cache — **only when the walk started at the top** (`_from < 0`), because an anchored walk skipped the frames above its start.
 
-**Frames die inner-to-outer, always**: an error path leaves the pushed frames behind (there is no frame RAII), so every teardown of the active stack — `walk_state::clear()` (the walker's destructor and `reset()`), `run_entry`'s entry cleanup, and the yield service — goes through `walk_state::unwind_frames()` (`while (!empty()) pop_back()`), never `deque::clear()`; the yield service's parked-context spare deque follows the same rule inline. The order is load-bearing: a frame's destructor truncates its entity's store, which can free an import/link instance that a *lower* frame still names; destroying front-to-back frees the owner first and the lower frame's destructor then reads a freed entity (a real UAF this rule closed).
+**Frames die inner-to-outer, always**: an error path leaves the pushed frames behind (there is no frame RAII), so every teardown of the active stack — `run_entry`'s entry cleanup and the yield service via `walk_state::unwind_frames()` (`while (!empty()) pop_back()`), and `walk_state::clear()` (the walker's destructor and `reset()`) via `frame_stack::shrink_clear()` (unwinds live frames inner-to-outer first, then drops parked slots from the underlying deque) — always unwinds inner-to-outer, never raw `deque::clear()`; `~frame_stack()` and the yield service's parked-context `spare` stack enforce the same rule. The order is load-bearing: `release()` / `~scope_frame()` truncates its entity's store, which can free an import/link instance that a *lower* frame still names; destroying front-to-back frees the owner first and the lower frame then reads a freed entity. Parked frames retain `slot_map` key string buffers and `free` capacity up to the session's peak call depth until `walk_state::clear()` / `reset()` releases them.
 
 ### 4.2 The walker class
 
@@ -1929,7 +1932,7 @@ Calibration: `tools/script_bench` (i3-1315U / g++ -O3 on this machine), leaving 
 | the var_map promote cache: on an outer-frame hit the name→absolute idx is written into the current frame's var_map | one hash hit from then on |
 | anyptr dual semantics: cpy deep copy / ref shared reference counting | reference counting by tier |
 | argument binding moves into the frame (`pos_args`/`spread_map`/`spread_vec`, all local copies) | zero risk |
-| **`scope_frame::var_map` is `slot_map<4>`**: four inline slots scanned linearly, migrating into a heap hash in one go when full (the `hash` pointer *is* the promoted flag, and `clear()` clears only the hash so the slot area is never read again). It removes one node malloc per parameter plus the pointer chasing. N=4 is settled: the fixed per-frame construction cost (N string ctors, paid even by an empty frame) trades off inversely against the migration rate, and re-tuning the parameter is ≤1~2%, inside the bench drift, so it is not worth retuning | Measured (A/B ×3): fib(28) **-28.8%**, func_call **-9.2%**, while_count -4.2%, int_loop -3.3% |
+| **`scope_frame::var_map` is `slot_map<4>`**: four inline slots scanned linearly, replaced in place by the promoted map when full (raw storage that starts unconstructed -- a state byte picks uninit / linear / promoted -- so an empty frame pays nothing; the promoted map is built aside and moved in, and `clear()` keeps a promoted table promoted). It removes one node malloc per parameter plus the pointer chasing. N=4 is settled: the linear tier's scan trades off inversely against the migration rate, and re-tuning the parameter is ≤1~2%, inside the bench drift, so it is not worth retuning | Measured (A/B ×3): fib(28) **-28.8%**, func_call **-9.2%**, while_count -4.2%, int_loop -3.3% |
 | the `eval_arg` literal fast path: `!v[0].is<OPTYPE>()` returns `v[0]` directly (equivalent to `walk_tree`'s early return). `walk_tree` and the ops recurse into each other and GCC inlines only one level, so a literal operand otherwise costs a real call + prologue. **Unlike scalar literal inlining (§12.2), it does not touch the AST wrapping** (`[x]` is still a single-element varvec), it only skips one dispatch at runtime | Measured (A/B ×3 median): while_count **-14.3%**, ex_call0 -5.4%, float_arith -5.3%, int_loop -2.7%, string_concat -2.3%; GEOMEAN **-4.4%** |
 | `collect_native_args` drops `defer` (a `vector<pair<size_t,string>>`): pass 2 re-reads the AST directly for the names, removing one malloc per ex call and one string copy per var argument | Measured (the same A/B): ex_echo **-8.8%** |
 

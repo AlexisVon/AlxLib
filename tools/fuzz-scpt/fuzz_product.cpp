@@ -16,7 +16,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* _data, size_t _size) {
     bytes src(_data, _size);
     e->reset();
     const bool embed = (_size & 1) != 0;
-    bytes product = e->compile(bytes_view(src), fuzz::home_dir(), false, embed);
+    alx::script::compile_options opt;
+    opt.embed = embed;
+    bytes product = e->compile(bytes_view(src), fuzz::home_dir(), opt);
     if (product.empty()) return 0;
     (void) e->exec(bytes_view(product), fuzz::home_dir());
     return 0;

@@ -44,6 +44,37 @@ namespace alx {
         };
 
         /**
+         * \brief Payload format produced by engine::compile()
+         */
+        enum class compile_target : uint_8 {
+            /// Bytecode only (default; smallest product, fastest load)
+            bc = 0,
+            /// AST only (skips emit; emitted on load under the host engine's settings)
+            ast = 1,
+            /// Both bytecode and AST (independently compressed and authenticated)
+            both = 2,
+        };
+
+        /**
+         * \brief Options controlling engine::compile()
+         */
+        struct compile_options {
+            /// Compress the payload with LZ4
+            bool compress = false;
+            /// Resolve and inline every import; link and env become compile errors
+            bool embed = false;
+            /// Which payload(s) to emit into the .axp product
+            compile_target target = compile_target::bc;
+            /// Optional host payload stored as given (compressed when compress is set), never interpreted
+            bytes hint;
+            /// Secret/key used to encrypt bc & ast with AES-256-GCM (internal random salt + HKDF-SHA256);
+            /// empty produces an unencrypted product
+            bytes enc_key;
+            /// Encryption description / key identifier stored in the header and reported to hook_event::verify & prtinf
+            std::string enc_desc;
+        };
+
+        /**
          * \brief How a run failed, as reported by engine::result::error
          *
          * The values of UnknownError up to DivZeroError are pinned because a host maps one of
@@ -172,6 +203,9 @@ namespace alx {
             trap,
             /// A statement boundary, for position tracking; info is empty, read wkdt_pos()
             debug,
+            /// A compiled .axp binary is about to be decoded; info = {path, encrypted, desc};
+            /// when encrypted is true, write the secret/key into *hook_info::key
+            verify,
         };
 
         /**
@@ -268,6 +302,8 @@ namespace alx {
             variant info;
             /// Reject reason: write it only when returning false; the last write is the one kept
             std::string* desc;
+            /// Key output slot for hook_event::verify (non-null only on verify when encrypted is true); write the secret/key here
+            bytes* key = nullptr;
 
             /// Cookie from set_hook(), handed back on every event
             void* hkdt = nullptr;
@@ -590,18 +626,35 @@ namespace alx {
              * \brief Take a compiled product apart into readable pieces
              *
              * \param _axp Product of compile()
-             * \param _out Receives "ast" (text dump) and "info" (metadata), plus "modules"
+             * \param _out Receives "bc"/"ast" (text dump) and "info" (metadata), plus "modules"
              *             (key -> dump) and "hint" (the host payload in clear) when present
-             * \return false when _axp is not a well-formed product, or its payload does not undo
+             * \param _key Secret/key for an encrypted product; empty for unencrypted products
+             * \return false when _axp is not a well-formed product, is encrypted without a valid key,
+             *         or its payload does not undo
              */
-            static bool unpack(const bytes_view& _axp, varmap& _out);
+            static bool unpack(const bytes_view& _axp, varmap& _out,
+                               const bytes_view& _key = bytes_view());
             /**
-             * \brief Dump the AST of a compiled product, or of source text
+             * \brief Dump the AST of a compiled product (built with compile_target::ast or both), or of source text
              *
-             * \return The dump, or a line starting with "Error:" when _data is neither a product
-             *         nor source that stands on its own
+             * \param _data Compiled product or source text
+             * \param _key  Secret/key for an encrypted product; empty for unencrypted products or source
+             * \return The dump, or a line starting with "Error:" when _data is a product without AST,
+             *         is encrypted without a valid key, or source that does not parse
              */
-            static std::string prtast(const bytes_view& _data);
+            static std::string prtast(const bytes_view& _data,
+                                      const bytes_view& _key = bytes_view());
+            /**
+             * \brief Disassemble bytecode of a compiled product, or compile and disassemble source text
+             *
+             * \param _data Compiled product or source text
+             * \param _opt  Run bytecode optimisation passes when compiling from source or AST-only
+             *              product; ignored when _data already carries bytecode
+             * \param _key  Secret/key for an encrypted product; empty for unencrypted products or source
+             * \return The disassembly, or a line starting with "Error:" on failure
+             */
+            static std::string prtbc(const bytes_view& _data, bool _opt = true,
+                                     const bytes_view& _key = bytes_view());
             /// Reformat source: a statement per line, indented by brace; a lexical pass, no AST
             static bytes prtfmt(const bytes_view& _data);
 
@@ -770,30 +823,23 @@ namespace alx {
              * \param _data Source text
              * \param _home_dir Base relative imports resolve against, and the path the root module
              *                  is attributed to
-             * \param _cmps Compress the payload
-             * \param _embed Resolve and inline every import; link and env then become compile
-             *               errors, a relative import resolves against the importing module's own
-             *               directory, and an import that resolves to nothing fails the compile
-             * \param _hint Host payload stored as given, compressed when _cmps is set, and never
-             *              interpreted by the engine; an empty one leaves the key out
+             * \param _opt  Compile options (compress, embed, target, hint, encryption)
              * \return The product, or empty bytes when the source does not parse (the reason goes
              *         to on_cmpl)
              */
             virtual bytes compile(const bytes_view& _data,
-                                  const std::string& _home_dir, bool _cmps = false,
-                                  bool _embed = false,
-                                  const bytes_view& _hint = bytes_view()) const = 0;
+                                  const std::string& _home_dir,
+                                  const compile_options& _opt = compile_options()) const = 0;
 
             /**
              * \brief Compile a script file
              *
              * \param _path Script file; its directory becomes the home
-             * \param _hint Path of a file whose content becomes the payload, where the other
-             *              overload takes the payload itself
+             * \param _opt  Compile options (compress, embed, target, hint, encryption)
              * \return Empty bytes when the file cannot be read
              */
-            bytes compile(const std::string& _path, bool _cmps = false, bool _embed = false,
-                          const std::string& _hint = std::string()) const;
+            bytes compile(const std::string& _path,
+                          const compile_options& _opt = compile_options()) const;
 
         public:
             /// The name the script's type() gives _v; a loaded link names its own handles ahead of the host's type_ex

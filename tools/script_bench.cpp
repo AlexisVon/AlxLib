@@ -739,7 +739,7 @@ int main(int argc, char** argv) {
         ++total;
         if (b.setup) b.setup();
         bytes src(b.script);
-        bytes bin = eng->compile(bytes_view(src), ".", false, false);
+        bytes bin = eng->compile(bytes_view(src), ".");
         if (bin.empty()) {
             appendf(ERR, b.name.c_str(), "COMPILE", "FAIL", "-");
             continue;

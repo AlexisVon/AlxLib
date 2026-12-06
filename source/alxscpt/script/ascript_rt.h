@@ -290,8 +290,11 @@ namespace alx {
             static varmap pos_map(const scope_frame* _f, const walk_state& _st, impl_import* _root);
             static std::string walk_state_trace(walker& _w);
 
-            // _clear_insn = false (debug events) leaves the checkpoint counter alone, so the cadence holds
-            static bool call_hook(walker& _w, hook_event _type, variant _info, bool _clear_insn = true);
+            // _clear_insn = false (debug/verify events) leaves the checkpoint counter alone, so the cadence holds
+            static bool call_hook(walker& _w, hook_event _type, variant _info,
+                                  bool _clear_insn = true, bytes* _key_out = nullptr);
+            static bool call_verify_hook(walker& _w, const std::string& _path,
+                                         const varmap& _outer, bytes& _out_key);
 
             static void check_name_conflict(walker& _w, const std::string& _name);
             static bool is_simple_name(const std::string& _s);

@@ -956,12 +956,13 @@ The `compile_error` struct: `msg`, `row`/`col` (1-based, UTF-8 aware), `index` (
 **API** (one hook for all resource control — execution checkpoints + load gates in a single callback):
 
 ```cpp
-enum class hook_event { exec, import, link, trap, debug };
+enum class hook_event { exec, import, link, trap, debug, verify };
 
 struct hook_info {
     hook_event type;   // the event kind
-    variant info;      // exec: the checkpoint ordinal; import/link: the resolved absolute path; trap: {here: posmap, args?}; debug: empty (read the position through wkdt_pos)
+    variant info;      // exec: checkpoint ordinal; import/link: resolved absolute path; trap: {here: posmap, args?}; debug: empty (read via wkdt_pos); verify: {path, encrypted, desc}
     std::string* desc; // reject reason: an entity the engine provides (a hook that rejects writes *desc = "..." directly); the engine reads the last write
+    bytes* key;        // verify key output slot (non-null only on verify when encrypted is true)
     void* hkdt;        // host data (what set_hook was given, handed back on every event)
     const void* wkdt;  // read-only execution view: frames/entities/link/value types are queryable during the callback; arguments are never validated, the host owns that
     uint_64 freq;      // checkpoint frequency: the engine fills in the current interval and a callback may write it (the only reverse channel, see the trap section)
@@ -1140,7 +1141,7 @@ std::list<varmap> wkdt_fpos() const; // per level {row, col, ofst, file, func}
 - **A bare-statement slot (the single unified exit of `parse_stmt_or_block`: the one-statement bodies of if/else, while, for) is not covered**: there is no list there to hold a sibling node, and covering it would mean turning the branch slot into a list + making `op_if`/`op_while`/`op_for`/`op_switch`/`op_try` go through a forest (about 6 places) ⇒ **the AST shape would change**, contrary to the hard constraint above
 - **Expression parsing inserts nothing**: `iload_parse_expr` / an indirect call (`@"a.b"`) compile and run a **path string** on the spot, and a marker would overwrite the real position with the path's own 1:1 and push the statement out to `ast[2]` (the caller reads the statement at `ast[1]`) ⇒ explicitly switched off
 - The `.axp` root script and its modules both follow the engine's `debug_enable` through the same parser flag (`do_parse` / `load_module_ast` / `op_eval`)
-- **Dump**: a source dump (`prtast` given the source text) **shows the code only** (no instrumentation — it is there to read the logic); to see the instrumented form, hand **a debug-built `.axp` to `prtast`/`unpack`** and it shows whatever the product holds
+- **Dump**: a source dump (`prtast` given the source text) **shows the code only** (no instrumentation — it is there to read the logic); to see the instrumented AST form, compile with `debug_enable` and `compile_target::ast`/`both` and hand the `.axp` to `prtast`/`unpack`
 
 **op_debug** (during exec):
 
@@ -1380,8 +1381,9 @@ class engine {
 public:
     // ── Factory & static utilities ────────────────────────────
     static engine* create(const engine_config& cfg = engine_config());
-    static bool unpack(const bytes_view& data, varmap& out);
-    static string prtast(const bytes_view& data);
+    static bool unpack(const bytes_view& data, varmap& out, const bytes_view& key = {});
+    static string prtast(const bytes_view& data, const bytes_view& key = {});
+    static string prtbc(const bytes_view& data, bool opt = true, const bytes_view& key = {});
     static bytes prtfmt(const bytes_view& data);  // lex-level pretty print
     static string prtinf(const bytes_view& data); // .axp metadata dump
 
@@ -1432,10 +1434,9 @@ public:
     virtual result exec(const bytes_view& data, const string& home_dir) = 0;
     result exec(const string& file_path);
     virtual bytes compile(const bytes_view& data, const string& home_dir,
-                          bool cmps = false, bool embed = false,
-                          const bytes_view& hint = bytes_view()) const = 0;
-    bytes compile(const string& path, bool cmps = false, bool embed = false,
-                  const string& hint = string()) const;
+                          const compile_options& opt = compile_options()) const = 0;
+    bytes compile(const string& path,
+                  const compile_options& opt = compile_options()) const;
 
     // ── Type queries ──────────────────────────────────────────
     virtual string type(const variant& v) const = 0;                // the name type() gives

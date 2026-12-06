@@ -8,14 +8,19 @@
  * SPDX-License-Identifier: MIT
  ******************************************************************************/
 #include "ascript_compile.h"
+#include "aaes.h"
 #include "acompress.h"
 #include "afile.h"
+#include "aplatform.h"
+#include "ascript_emit.h"
 #include "ascript_lex.h"
 #include "ascript_parse.h"
 #include "ascript_utils.h"
 #include "avarsolid.h"
 #include "averify.h"
 #include <chrono>
+#include <cstring>
+#include <memory>
 #include <unordered_set>
 
 namespace alx {
@@ -45,9 +50,164 @@ namespace alx {
 
         // 512 MB cap on "size": not covered by sha256, and it must fit the int_32 lz4 decode below
         static constexpr uint_64 k_max_axp_inner = 512 * 1024 * 1024;
+        static constexpr size_t k_axp_salt_len = 16;
+        static constexpr size_t k_axp_nonce_len = 12;
+        static constexpr size_t k_axp_tag_len = 16;
+        static constexpr size_t k_axp_key_len = 32;
+
+        namespace {
+
+            void fill_random_bytes(uint_8* _dst, size_t _len) {
+                size_t off = 0;
+                while (off < _len) {
+                    uint_64 r = sys_rand();
+                    size_t chunk = (_len - off < sizeof(r)) ? (_len - off) : sizeof(r);
+                    std::memcpy(_dst + off, &r, chunk);
+                    off += chunk;
+                }
+            }
+
+            void hmac_sha256(const uint_8* _key, size_t _key_len, const uint_8* _msg,
+                             size_t _msg_len, uint_8 _out[32]) {
+                uint_8 kblock[64]{0};
+                if (_key_len > 64) {
+                    std::unique_ptr<verify> h(verify::create(verify::SHA_256));
+                    h->update(_key, _key_len);
+                    bytes d = h->bytedigest();
+                    std::memcpy(kblock, d.data(), 32);
+                } else if (_key_len > 0) {
+                    std::memcpy(kblock, _key, _key_len);
+                }
+
+                uint_8 ipad[64];
+                uint_8 opad[64];
+                for (size_t i = 0; i < 64; ++i) {
+                    ipad[i] = static_cast<uint_8>(kblock[i] ^ 0x36u);
+                    opad[i] = static_cast<uint_8>(kblock[i] ^ 0x5cu);
+                }
+
+                std::unique_ptr<verify> inner(verify::create(verify::SHA_256));
+                inner->update(ipad, 64);
+                if (_msg_len > 0) inner->update(_msg, _msg_len);
+                bytes idig = inner->bytedigest();
+
+                std::unique_ptr<verify> outer(verify::create(verify::SHA_256));
+                outer->update(opad, 64);
+                outer->update(idig.data(), 32);
+                bytes odig = outer->bytedigest();
+                std::memcpy(_out, odig.data(), 32);
+            }
+
+            void derive_axp_key(const bytes_view& _secret, const bytes_view& _salt,
+                                uint_8 _out[k_axp_key_len]) {
+                uint_8 prk[32];
+                hmac_sha256(_salt.data(), static_cast<size_t>(_salt.size()), _secret.data(),
+                            static_cast<size_t>(_secret.size()), prk);
+                static const uint_8 k_info[] = "alxscpt-axp-v1\x01";
+                hmac_sha256(prk, sizeof(prk), k_info, sizeof(k_info) - 1, _out);
+            }
+
+            void aad_put_u64(bytes& _buf, uint_64 _v) {
+                uint_8 b[8];
+                for (int i = 0; i < 8; ++i) b[i] = static_cast<uint_8>((_v >> (i * 8)) & 0xFFu);
+                _buf.append(b, 8);
+            }
+
+            void aad_put_slice(bytes& _buf, const void* _p, size_t _n) {
+                aad_put_u64(_buf, static_cast<uint_64>(_n));
+                if (_n > 0) _buf.append(static_cast<const uint_8*>(_p), _n);
+            }
+
+            bytes make_axp_aad(const std::string& _etype, uint_64 _vtype,
+                               const std::string& _desc, const bytes_view& _salt,
+                               const uint_8 _nonce[k_axp_nonce_len], const char* _section,
+                               bool _cmps, uint_64 _plain_size) {
+                bytes aad;
+                aad_put_slice(aad, _etype.data(), _etype.size());
+                aad_put_u64(aad, _vtype);
+                aad_put_slice(aad, _desc.data(), _desc.size());
+                aad_put_slice(aad, _salt.data(), static_cast<size_t>(_salt.size()));
+                aad.append(_nonce, k_axp_nonce_len);
+                aad_put_slice(aad, _section, std::strlen(_section));
+                uint_8 cf = _cmps ? 1 : 0;
+                aad.append(&cf, 1);
+                aad_put_u64(aad, _plain_size);
+                return aad;
+            }
+
+            bool encrypt_axp_section(bytes& _payload, const bytes_view& _secret,
+                                     const std::string& _etype, uint_64 _vtype,
+                                     const std::string& _desc, const bytes_view& _salt,
+                                     const char* _section, bool _cmps, uint_64 _plain_size,
+                                     bytes& _out_nonce, bytes& _out_tag) {
+                uint_8 nonce[k_axp_nonce_len];
+                fill_random_bytes(nonce, k_axp_nonce_len);
+                uint_8 key[k_axp_key_len];
+                derive_axp_key(_secret, _salt, key);
+
+                bytes aad = make_axp_aad(_etype, _vtype, _desc, _salt, nonce, _section, _cmps,
+                                         _plain_size);
+                _payload.detach();
+                aes_gcm<256> gcm(key, nonce);
+                if (!gcm.start(bytes_view(aad))) return false;
+                if (!_payload.empty() && !gcm.encrypt(_payload.data(), _payload.size()))
+                    return false;
+                uint_8 tag[k_axp_tag_len];
+                if (!gcm.finish(tag)) return false;
+
+                _out_nonce = bytes(nonce, k_axp_nonce_len);
+                _out_tag = bytes(tag, k_axp_tag_len);
+                return true;
+            }
+
+            bool decrypt_axp_section(const bytes& _stored, const varmap& _outer,
+                                     const bytes_view& _secret, const char* _section,
+                                     const char* _nonce_key, const char* _tag_key, bool _cmps,
+                                     uint_64 _plain_size, bytes& _out_plain) {
+                if (_secret.empty()) return false;
+                variant ev = _outer.value("enc");
+                if (!ev.is<varmap>()) return false;
+                const varmap& enc = ev.to<varmap>();
+
+                variant sv = enc.value("salt");
+                variant nv = enc.value(_nonce_key);
+                variant tv = enc.value(_tag_key);
+                if (!sv.is<bytes>() || !nv.is<bytes>() || !tv.is<bytes>()) return false;
+
+                const bytes& salt = sv.to<bytes>();
+                const bytes& nonce = nv.to<bytes>();
+                const bytes& tag = tv.to<bytes>();
+                if (salt.empty() || nonce.size() != k_axp_nonce_len || tag.size() != k_axp_tag_len)
+                    return false;
+
+                std::string etype = _outer.value("etype").to<std::string>("");
+                uint_64 vtype = _outer.value("vtype").to<uint_64>(0);
+                std::string desc = enc.value("desc").to<std::string>("");
+
+                uint_8 key[k_axp_key_len];
+                derive_axp_key(_secret, bytes_view(salt), key);
+                bytes aad = make_axp_aad(etype, vtype, desc, bytes_view(salt), nonce.data(),
+                                         _section, _cmps, _plain_size);
+
+                bytes buf(_stored.data(), _stored.size());
+                aes_gcm<256> gcm(key, nonce.data());
+                if (!gcm.start(bytes_view(aad))) return false;
+                if (!buf.empty() && !gcm.decrypt(buf.data(), buf.size())) return false;
+                uint_8 computed[k_axp_tag_len];
+                if (!gcm.finish(computed)) return false;
+
+                uint_8 diff = 0;
+                for (size_t i = 0; i < k_axp_tag_len; ++i) diff |= computed[i] ^ tag.data()[i];
+                if (diff != 0) return false;
+
+                _out_plain = std::move(buf);
+                return true;
+            }
+
+        }
 
         bool decompress_inner(const varmap& _outer, varvec& _out_ast,
-                              varmap& _out_modules) {
+                              varmap& _out_modules, const bytes_view& _key) {
             variant av = _outer.value("ast");
             if (!av.is<bytes>()) return false;
             const bytes& stored = av.to<bytes>();
@@ -56,7 +216,7 @@ namespace alx {
             if (!iv.is<varmap>()) return false;
             const varmap& info = iv.to<varmap>();
 
-            // the hash covers the stored bytes as written, the compressed form included
+            // the hash covers the stored bytes as written, the compressed/encrypted form included
             if (info.value("sha256").to<std::string>() != verify::exec(verify::SHA_256, stored))
                 return false;
 
@@ -64,12 +224,21 @@ namespace alx {
             uint_64 size = info.value("size").to<uint_64>(0);
             if (size > k_max_axp_inner) return false;
 
+            bytes plain;
+            const bytes* payload = &stored;
+            if (_outer.contain("enc")) {
+                if (!decrypt_axp_section(stored, _outer, _key, "ast", "ast_nonce", "ast_tag",
+                                         compressed, size, plain))
+                    return false;
+                payload = &plain;
+            }
+
             bytes inner;
             if (compressed) {
-                inner = compress::decoder_lz4::sexec(stored, static_cast<int_32>(size));
+                inner = compress::decoder_lz4::sexec(*payload, static_cast<int_32>(size));
                 if (inner.empty() || inner.size() != size) return false;
             } else {
-                inner = stored;
+                inner = *payload;
             }
             varmap inner_map;
             if (!varsolid::to_varmap(bytes_view(inner), inner_map)) return false;
@@ -84,7 +253,8 @@ namespace alx {
         bytes make_compile_binary(const std::string& _file, const varvec& _ast,
                                   const std::string& _etype, uint_64 _vtype,
                                   const compile_result& _result, bool _cmps,
-                                  const bytes_view& _hint) {
+                                  const bytes_view& _hint, const bytes_view& _enc_key,
+                                  const std::string& _enc_desc) {
             varmap outer;
             outer["etype"] = variant(_etype);
             outer["vtype"] = variant(_vtype);
@@ -120,14 +290,30 @@ namespace alx {
             bytes inner_bytes = varsolid::to_bytes(inner);
             uint_64 inner_size = inner_bytes.size();
             varmap info;
-            if (_cmps) {
-                info["compressed"] = variant(true);
-                outer["ast"] = variant(compress::encoder_lz4::sexec(inner_bytes));
-            } else {
-                info["compressed"] = variant(false);
-                outer["ast"] = variant(std::move(inner_bytes));
-            }
+            info["compressed"] = variant(_cmps);
             info["size"] = variant(inner_size);
+
+            bytes ast_payload =
+                _cmps ? compress::encoder_lz4::sexec(inner_bytes) : std::move(inner_bytes);
+            if (!_enc_key.empty()) {
+                uint_8 salt_buf[k_axp_salt_len];
+                fill_random_bytes(salt_buf, k_axp_salt_len);
+                bytes salt(salt_buf, k_axp_salt_len);
+                bytes ast_nonce, ast_tag;
+                if (!encrypt_axp_section(ast_payload, _enc_key, _etype, _vtype, _enc_desc,
+                                         bytes_view(salt), "ast", _cmps, inner_size, ast_nonce,
+                                         ast_tag))
+                    return bytes();
+                varmap enc_map;
+                enc_map["desc"] = variant(_enc_desc);
+                enc_map["salt"] = variant(std::move(salt));
+                enc_map["ast_nonce"] = variant(std::move(ast_nonce));
+                enc_map["ast_tag"] = variant(std::move(ast_tag));
+                outer["enc"] = variant(std::move(enc_map));
+            }
+
+            info["sha256"] = variant(verify::exec(verify::SHA_256, ast_payload));
+            outer["ast"] = variant(std::move(ast_payload));
 
             // "hintsize" presence marks a hint; its compression follows the ast's "compressed"
             if (!_hint.empty()) {
@@ -136,7 +322,6 @@ namespace alx {
                                       : variant(_hint.to_bytes());
             }
 
-            info["sha256"] = variant(verify::exec(verify::SHA_256, outer["ast"].to<bytes>()));
             outer["info"] = variant(std::move(info));
             return varsolid::to_bytes(outer);
         }
@@ -144,7 +329,8 @@ namespace alx {
         bytes make_bc_compile_binary(const std::string& _file, const bc_package& _pkg,
                                      const std::string& _etype, uint_64 _vtype,
                                      const compile_result& _result, bool _cmps,
-                                     const bytes_view& _hint, const varvec* _debug_ast) {
+                                     const bytes_view& _hint, const varvec* _debug_ast,
+                                     const bytes_view& _enc_key, const std::string& _enc_desc) {
             bytes bc_raw;
             if (!bc_encode_package(_pkg, bc_raw)) return bytes();
 
@@ -172,17 +358,35 @@ namespace alx {
                     now.time_since_epoch())
                     .count()));
 
+            const bool encrypted = !_enc_key.empty();
+            bytes salt;
+            varmap enc_map;
+            if (encrypted) {
+                uint_8 salt_buf[k_axp_salt_len];
+                fill_random_bytes(salt_buf, k_axp_salt_len);
+                salt = bytes(salt_buf, k_axp_salt_len);
+                enc_map["desc"] = variant(_enc_desc);
+                enc_map["salt"] = variant(salt);
+            }
+
             varmap info;
             info["compressed"] = variant(_cmps);
-            info["bc_size"] = variant(static_cast<uint_64>(bc_raw.size()));
-            if (_cmps) {
-                outer["bc"] = variant(compress::encoder_lz4::sexec(bc_raw));
-            } else {
-                outer["bc"] = variant(std::move(bc_raw));
+            const uint_64 bc_size = static_cast<uint_64>(bc_raw.size());
+            info["bc_size"] = variant(bc_size);
+            bytes bc_payload = _cmps ? compress::encoder_lz4::sexec(bc_raw) : std::move(bc_raw);
+            if (encrypted) {
+                bytes bc_nonce, bc_tag;
+                if (!encrypt_axp_section(bc_payload, _enc_key, _etype, _vtype, _enc_desc,
+                                         bytes_view(salt), "bc", _cmps, bc_size, bc_nonce,
+                                         bc_tag))
+                    return bytes();
+                enc_map["bc_nonce"] = variant(std::move(bc_nonce));
+                enc_map["bc_tag"] = variant(std::move(bc_tag));
             }
-            info["bc_sha256"] = variant(verify::exec(verify::SHA_256, outer["bc"].to<bytes>()));
+            info["bc_sha256"] = variant(verify::exec(verify::SHA_256, bc_payload));
+            outer["bc"] = variant(std::move(bc_payload));
 
-            // Optional debug AST payload, independently compressed & verified so runtime never touches it
+            // Optional AST payload, independently compressed & authenticated so runtime never touches it
             if (_debug_ast && !_debug_ast->empty()) {
                 varmap inner;
                 inner["::"] = variant(*_debug_ast);
@@ -192,14 +396,24 @@ namespace alx {
                     inner["modules"] = variant(std::move(mods));
                 }
                 bytes inner_bytes = varsolid::to_bytes(inner);
-                info["size"] = variant(static_cast<uint_64>(inner_bytes.size()));
-                if (_cmps) {
-                    outer["ast"] = variant(compress::encoder_lz4::sexec(inner_bytes));
-                } else {
-                    outer["ast"] = variant(std::move(inner_bytes));
+                const uint_64 ast_size = static_cast<uint_64>(inner_bytes.size());
+                info["size"] = variant(ast_size);
+                bytes ast_payload =
+                    _cmps ? compress::encoder_lz4::sexec(inner_bytes) : std::move(inner_bytes);
+                if (encrypted) {
+                    bytes ast_nonce, ast_tag;
+                    if (!encrypt_axp_section(ast_payload, _enc_key, _etype, _vtype, _enc_desc,
+                                             bytes_view(salt), "ast", _cmps, ast_size, ast_nonce,
+                                             ast_tag))
+                        return bytes();
+                    enc_map["ast_nonce"] = variant(std::move(ast_nonce));
+                    enc_map["ast_tag"] = variant(std::move(ast_tag));
                 }
-                info["sha256"] = variant(verify::exec(verify::SHA_256, outer["ast"].to<bytes>()));
+                info["sha256"] = variant(verify::exec(verify::SHA_256, ast_payload));
+                outer["ast"] = variant(std::move(ast_payload));
             }
+
+            if (encrypted) outer["enc"] = variant(std::move(enc_map));
 
             if (!_hint.empty()) {
                 info["hintsize"] = variant(static_cast<uint_64>(_hint.size()));
@@ -211,7 +425,8 @@ namespace alx {
             return varsolid::to_bytes(outer);
         }
 
-        bool decompress_bc_inner(const varmap& _outer, bc_package& _out_pkg) {
+        bool decompress_bc_inner(const varmap& _outer, bc_package& _out_pkg,
+                                 const bytes_view& _key) {
             variant bv = _outer.value("bc");
             if (!bv.is<bytes>()) return false;
             const bytes& stored = bv.to<bytes>();
@@ -227,13 +442,22 @@ namespace alx {
             uint_64 size = info.value("bc_size").to<uint_64>(0);
             if (size == 0 || size > k_max_axp_inner) return false;
 
+            bytes plain;
+            const bytes* payload = &stored;
+            if (_outer.contain("enc")) {
+                if (!decrypt_axp_section(stored, _outer, _key, "bc", "bc_nonce", "bc_tag",
+                                         compressed, size, plain))
+                    return false;
+                payload = &plain;
+            }
+
             bytes raw;
             if (compressed) {
-                raw = compress::decoder_lz4::sexec(stored, static_cast<int_32>(size));
+                raw = compress::decoder_lz4::sexec(*payload, static_cast<int_32>(size));
                 if (raw.empty() || raw.size() != size) return false;
             } else {
-                if (stored.size() != size) return false;
-                raw = stored;
+                if (payload->size() != size) return false;
+                raw = *payload;
             }
             return bc_decode_package(bytes_view(raw), _out_pkg);
         }
@@ -391,16 +615,27 @@ namespace alx {
                 }
             }
 
+            void append_axp_header(const varmap& _vm, std::string& _out) {
+                variant etype_var = _vm.value("etype");
+                variant vtype_var = _vm.value("vtype");
+                if (etype_var.is<std::string>() && !etype_var.to<std::string>().empty())
+                    _out += ";; etype: " + etype_var.to<std::string>() + "\n";
+                if (vtype_var.is<uint_64>() && vtype_var.to<uint_64>(0) > 0)
+                    _out += ";; vtype: " + std::to_string(vtype_var.to<uint_64>()) + "\n";
+            }
+
         }
 
-        bool unpack(const bytes_view& _data, varmap& _out) {
+        bool unpack(const bytes_view& _data, varmap& _out, const bytes_view& _key) {
             varmap outer;
             if (!varsolid::to_varmap(_data, outer)) return false;
+            if (outer.contain("enc") && _key.empty()) return false;
 
             bool got_payload = false;
             varvec ast;
             varmap modules;
-            if (outer.contain("ast") && decompress_inner(outer, ast, modules)) {
+            if (outer.contain("ast")) {
+                if (!decompress_inner(outer, ast, modules, _key)) return false;
                 got_payload = true;
                 std::string dump;
                 format_vec(dump, ast, 0);
@@ -425,7 +660,7 @@ namespace alx {
 
             if (outer.contain("bc")) {
                 bc_package pkg;
-                if (!decompress_bc_inner(outer, pkg)) return false;
+                if (!decompress_bc_inner(outer, pkg, _key)) return false;
                 got_payload = true;
                 _out["bc"] = variant(bc_disasm_module(pkg.main_mod));
                 if (!pkg.modules.empty() && !_out.contain("modules")) {
@@ -445,6 +680,13 @@ namespace alx {
                                   "time"}) {
                 if (outer.contain(k)) info[k] = outer.value(k);
             }
+            if (outer.contain("enc") && outer.value("enc").is<varmap>()) {
+                info["encrypted"] = variant(true);
+                std::string ed = outer.value("enc").to<varmap>().value("desc").to<std::string>("");
+                if (!ed.empty()) info["enc_desc"] = variant(std::move(ed));
+            } else {
+                info["encrypted"] = variant(false);
+            }
             variant iv = outer.value("info");
             if (iv.is<varmap>()) info["info"] = iv;
             _out["info"] = variant(std::move(info));
@@ -463,36 +705,26 @@ namespace alx {
             return true;
         }
 
-        std::string prtast(const bytes_view& _data, engine* _eng) {
+        std::string prtast(const bytes_view& _data, engine* _eng, const bytes_view& _key) {
             varmap vm;
-            std::string result;
 
             if (varsolid::to_varmap(_data, vm)) {
-                auto append_header = [&] {
-                    variant etype_var = vm.value("etype");
-                    variant vtype_var = vm.value("vtype");
-                    if (etype_var.is<std::string>() && !etype_var.to<std::string>().empty())
-                        result += ";; etype: " + etype_var.to<std::string>() + "\n";
-                    if (vtype_var.is<uint_64>() && vtype_var.to<uint_64>(0) > 0)
-                        result += ";; vtype: " + std::to_string(vtype_var.to<uint_64>()) + "\n";
-                };
-
-                varvec ast;
-                varmap modules;
-                if (vm.contain("ast") && decompress_inner(vm, ast, modules)) {
-                    append_header();
+                if (vm.contain("ast")) {
+                    if (vm.contain("enc") && _key.empty())
+                        return "Error: encrypted binary\n";
+                    varvec ast;
+                    varmap modules;
+                    if (!decompress_inner(vm, ast, modules, _key))
+                        return "Error: corrupt or tampered binary\n";
+                    std::string result;
+                    append_axp_header(vm, result);
                     std::string out;
                     format_vec(out, ast, 0);
                     result += out + "\n";
                     return result;
                 }
-
-                bc_package pkg;
-                if (vm.contain("bc") && decompress_bc_inner(vm, pkg)) {
-                    append_header();
-                    result += bc_disasm_module(pkg.main_mod);
-                    return result;
-                }
+                if (vm.contain("bc"))
+                    return "Error: compiled binary does not contain AST\n";
             }
 
             {
@@ -510,12 +742,70 @@ namespace alx {
 
             // last resort: the host engine compiles (strict ext check); a null engine stops the recursion
             if (_eng) {
-                bytes compiled = _eng->compile(_data, "", false);
+                compile_options opt;
+                opt.target = compile_target::ast;
+                bytes compiled = _eng->compile(_data, "", opt);
                 if (!compiled.empty())
-                    return prtast(bytes_view(compiled), nullptr);
+                    return prtast(bytes_view(compiled), nullptr, bytes_view());
             }
 
             return "Error: failed to parse or compile\n";
+        }
+
+        std::string prtbc(const bytes_view& _data, bool _opt, const bytes_view& _key) {
+            varmap vm;
+
+            if (varsolid::to_varmap(_data, vm)) {
+                if (vm.contain("bc")) {
+                    if (vm.contain("enc") && _key.empty())
+                        return "Error: encrypted binary\n";
+                    bc_package pkg;
+                    if (!decompress_bc_inner(vm, pkg, _key))
+                        return "Error: corrupt or tampered binary\n";
+                    std::string result;
+                    append_axp_header(vm, result);
+                    result += bc_disasm_module(pkg.main_mod);
+                    return result;
+                }
+                if (vm.contain("ast")) {
+                    if (vm.contain("enc") && _key.empty())
+                        return "Error: encrypted binary\n";
+                    varvec ast;
+                    varmap modules;
+                    if (!decompress_inner(vm, ast, modules, _key))
+                        return "Error: corrupt or tampered binary\n";
+                    bc_module mod;
+                    emit_error eerr;
+                    if (!emit_module(ast, mod, &eerr, _opt))
+                        return "Error: " +
+                               (eerr.message.empty() ? std::string("failed to emit bytecode")
+                                                     : eerr.message) +
+                               "\n";
+                    std::string result;
+                    append_axp_header(vm, result);
+                    result += bc_disasm_module(mod);
+                    return result;
+                }
+                return "Error: not a compiled binary\n";
+            }
+
+            token_list tl;
+            tl.tokenize(_data, nullptr);
+            // no ext table: host extensions are unknown here, so $f(...) emits as a plain BC_EXCALL
+            parser p(tl, nullptr, "", {}, 0, nullptr, nullptr, nullptr, "", 0, true);
+            varvec ast = p.parse();
+            if (p.has_error() || ast.empty())
+                return "Error: failed to parse\n";
+
+            bc_module mod;
+            emit_error eerr;
+            if (!emit_module(ast, mod, &eerr, _opt))
+                return "Error: " +
+                       (eerr.message.empty() ? std::string("failed to emit bytecode")
+                                             : eerr.message) +
+                       "\n";
+
+            return bc_disasm_module(mod);
         }
 
         std::string prtinf(const bytes_view& _data) {
@@ -554,6 +844,14 @@ namespace alx {
             put_list("imports");
             put_list("links");
             put_int("time");
+
+            if (vm.contain("enc") && vm.value("enc").is<varmap>()) {
+                result += ";; encrypted: true\n";
+                std::string ed = vm.value("enc").to<varmap>().value("desc").to<std::string>("");
+                if (!ed.empty()) result += ";; enc_desc: " + ed + "\n";
+            } else {
+                result += ";; encrypted: false\n";
+            }
 
             variant iv = vm.value("info");
             if (iv.is<varmap>()) {

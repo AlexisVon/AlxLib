@@ -177,7 +177,7 @@ TEST(gt_ascript_compile, CompileEmbed_SelfContained) {
     write_tmp("alexis_emb_main.axc", "import \"alexis_emb_mod.axc\" as m; m.foo();");
     write_tmp("alexis_emb_mod.axc", "def foo() { return 42; }");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_emb_main.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_main.axc"), compile_options{false, true});
 
     rm_tmp("alexis_emb_main.axc");
     rm_tmp("alexis_emb_mod.axc");
@@ -195,7 +195,7 @@ TEST(gt_ascript_compile, CompileEmbed_NestedImports) {
     write_tmp("alexis_emb_mid.axc", "import \"alexis_emb_leaf.axc\" as l; def g() { return l.h(); }");
     write_tmp("alexis_emb_leaf.axc", "def h() { return 7; }");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_emb_main2.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_main2.axc"), compile_options{false, true});
     rm_tmp("alexis_emb_main2.axc");
     rm_tmp("alexis_emb_mid.axc");
     rm_tmp("alexis_emb_leaf.axc");
@@ -217,7 +217,7 @@ TEST(gt_ascript_compile, CompileEmbed_ErrorNamesModule) {
             row = e.loc.row;
         }
     });
-    bytes bin = eng->compile(tmp_path("alexis_emb_e_main.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_e_main.axc"), compile_options{false, true});
     rm_tmp("alexis_emb_e_main.axc");
     rm_tmp("alexis_emb_e_leaf.axc");
     EXPECT_TRUE(bin.empty());
@@ -229,7 +229,7 @@ TEST(gt_ascript_compile, CompileEmbed_ErrorNamesModule) {
 TEST(gt_ascript_compile, CompileEmbed_LinkForbidden) {
     write_tmp("alexis_emb_link.axc", "link \"somelib.so\" as b;");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_emb_link.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_link.axc"), compile_options{false, true});
     rm_tmp("alexis_emb_link.axc");
     EXPECT_TRUE(bin.empty());
     delete eng;
@@ -238,7 +238,7 @@ TEST(gt_ascript_compile, CompileEmbed_LinkForbidden) {
 TEST(gt_ascript_compile, CompileEmbed_EnvForbidden) {
     write_tmp("alexis_emb_env.axc", "env([\".\"]); var x = 1;");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_emb_env.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_env.axc"), compile_options{false, true});
     rm_tmp("alexis_emb_env.axc");
     EXPECT_TRUE(bin.empty());
     delete eng;
@@ -247,7 +247,7 @@ TEST(gt_ascript_compile, CompileEmbed_EnvForbidden) {
 TEST(gt_ascript_compile, CompileEmbed_UnresolvedImport) {
     write_tmp("alexis_emb_missing.axc", "import \"no_such_module.axc\" as m;");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_emb_missing.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_missing.axc"), compile_options{false, true});
     rm_tmp("alexis_emb_missing.axc");
     EXPECT_TRUE(bin.empty());
     delete eng;
@@ -257,7 +257,7 @@ TEST(gt_ascript_compile, CompileEmbed_CircularImport) {
     write_tmp("alexis_emb_a.axc", "import \"alexis_emb_b.axc\" as b;");
     write_tmp("alexis_emb_b.axc", "import \"alexis_emb_a.axc\" as a;");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_emb_a.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_a.axc"), compile_options{false, true});
     rm_tmp("alexis_emb_a.axc");
     rm_tmp("alexis_emb_b.axc");
     EXPECT_TRUE(bin.empty());
@@ -268,7 +268,7 @@ TEST(gt_ascript_compile, CompileEmbed_NoEmbedNoDeps) {
 
     auto* eng = engine::create();
     alx::bytes b("import \"anything.axc\" as m; var x = 1;");
-    bytes bin = eng->compile(bytes_view(b), "", false, false);
+    bytes bin = eng->compile(bytes_view(b), "");
     EXPECT_FALSE(bin.empty());
     delete eng;
 }
@@ -295,10 +295,9 @@ static bool first_import_path(const varvec& _stmts, std::string& _out) {
 TEST(gt_ascript_compile, CompileEmbed_TreeStructure) {
     write_tmp("alexis_emb_t_main.axc", "import \"alexis_emb_t_mod.axc\" as m; m.foo();");
     write_tmp("alexis_emb_t_mod.axc", "def foo() { return 1; }");
-    engine_config cfg;
-    cfg.debug_enable = true;
-    auto* eng = engine::create(cfg);
-    bytes bin = eng->compile(tmp_path("alexis_emb_t_main.axc"), false, true);
+    auto* eng = engine::create();
+    bytes bin = eng->compile(tmp_path("alexis_emb_t_main.axc"),
+                             compile_options{false, true, compile_target::both});
     rm_tmp("alexis_emb_t_main.axc");
     rm_tmp("alexis_emb_t_mod.axc");
     ASSERT_FALSE(bin.empty());
@@ -325,10 +324,9 @@ TEST(gt_ascript_compile, CompileEmbed_NestedTreeStructure) {
     write_tmp("alexis_emb_n_main.axc", "import \"alexis_emb_n_mid.axc\" as m; m.g();");
     write_tmp("alexis_emb_n_mid.axc", "import \"alexis_emb_n_leaf.axc\" as l; def g() { return l.h(); }");
     write_tmp("alexis_emb_n_leaf.axc", "def h() { return 7; }");
-    engine_config cfg;
-    cfg.debug_enable = true;
-    auto* eng = engine::create(cfg);
-    bytes bin = eng->compile(tmp_path("alexis_emb_n_main.axc"), false, true);
+    auto* eng = engine::create();
+    bytes bin = eng->compile(tmp_path("alexis_emb_n_main.axc"),
+                             compile_options{false, true, compile_target::both});
     rm_tmp("alexis_emb_n_main.axc");
     rm_tmp("alexis_emb_n_mid.axc");
     rm_tmp("alexis_emb_n_leaf.axc");
@@ -359,13 +357,13 @@ TEST(gt_ascript_compile, CompileEmbed_KeyStable) {
 
     write_tmp("alexis_emb_k_main.axc", "import \"alexis_emb_k.axc\" as m; m.foo();");
     write_tmp("alexis_emb_k.axc", "def foo() { return 1; }");
-    engine_config cfg;
-    cfg.debug_enable = true;
-    auto* eng = engine::create(cfg);
-    bytes bin1 = eng->compile(tmp_path("alexis_emb_k_main.axc"), false, true);
+    auto* eng = engine::create();
+    bytes bin1 = eng->compile(tmp_path("alexis_emb_k_main.axc"),
+                              compile_options{false, true, compile_target::both});
 
     write_tmp("alexis_emb_k.axc", "def foo() { return 2; }");
-    bytes bin2 = eng->compile(tmp_path("alexis_emb_k_main.axc"), false, true);
+    bytes bin2 = eng->compile(tmp_path("alexis_emb_k_main.axc"),
+                              compile_options{false, true, compile_target::both});
     rm_tmp("alexis_emb_k_main.axc");
     rm_tmp("alexis_emb_k.axc");
     ASSERT_FALSE(bin1.empty());
@@ -388,7 +386,7 @@ TEST(gt_ascript_compile, CompileEmbed_ImportedAxpWithDepsForbidden) {
     write_tmp("alexis_emb_dep.axc", "import \"no_such_leaf.axc\" as l;");
     auto* eng = engine::create();
 
-    bytes dep_bin = eng->compile(tmp_path("alexis_emb_dep.axc"), false, false);
+    bytes dep_bin = eng->compile(tmp_path("alexis_emb_dep.axc"));
     rm_tmp("alexis_emb_dep.axc");
     ASSERT_FALSE(dep_bin.empty());
 
@@ -397,7 +395,7 @@ TEST(gt_ascript_compile, CompileEmbed_ImportedAxpWithDepsForbidden) {
         ofs.write(reinterpret_cast<const char*>(dep_bin.data()), static_cast<std::streamsize>(dep_bin.size()));
     }
     write_tmp("alexis_emb_dep_main.axc", "import \"/tmp/alexis_emb_dep.axp\" as m;");
-    bytes bin = eng->compile(tmp_path("alexis_emb_dep_main.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_dep_main.axc"), compile_options{false, true});
     std::remove("/tmp/alexis_emb_dep.axp");
     rm_tmp("alexis_emb_dep_main.axc");
     EXPECT_TRUE(bin.empty());
@@ -409,7 +407,7 @@ TEST(gt_ascript_compile, CompileEmbed_ImportedAxpVersionTooNew) {
     write_tmp("alexis_emb_v.axc", "def foo() { return 1; }");
     auto* eng_new = engine::create();
     eng_new->set_vtype(5);
-    bytes dep_bin = eng_new->compile(tmp_path("alexis_emb_v.axc"), false, false);
+    bytes dep_bin = eng_new->compile(tmp_path("alexis_emb_v.axc"));
     rm_tmp("alexis_emb_v.axc");
     ASSERT_FALSE(dep_bin.empty());
     {
@@ -421,7 +419,7 @@ TEST(gt_ascript_compile, CompileEmbed_ImportedAxpVersionTooNew) {
     auto* eng = engine::create();
     eng->set_vtype(3);
     write_tmp("alexis_emb_v_main.axc", "import \"/tmp/alexis_emb_v.axp\" as m;");
-    bytes bin = eng->compile(tmp_path("alexis_emb_v_main.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_v_main.axc"), compile_options{false, true});
     std::remove("/tmp/alexis_emb_v.axp");
     rm_tmp("alexis_emb_v_main.axc");
     EXPECT_TRUE(bin.empty());
@@ -433,7 +431,7 @@ TEST(gt_ascript_compile, CompileEmbed_ImportedAxpEtypeMismatch) {
     write_tmp("alexis_emb_e.axc", "def foo() { return 1; }");
     auto* eng_other = engine::create();
     eng_other->set_etype("other");
-    bytes dep_bin = eng_other->compile(tmp_path("alexis_emb_e.axc"), false, false);
+    bytes dep_bin = eng_other->compile(tmp_path("alexis_emb_e.axc"));
     rm_tmp("alexis_emb_e.axc");
     ASSERT_FALSE(dep_bin.empty());
     {
@@ -445,7 +443,7 @@ TEST(gt_ascript_compile, CompileEmbed_ImportedAxpEtypeMismatch) {
     auto* eng = engine::create();
     eng->set_etype("mine");
     write_tmp("alexis_emb_e_main.axc", "import \"/tmp/alexis_emb_e.axp\" as m;");
-    bytes bin = eng->compile(tmp_path("alexis_emb_e_main.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_e_main.axc"), compile_options{false, true});
     std::remove("/tmp/alexis_emb_e.axp");
     rm_tmp("alexis_emb_e_main.axc");
     EXPECT_TRUE(bin.empty());
@@ -701,10 +699,9 @@ static const char* k_hint_json =
     "{\"breaks\": [{\"row\": 3, \"col\": 5}], \"note\": \"调试 hint\"}";
 
 TEST(gt_ascript_compile, Unpack_Plain) {
-    engine_config cfg;
-    cfg.debug_enable = true;
-    auto* eng = engine::create(cfg);
-    bytes bin = eng->compile(bytes_view(bytes("var x = 42;")), "", false);
+    auto* eng = engine::create();
+    bytes bin = eng->compile(bytes_view(bytes("var x = 42;")), "",
+                             compile_options{false, false, compile_target::both});
     ASSERT_FALSE(bin.empty());
     varmap out;
     ASSERT_TRUE(engine::unpack(bytes_view(bin), out));
@@ -718,10 +715,9 @@ TEST(gt_ascript_compile, Unpack_Plain) {
 }
 
 TEST(gt_ascript_compile, Unpack_Compressed) {
-    engine_config cfg;
-    cfg.debug_enable = true;
-    auto* eng = engine::create(cfg);
-    bytes bin = eng->compile(bytes_view(bytes("var y = 99;")), "", true);
+    auto* eng = engine::create();
+    bytes bin = eng->compile(bytes_view(bytes("var y = 99;")), "",
+                             compile_options{true, false, compile_target::both});
     ASSERT_FALSE(bin.empty());
     varmap out;
     ASSERT_TRUE(engine::unpack(bytes_view(bin), out));
@@ -740,7 +736,8 @@ TEST(gt_ascript_compile, Unpack_NotBinary) {
 
 TEST(gt_ascript_compile, Compile_Hint_Roundtrip) {
     auto* eng = engine::create();
-    bytes bin = eng->compile(bytes_view(bytes("var x = 42;")), "", false, false, bytes_view(bytes(k_hint_json)));
+    bytes bin = eng->compile(bytes_view(bytes("var x = 42;")), "",
+                             compile_options{false, false, compile_target::bc, bytes(k_hint_json)});
     ASSERT_FALSE(bin.empty());
     varmap out;
     ASSERT_TRUE(engine::unpack(bytes_view(bin), out));
@@ -751,7 +748,8 @@ TEST(gt_ascript_compile, Compile_Hint_Roundtrip) {
 
 TEST(gt_ascript_compile, Compile_Hint_Compressed) {
     auto* eng = engine::create();
-    bytes bin = eng->compile(bytes_view(bytes("var x = 42;")), "", true, false, bytes_view(bytes(k_hint_json)));
+    bytes bin = eng->compile(bytes_view(bytes("var x = 42;")), "",
+                             compile_options{true, false, compile_target::bc, bytes(k_hint_json)});
     ASSERT_FALSE(bin.empty());
     varmap out;
     ASSERT_TRUE(engine::unpack(bytes_view(bin), out));
@@ -761,12 +759,10 @@ TEST(gt_ascript_compile, Compile_Hint_Compressed) {
 }
 
 TEST(gt_ascript_compile, Compile_PathHint_Roundtrip) {
-    write_tmp("alexis_hint.json", k_hint_json);
     write_tmp("alexis_hint_main.axc", "var x = 1;");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_hint_main.axc"), false, false,
-                             tmp_path("alexis_hint.json"));
-    rm_tmp("alexis_hint.json");
+    bytes bin = eng->compile(tmp_path("alexis_hint_main.axc"),
+                             compile_options{false, false, compile_target::bc, bytes(k_hint_json)});
     rm_tmp("alexis_hint_main.axc");
     ASSERT_FALSE(bin.empty());
     varmap out;
@@ -779,7 +775,7 @@ TEST(gt_ascript_compile, Unpack_Embed_Modules) {
     write_tmp("alexis_upk_main.axc", "import \"alexis_upk_mod.axc\" as m; m.foo();");
     write_tmp("alexis_upk_mod.axc", "def foo() { return 1; }");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_upk_main.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_upk_main.axc"), compile_options{false, true});
     rm_tmp("alexis_upk_main.axc");
     rm_tmp("alexis_upk_mod.axc");
     ASSERT_FALSE(bin.empty());
@@ -803,7 +799,7 @@ TEST(gt_ascript_compile, OptEnable_Switch) {
     auto* eng = engine::create();
     EXPECT_TRUE(eng->config().opt_enable);
 
-    bytes bin_opt = eng->compile(bytes_view(src), "", false, false);
+    bytes bin_opt = eng->compile(bytes_view(src), "");
     ASSERT_FALSE(bin_opt.empty());
     varmap out_opt;
     ASSERT_TRUE(engine::unpack(bytes_view(bin_opt), out_opt));
@@ -812,7 +808,7 @@ TEST(gt_ascript_compile, OptEnable_Switch) {
 
     eng->set_opt_enable(false);
     EXPECT_FALSE(eng->config().opt_enable);
-    bytes bin_raw = eng->compile(bytes_view(src), "", false, false);
+    bytes bin_raw = eng->compile(bytes_view(src), "");
     ASSERT_FALSE(bin_raw.empty());
     varmap out_raw;
     ASSERT_TRUE(engine::unpack(bytes_view(bin_raw), out_raw));
@@ -836,7 +832,7 @@ TEST(gt_ascript_compile, OptEnable_Switch) {
     cfg.opt_enable = false;
     auto* eng2 = engine::create(cfg);
     EXPECT_FALSE(eng2->config().opt_enable);
-    bytes bin_cfg = eng2->compile(bytes_view(src), "", false, false);
+    bytes bin_cfg = eng2->compile(bytes_view(src), "");
     varmap out_cfg;
     ASSERT_TRUE(engine::unpack(bytes_view(bin_cfg), out_cfg));
     EXPECT_EQ(out_cfg.value("bc").to<std::string>(), dis_raw);
@@ -865,14 +861,14 @@ TEST(gt_ascript_compile, Embed_SuffixGuessAndRejectBinaryAxc) {
     write_tmp("alexis_emb_sub.axc", "def val() { return 42; }");
     write_tmp("alexis_emb_nosuf.axc", "import \"alexis_emb_sub\" as s; s.val();");
     auto* eng = engine::create();
-    bytes bin = eng->compile(tmp_path("alexis_emb_nosuf.axc"), false, true);
+    bytes bin = eng->compile(tmp_path("alexis_emb_nosuf.axc"), compile_options{false, true});
     ASSERT_FALSE(bin.empty());
     auto r = eng->exec(bytes_view(bin), "");
     EXPECT_EQ(r.error, error_type::NoError);
     EXPECT_EQ(r.value.to<int_64>(), 42);
 
     // Explicit .axc suffix pointing to a compiled .axp payload must be refused
-    bytes sub_axp = eng->compile(tmp_path("alexis_emb_sub.axc"), false, true);
+    bytes sub_axp = eng->compile(tmp_path("alexis_emb_sub.axc"), compile_options{false, true});
     ASSERT_FALSE(sub_axp.empty());
     {
         std::ofstream ofs(tmp_path("alexis_fake_bin.axc"), std::ios::binary);
@@ -880,7 +876,7 @@ TEST(gt_ascript_compile, Embed_SuffixGuessAndRejectBinaryAxc) {
                   static_cast<std::streamsize>(sub_axp.size()));
     }
     write_tmp("alexis_emb_fake.axc", "import \"alexis_fake_bin.axc\" as f; f.val();");
-    bytes bad = eng->compile(tmp_path("alexis_emb_fake.axc"), false, true);
+    bytes bad = eng->compile(tmp_path("alexis_emb_fake.axc"), compile_options{false, true});
     EXPECT_TRUE(bad.empty());
 
     rm_tmp("alexis_emb_sub.axc");

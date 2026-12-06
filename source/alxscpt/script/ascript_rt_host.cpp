@@ -792,7 +792,8 @@ namespace alx {
             return trace;
         }
 
-        bool walker::call_hook(walker& _w, hook_event _type, variant _info, bool _clear_insn) {
+        bool walker::call_hook(walker& _w, hook_event _type, variant _info, bool _clear_insn,
+                               bytes* _key_out) {
             hook_fn fn = _w.m_hook.load(std::memory_order_relaxed);
             if (!fn) return true;
             if (_clear_insn) _w.m_insn = 0;
@@ -801,6 +802,7 @@ namespace alx {
             hi.info = std::move(_info);
             hi.hkdt = _w.m_hook_ud.load(std::memory_order_relaxed);
             hi.desc = &_w.m_interrupt_desc;
+            hi.key = _key_out;
             uint_64 cur = _w.m_hook_interval.load(std::memory_order_relaxed);
             hi.freq = cur;
             hi.wkdt = &_w;
@@ -814,6 +816,21 @@ namespace alx {
             if (hi.freq != cur) _w.m_hook_interval.store(hi.freq, std::memory_order_relaxed);
             if (!cont) _w.m_interrupted = true;
             return cont;
+        }
+
+        bool walker::call_verify_hook(walker& _w, const std::string& _path, const varmap& _outer,
+                                      bytes& _out_key) {
+            const bool encrypted = _outer.contain("enc") && _outer.value("enc").is<varmap>();
+            std::string enc_desc;
+            if (encrypted)
+                enc_desc = _outer.value("enc").to<varmap>().value("desc").to<std::string>("");
+            varmap info;
+            info["path"] = variant(_path);
+            info["encrypted"] = variant(encrypted);
+            info["desc"] = variant(enc_desc);
+            _out_key.clear();
+            return call_hook(_w, hook_event::verify, variant(std::move(info)), false,
+                             encrypted ? &_out_key : nullptr);
         }
 
         void walker::check_name_conflict(walker& _w, const std::string& _name) {

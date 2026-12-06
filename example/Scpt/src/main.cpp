@@ -46,13 +46,18 @@ static void print_usage() {
         << "  -c             Compile file.axc to file.axp\n"
         << "  -o out.axp    Output path for -c (default: file.axp)\n"
         << "  -j             Print compiled AST (human-readable)\n"
+        << "  -b             Print compiled bytecode disassembly\n"
         << "  -x file.axp   Execute compiled binary\n"
         << "  -p path        Add search path for import/link\n"
         << "  --overflow-check  Enable integer overflow/shift checking\n"
         << "  --max-stack N     Set script frame depth limit (default 1024, 0=unlimited)\n"
         << "  --max-vecfill N   Set max vec fill count (default 0=unlimited)\n"
+        << "  --no-opt       Disable bytecode optimisation\n"
         << "  --embed        Self-contained compile (with -c only; link/env forbidden,\n"
         << "                 unresolved import = error)\n"
+        << "  --target T     Compile target: bc (default), ast, or both (with -c only)\n"
+        << "  --enc-key K    Encrypt .axp bc/ast with secret K (with -c) or decrypt (-b/-j/-x)\n"
+        << "  --enc-desc D   Encryption description stored in .axp header (with -c only)\n"
         << "  -i             Interactive REPL mode\n"
         << "  -v [ver]       Show or set engine version\n"
         << "  -h             Show this help\n";
@@ -180,7 +185,17 @@ static std::string cli_val(const variant& _v) {
     return "null";
 }
 
+static std::string s_cli_version = "example-0.1";
+static std::list<std::string> s_cli_paths;
+static std::string s_cli_enc_key;
+
 static bool cli_hook(script::hook_info& info) {
+    if (info.type == script::hook_event::verify) {
+        auto& m = info.info.to<varmap>();
+        if (m.value("encrypted").to<bool>() && info.key && !s_cli_enc_key.empty())
+            *info.key = bytes(s_cli_enc_key.data(), s_cli_enc_key.size());
+        return true;
+    }
     if (info.type != script::hook_event::trap) return true;
     auto& m = info.info.to<varmap>();
     auto& here = m.value("here").to<varmap>();
@@ -208,10 +223,8 @@ static bool cli_hook(script::hook_info& info) {
     return true;
 }
 
-static std::string s_cli_version = "example-0.1";
-static std::list<std::string> s_cli_paths;
-
-static script::engine* make_engine(bool overflow_check = false, int_64 max_stack = -1, int_64 max_vecfill = -1) {
+static script::engine* make_engine(bool overflow_check = false, int_64 max_stack = -1,
+                                   int_64 max_vecfill = -1, bool no_opt = false) {
     auto* eng = script::engine::create();
     eng->set_etype(s_cli_version);
     eng->set_vtype(8);
@@ -220,6 +233,7 @@ static script::engine* make_engine(bool overflow_check = false, int_64 max_stack
     if (overflow_check) eng->set_overflow_check(true);
     if (max_stack >= 0) eng->set_max_stack(static_cast<size_t>(max_stack));
     if (max_vecfill >= 0) eng->set_max_vecfill(static_cast<size_t>(max_vecfill));
+    if (no_opt) eng->set_opt_enable(false);
 
     std::list<std::string> paths;
     {
@@ -339,9 +353,9 @@ int main(int _argc, char** _argv) {
         return 0;
     }
 
-    std::string inline_code, file_path, compile_out, exec_bin;
-    bool json_dump = false, interactive = false, do_compile = false;
-    bool overflow_check = false, embed_mode = false;
+    std::string inline_code, file_path, compile_out, exec_bin, enc_desc, target_str;
+    bool json_dump = false, bc_dump = false, interactive = false, do_compile = false;
+    bool overflow_check = false, embed_mode = false, no_opt = false;
     int_64 max_stack = -1;
     int_64 max_vecfill = -1;
 
@@ -357,6 +371,8 @@ int main(int _argc, char** _argv) {
             compile_out = _argv[++i];
         else if (std::strcmp(_argv[i], "-j") == 0)
             json_dump = true;
+        else if (std::strcmp(_argv[i], "-b") == 0)
+            bc_dump = true;
         else if (std::strcmp(_argv[i], "-x") == 0 && i + 1 < _argc)
             exec_bin = _argv[++i];
         else if (std::strcmp(_argv[i], "-p") == 0 && i + 1 < _argc)
@@ -367,8 +383,16 @@ int main(int _argc, char** _argv) {
             max_stack = static_cast<int_64>(std::stoull(_argv[++i]));
         else if (std::strcmp(_argv[i], "--max-vecfill") == 0 && i + 1 < _argc)
             max_vecfill = static_cast<int_64>(std::stoull(_argv[++i]));
+        else if (std::strcmp(_argv[i], "--no-opt") == 0)
+            no_opt = true;
         else if (std::strcmp(_argv[i], "--embed") == 0)
             embed_mode = true;
+        else if (std::strcmp(_argv[i], "--target") == 0 && i + 1 < _argc)
+            target_str = _argv[++i];
+        else if (std::strcmp(_argv[i], "--enc-key") == 0 && i + 1 < _argc)
+            s_cli_enc_key = _argv[++i];
+        else if (std::strcmp(_argv[i], "--enc-desc") == 0 && i + 1 < _argc)
+            enc_desc = _argv[++i];
         else if (std::strcmp(_argv[i], "-i") == 0)
             interactive = true;
         else if (std::strcmp(_argv[i], "-v") == 0) {
@@ -392,13 +416,29 @@ int main(int _argc, char** _argv) {
         return 1;
     }
 
+    if (!target_str.empty() && !do_compile) {
+        std::cerr << "--target requires -c\n";
+        return 1;
+    }
+
+    script::compile_target target = script::compile_target::bc;
+    if (!target_str.empty()) {
+        if (target_str == "bc") target = script::compile_target::bc;
+        else if (target_str == "ast") target = script::compile_target::ast;
+        else if (target_str == "both") target = script::compile_target::both;
+        else {
+            std::cerr << "Invalid --target: " << target_str << " (expected bc, ast, or both)\n";
+            return 1;
+        }
+    }
+
     if (!exec_bin.empty()) {
         bytes content = file::read_all(exec_bin);
         if (content.empty()) {
             std::cerr << "Cannot read: " << exec_bin << "\n";
             return 1;
         }
-        script::engine* eng = make_engine(overflow_check, max_stack, max_vecfill);
+        script::engine* eng = make_engine(overflow_check, max_stack, max_vecfill, no_opt);
         auto res = eng->exec(bytes_view(content), "");
         delete eng;
         return static_cast<int>(res.error);
@@ -408,12 +448,27 @@ int main(int _argc, char** _argv) {
         bytes raw;
         if (!file_path.empty()) raw = file::read_all(file_path);
         else raw = bytes(inline_code.c_str());
-        std::string ast = script::engine::prtast(bytes_view(raw));
+        bytes k(s_cli_enc_key.data(), s_cli_enc_key.size());
+        std::string ast = script::engine::prtast(bytes_view(raw), bytes_view(k));
         if (ast.rfind("Error:", 0) == 0) {
             std::cerr << ast;
             return 1;
         }
         std::cout << ast << std::flush;
+        return 0;
+    }
+
+    if (bc_dump && !do_compile) {
+        bytes raw;
+        if (!file_path.empty()) raw = file::read_all(file_path);
+        else raw = bytes(inline_code.c_str());
+        bytes k(s_cli_enc_key.data(), s_cli_enc_key.size());
+        std::string bc = script::engine::prtbc(bytes_view(raw), !no_opt, bytes_view(k));
+        if (bc.rfind("Error:", 0) == 0) {
+            std::cerr << bc;
+            return 1;
+        }
+        std::cout << bc << std::flush;
         return 0;
     }
 
@@ -423,10 +478,16 @@ int main(int _argc, char** _argv) {
             if (!file_path.empty()) raw = file::read_all(file_path);
             else raw = bytes(inline_code.c_str());
 
-            script::engine* eng = make_engine(overflow_check, max_stack, max_vecfill);
-            bytes compiled = file_path.empty()
-                                 ? eng->compile(bytes_view(raw), "", false, embed_mode)
-                                 : eng->compile(file_path, false, embed_mode);
+            script::engine* eng = make_engine(overflow_check, max_stack, max_vecfill, no_opt);
+            script::compile_options opt;
+            opt.embed = embed_mode;
+            opt.target = target;
+            if (!s_cli_enc_key.empty()) {
+                opt.enc_key = bytes(s_cli_enc_key.data(), s_cli_enc_key.size());
+                opt.enc_desc = enc_desc;
+            }
+            bytes compiled = file_path.empty() ? eng->compile(bytes_view(raw), "", opt)
+                                               : eng->compile(file_path, opt);
             delete eng;
 
             if (compiled.empty()) {
@@ -449,7 +510,7 @@ int main(int _argc, char** _argv) {
         return 1;
     }
 
-    script::engine* eng = make_engine(overflow_check, max_stack, max_vecfill);
+    script::engine* eng = make_engine(overflow_check, max_stack, max_vecfill, no_opt);
     script::engine::result res;
 
     if (!inline_code.empty()) {

@@ -633,7 +633,9 @@ TEST(gt_ascript_vm, SingleTrack_NonRootImportAndBlockScoping) {
     EXPECT_EQ(res.value.to<varvec>()[1].to<int_64>(), 0); // sub is out of scope after }
 
     // Embed compilation also captures non-root import inside def/block
-    bytes bin = eng->compile(bytes_view(bytes(src)), "", false, true);
+    compile_options opt;
+    opt.embed = true;
+    bytes bin = eng->compile(bytes_view(bytes(src)), "", opt);
     ASSERT_FALSE(bin.empty());
     std::remove(sub_path.c_str());
 

@@ -913,7 +913,11 @@ namespace alx {
                 varmap vm;
                 bool ok = varsolid::to_varmap(bytes_view(content), vm) &&
                           check_embedded_axp(vm, _rel);
-                if (ok && vm.contain("bc")) {
+                if (ok && vm.contain("enc")) {
+                    // Encrypted .axp stays opaque at compile time; runtime verifies & decrypts it via hook_event::verify
+                    entry["bc"] = variant(std::move(content));
+                    m_embed_out->modules[key] = variant(std::move(entry));
+                } else if (ok && vm.contain("bc")) {
                     bc_package pkg;
                     if (decompress_bc_inner(vm, pkg)) {
                         bytes main_bc;

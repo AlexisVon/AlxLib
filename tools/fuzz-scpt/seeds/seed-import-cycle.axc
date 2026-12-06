@@ -1,0 +1,11 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Circular import: fuzz_cycle_a and fuzz_cycle_b import each other; run.sh writes both into
+// the scratch home, so the cycle resolves and reports ImportError.
+try {
+    import "fuzz_cycle_a.axc" as a;
+} catch (e) {
+    e.what;
+}
+1;

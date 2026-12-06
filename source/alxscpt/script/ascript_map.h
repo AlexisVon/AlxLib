@@ -18,15 +18,6 @@
 #include <string>
 #include <utility>
 
-// The activation table's read sits on the frame walk's hot path; keep it inside the caller
-#if defined(_MSC_VER)
-#    define ALX_SCRIPT_INL __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#    define ALX_SCRIPT_INL inline __attribute__((always_inline))
-#else
-#    define ALX_SCRIPT_INL inline
-#endif
-
 namespace alx {
     namespace script {
 
@@ -161,7 +152,7 @@ namespace alx {
                 m_state = ST_RMAP;
             }
 
-            ALX_SCRIPT_INL uint_64 get(const std::string& _name) const {
+            ALX_FCINL uint_64 get(const std::string& _name) const {
                 if (ST_UNINIT == m_state) return uint_64_npos;
                 if (ST_RMAP == m_state) {
                     const uint_64* v = rmap().peek(_name);
@@ -196,11 +187,28 @@ namespace alx {
 
             void clear() {
                 if (ST_RMAP == m_state) {
-                    rmap().clear();
+                    rmap().clear_keep();
                     return;
                 }
                 if (ST_UNINIT == m_state) return;
                 for (uint_64 i = 0; i < SLOT_SIZE; i++) slots().val[i] = uint_64_npos;
+            }
+
+            void erase_range(uint_64 _min_val, uint_64 _max_excl) {
+                if (ST_UNINIT == m_state) return;
+                if (ST_RMAP == m_state) {
+                    auto& m = rmap();
+                    for (auto it = m.begin(); it != m.end();) {
+                        if (it->second >= _min_val && it->second < _max_excl) it = m.erase(it);
+                        else ++it;
+                    }
+                    return;
+                }
+                slot_array& s = slots();
+                for (uint_64 i = 0; i < SLOT_SIZE; i++) {
+                    if (s.val[i] != uint_64_npos && s.val[i] >= _min_val && s.val[i] < _max_excl)
+                        s.val[i] = uint_64_npos;
+                }
             }
 
             bool is_promoted() const { return ST_RMAP == m_state; }

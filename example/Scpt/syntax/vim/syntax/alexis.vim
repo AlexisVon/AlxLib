@@ -36,7 +36,7 @@ syn keyword alexisRepeat       while for
 syn keyword alexisBranch       break continue return
 syn keyword alexisImport       import link as
 syn keyword alexisException    try catch throw
-syn keyword alexisDelete       delete
+syn keyword alexisRemove       remove
 
 " ============================================================================
 " Constants

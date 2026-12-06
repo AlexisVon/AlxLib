@@ -77,16 +77,20 @@ assert_eq(chain.get_chain_add_result(), 30, "chain import: add result");
 assert_eq(chain.get_chain_square_result(), 25, "chain import: square result");
 assert_eq(chain.get_mid_var(), 42, "chain import: mid_var");
 
-// ========== §10.1 Delete import namespace ==========
-import "subs/math_util.axc" as to_del;
-var del_worked; del_worked = to_del.add(1, 2);
-assert_eq(del_worked, 3, "delete import: works before delete");
-
-delete to_del;
-var del_error; del_error = false;
-try { tmp = to_del.add(3, 4); }
-catch (e) { del_error = true; assert_eq(e.what, "NameError", "delete import: → NameError"); }
-assert_true(del_error, "delete import: namespace removed");
+// ========== §10.1 Block-scoped import namespace ==========
+def test_scoped_import() {
+    var del_worked; del_worked = 0;
+    {
+        import "subs/math_util.axc" as to_del;
+        del_worked = to_del.add(1, 2);
+    }
+    assert_eq(del_worked, 3, "scoped import: works inside block");
+    var del_error; del_error = false;
+    try { var tmp; tmp = to_del.add(3, 4); }
+    catch (e) { del_error = true; assert_eq(e.what, "NameError", "scoped import: → NameError"); }
+    assert_true(del_error, "scoped import: namespace released after block");
+}
+test_scoped_import();
 
 // ========== §10.4 env — set search paths ==========
 var env_ok; env_ok = false;

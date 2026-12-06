@@ -29,7 +29,7 @@ namespace alx {
             // [O_ILOAD, expr] -- expr evaluates to the name of the variable to load
             O_ILOAD,
             O_STORE,
-            O_DEL,
+            O_REMOVE,
 
             O_DEF,
             O_CALL,
@@ -154,7 +154,7 @@ namespace alx {
             "LOAD",
             "ILOAD",
             "STORE",
-            "DEL",
+            "REMOVE",
             "DEF",
             "CALL",
             "NCALL",
@@ -256,7 +256,7 @@ namespace alx {
 
             T_NAME,
 
-            // T_VAR..T_EVAL must stay contiguous -- the parser takes any token in this range as a $name
+            // T_VAR..T_EVAL stay contiguous -- the formatter's token-range heuristics test this span
             T_VAR,
             T_DEF,
             T_IF,
@@ -271,7 +271,7 @@ namespace alx {
             T_AS,
             T_TRY,
             T_CATCH,
-            T_DELETE,
+            T_REMOVE,
             T_THROW,
             T_SWITCH,
             T_CASE,
@@ -296,7 +296,7 @@ namespace alx {
             T_HERE,
             T_TRAP,
             T_EVAL,
-            // outside the T_VAR..T_EVAL range on purpose: yield is not $nameable
+            // outside the T_VAR..T_EVAL formatter span; $ names accept T_NAME only
             T_YIELD,
 
             T_PLUS,
@@ -363,6 +363,252 @@ namespace alx {
             // The lexer recovers and keeps lexing; parse() rejects the source once any T_ERROR was emitted
             T_ERROR
         };
+
+        // Append new bytecode opcodes only; serialized in .axp "bc" payloads
+        enum bc_op : uint_8 {
+            BC_NOP = 0,
+
+            // Data movement & constants
+            BC_MOV,
+            BC_LOADK,
+            BC_LOADNULL,
+            BC_LOADBOOL,
+            BC_LOADI,
+
+            // Lexical scope & named variables
+            BC_PUSH_SCOPE,
+            BC_POP_SCOPE,
+            BC_PROT_SCOPE,
+            BC_RESET_SCOPE,
+            BC_VAR,
+            BC_GET_VAR,
+            BC_SET_VAR,
+            BC_GET_IVAR,
+            BC_REMOVE_VAR,
+            BC_REMOVE_IVAR,
+            BC_ASS_VAR,
+            BC_STORE_TARGET,
+            BC_GET_UPVAL,
+            BC_SET_UPVAL,
+            BC_ASS_UPVAL,
+            BC_INC_UPVAL,
+
+            // Arithmetic, bitwise & unary
+            BC_ADD,
+            BC_SUB,
+            BC_MUL,
+            BC_DIV,
+            BC_MOD,
+            BC_LSHIFT,
+            BC_RSHIFT,
+            BC_BIT_AND,
+            BC_BIT_OR,
+            BC_BIT_XOR,
+            BC_UPLUS,
+            BC_UMINUS,
+            BC_BIT_NEG,
+            BC_NOT,
+            BC_PRE_INC_VAR,
+            BC_PRE_DEC_VAR,
+            BC_POST_INC_VAR,
+            BC_POST_DEC_VAR,
+            BC_ASS_REG,
+            BC_PRE_INC_REG,
+            BC_PRE_DEC_REG,
+            BC_POST_INC_REG,
+            BC_POST_DEC_REG,
+
+            // Comparison
+            BC_EQ,
+            BC_NE,
+            BC_LT,
+            BC_GT,
+            BC_LE,
+            BC_GE,
+
+            // Control flow & iteration
+            BC_JMP,
+            BC_JMP_IF,
+            BC_JMP_IF_NOT,
+            BC_ITER_INIT,
+            BC_ITER_NEXT,
+
+            // Containers, indexing & slicing
+            BC_NEW_VEC,
+            BC_NEW_LST,
+            BC_NEW_MAP,
+            BC_INDEX_GET,
+            BC_INDEX_SET,
+            BC_GET_INDEX_VAR,
+            BC_SET_INDEX_VAR,
+            BC_INDEX_ASS,
+            BC_INDEX_INC,
+            BC_SLICE_GET,
+
+            // Dot-chain delegation (ascript_dot.cpp)
+            BC_DOT_GET,
+            BC_NCALL,
+
+            // Functions, calls & returns
+            BC_DEF,
+            BC_INIT_DEF,
+            BC_CALL,
+            BC_TCALL,
+            BC_ICALL,
+            BC_EXCALL,
+            BC_ECONST,
+            BC_UNPACK,
+            BC_RET,
+
+            // Exceptions, modules & builtins
+            BC_THROW,
+            BC_IMPORT,
+            BC_LINK,
+            BC_ENV,
+            BC_TYPE_CAST,
+            BC_HERE,
+            BC_TRAP,
+            BC_EVAL,
+            BC_YIELD,
+
+            // Fused / immediate ops (emitted by ascript_opt)
+            BC_ADDI,
+            BC_JMP_CMP,
+            BC_JMP_CMPI,
+
+            BC_OP_COUNT
+        };
+
+        // Sub-opcode for BC_ASS_VAR (operand F)
+        enum bc_ass_op : uint_8 {
+            BC_ASS_ADD = 0,
+            BC_ASS_SUB,
+            BC_ASS_MUL,
+            BC_ASS_DIV,
+            BC_ASS_MOD,
+            BC_ASS_LSHIFT,
+            BC_ASS_RSHIFT,
+            BC_ASS_BIT_AND,
+            BC_ASS_BIT_OR,
+            BC_ASS_BIT_XOR,
+        };
+
+        // Sub-opcode for BC_TYPE_CAST (operand F)
+        enum bc_cast_type : uint_8 {
+            BC_CAST_INT = 0,
+            BC_CAST_FLOAT,
+            BC_CAST_STRING,
+            BC_CAST_BOOL,
+            BC_CAST_BYTES,
+            BC_CAST_VEC,
+            BC_CAST_MAP,
+            BC_CAST_LST,
+            BC_CAST_TYPE,
+        };
+
+        enum bc_proto_flag : uint_8 {
+            BCF_NONE = 0,
+            BCF_CLEAN = 1 << 0,
+            BCF_HAS_DEFAULTS = 1 << 1,
+        };
+
+        constexpr const char* s_bc_op_names[] = {
+            "NOP",
+            "MOV",
+            "LOADK",
+            "LOADNULL",
+            "LOADBOOL",
+            "LOADI",
+            "PUSH_SCOPE",
+            "POP_SCOPE",
+            "PROT_SCOPE",
+            "RESET_SCOPE",
+            "VAR",
+            "GET_VAR",
+            "SET_VAR",
+            "GET_IVAR",
+            "REMOVE_VAR",
+            "REMOVE_IVAR",
+            "ASS_VAR",
+            "STORE_TARGET",
+            "GET_UPVAL",
+            "SET_UPVAL",
+            "ASS_UPVAL",
+            "INC_UPVAL",
+            "ADD",
+            "SUB",
+            "MUL",
+            "DIV",
+            "MOD",
+            "LSHIFT",
+            "RSHIFT",
+            "BIT_AND",
+            "BIT_OR",
+            "BIT_XOR",
+            "UPLUS",
+            "UMINUS",
+            "BIT_NEG",
+            "NOT",
+            "PRE_INC_VAR",
+            "PRE_DEC_VAR",
+            "POST_INC_VAR",
+            "POST_DEC_VAR",
+            "ASS_REG",
+            "PRE_INC_REG",
+            "PRE_DEC_REG",
+            "POST_INC_REG",
+            "POST_DEC_REG",
+            "EQ",
+            "NE",
+            "LT",
+            "GT",
+            "LE",
+            "GE",
+            "JMP",
+            "JMP_IF",
+            "JMP_IF_NOT",
+            "ITER_INIT",
+            "ITER_NEXT",
+            "NEW_VEC",
+            "NEW_LST",
+            "NEW_MAP",
+            "INDEX_GET",
+            "INDEX_SET",
+            "GET_INDEX_VAR",
+            "SET_INDEX_VAR",
+            "INDEX_ASS",
+            "INDEX_INC",
+            "SLICE_GET",
+            "DOT_GET",
+            "NCALL",
+            "DEF",
+            "INIT_DEF",
+            "CALL",
+            "TCALL",
+            "ICALL",
+            "EXCALL",
+            "ECONST",
+            "UNPACK",
+            "RET",
+            "THROW",
+            "IMPORT",
+            "LINK",
+            "ENV",
+            "TYPE_CAST",
+            "HERE",
+            "TRAP",
+            "EVAL",
+            "YIELD",
+            "ADDI",
+            "JMP_CMP",
+            "JMP_CMPI",
+        };
+        static_assert(sizeof(s_bc_op_names) / sizeof(s_bc_op_names[0]) == BC_OP_COUNT,
+                      "s_bc_op_names must match bc_op count");
+
+        inline const char* bc_op_name(uint_8 _op) {
+            return _op < BC_OP_COUNT ? s_bc_op_names[_op] : "???";
+        }
 
     }
 }

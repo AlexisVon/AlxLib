@@ -39,13 +39,17 @@ caught = false;
 try { ma += 1; } catch (e) { caught = true; }
 assert_true(caught, "9.6 ma += 1 → TypeError");
 
-// delete alias → OK
-import "modules/modules/mod_a.axc" as ma2;
-assert_eq(ma2.x, 42, "9.7a pre-delete: ma2.x == 42");
-delete ma2;
-var caught_del = false;
-try { var z = ma2; } catch (e) { caught_del = true; }
-assert_true(caught_del, "9.7b delete ma2 → alias removed");
+// scoped alias → released after block
+def test_scoped_ma2() {
+    {
+        import "modules/modules/mod_a.axc" as ma2;
+        assert_eq(ma2.x, 42, "9.7a scoped: ma2.x == 42");
+    }
+    var caught_del = false;
+    try { var z = ma2; } catch (e) { caught_del = true; }
+    assert_true(caught_del, "9.7b scoped ma2 → alias released");
+}
+test_scoped_ma2();
 
 // ── link namespace shielding ──
 env(["../../bin"]);
@@ -65,12 +69,18 @@ assert_eq(b.mt.abs(-5), 5, "9.10 b.mt.abs(-5) → 5");
 
 // the copy's non-copyable handle arrives empty (a null handle, no crash): a close
 // through the copy is a no-op, leaving the original open, and the copy outlives it
-b.fs.open("copy_f", "/tmp/test_t9_copy.txt", "w");
-var bc = b;
-bc.copy_f.close();
-assert_true(b.copy_f.is_open(), "9.11 copy.close() leaves the original open");
-delete b;
-assert_eq(bc.copy_f.is_open(), false, "9.12 the copy outlives the original");
+def test_link_copy_outlives() {
+    var bc = null;
+    {
+        link "base.so" as bs;
+        bs.fs.open("copy_f", "/tmp/test_t9_copy.txt", "w");
+        bc = bs;
+        bc.copy_f.close();
+        assert_true(bs.copy_f.is_open(), "9.11 copy.close() leaves the original open");
+    }
+    assert_eq(bc.copy_f.is_open(), false, "9.12 the copy outlives the original");
+}
+test_link_copy_outlives();
 
 // ── Summary ──
 $print("--- t9_import_shield: " + string(passed) + " passed, " + string(failed) + " failed ---");

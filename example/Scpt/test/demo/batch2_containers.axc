@@ -222,53 +222,52 @@ obj.arr[null] = 3;
 assert_eq(obj.arr[null], 3, "dot chain with null write → push_back, size=3");
 assert_eq(obj.arr[-1], 3, "pushed value at back");
 
-// ========== §6.6 delete ==========
-// delete variable
+// ========== §6.6 remove ==========
+// remove bare variable → TypeError (stack semantics: only containers & link areas)
 var to_del; to_del = 42;
-delete to_del;
 var del_ok; del_ok = false;
-try { tmp = to_del; } catch (e) { del_ok = true; }
-assert_true(del_ok, "delete variable then NameError");
+try { remove to_del; } catch (e) { del_ok = (e.what == "TypeError"); }
+assert_true(del_ok, "remove bare variable throws TypeError");
 
 // delete vec[-1] (pop_back)
 var dv; dv = [1, 2, 3];
-delete dv[-1];
+remove dv[-1];
 assert_eq(dv[null], 2, "delete vec[-1] = pop_back, size=2");
 
 // delete vec[0] deletes first element (now supports full range)
-delete dv[0];
+remove dv[0];
 assert_eq(dv[null], 1, "delete vec[0] removes first, size=1");
 
 // delete vec[null] should throw ConvError per doc
 var del_vec_null_fail; del_vec_null_fail = false;
-try { delete dv[null]; } catch (e) { del_vec_null_fail = true; }
+try { remove dv[null]; } catch (e) { del_vec_null_fail = true; }
 assert_true(del_vec_null_fail, "delete vec[null] throws ConvError");
 
 // delete lst[0] (pop_front)
 var dl; dl = lst([1, 2, 3]);
-delete dl[0];
+remove dl[0];
 assert_eq(dl[0], 2, "delete lst[0] = pop_front, front now 2");
 
 // delete lst[-1] (pop_back)
-delete dl[-1];
+remove dl[-1];
 assert_eq(dl[null], 1, "delete lst[-1] = pop_back, size=1");
 
 // delete dict member
 var dd; dd = map{"x": 1, "y": 2};
-delete dd.x;
+remove dd.x;
 // After dot delete, dd.x returns null (dot chain tail missing rule)
 assert_eq(dd.x, null, "delete dict dot: key removed, read returns null");
 
-delete dd["y"];
+remove dd["y"];
 // After index delete, dd["y"] throws KeyError
 var dd_y_missing; dd_y_missing = false;
 try { tmp = dd["y"]; } catch (e) { dd_y_missing = true; }
 assert_true(dd_y_missing, "delete dict index: key removed, read throws KeyError");
 
-// delete non-existing variable — silent no-op (already doesn't exist)
-var del_nonexist; del_nonexist = true;
-try { delete iDoNotExist; del_nonexist = true; } catch (e) { del_nonexist = false; }
-assert_true(del_nonexist, "delete non-existing var silent no-op");
+// remove non-existing bare name → TypeError
+var del_nonexist; del_nonexist = false;
+try { remove iDoNotExist; } catch (e) { del_nonexist = (e.what == "TypeError"); }
+assert_true(del_nonexist, "remove bare name throws TypeError");
 
 	// ========== vec[...] / lst[...] explicit literal syntax ==========
 	var vv; vv = vec[1, 2, 3];

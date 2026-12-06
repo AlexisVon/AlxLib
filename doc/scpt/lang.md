@@ -46,7 +46,7 @@ var x;  // trailing comment
 var    def    if     else   while  for
 break  continue  return  import  link  as
 try    catch  throw  switch  case   default
-delete
+remove
 true   false  null   nan    inf
 ```
 
@@ -79,7 +79,7 @@ The `$xxx` extension mechanism: the `$` prefix namespace is a lexical-level hard
 | 12 | `+` `-` | left |
 | 13 | `*` `/` `%` | left |
 | 14 | `++` `--` `!` `~` `+` `-` (unary) | right |
-| 15 | `@` `delete` (prefix) | `delete` right (operand = suffix chain); `@` = primary + dot chain (`[]` / `++` / `--` apply after the read, §10.1; no bare `@@`) |
+| 15 | `@` `remove` (prefix) | `remove` right (operand = suffix chain; containers & link areas only); `@` = primary + dot chain (`[]` / `++` / `--` apply after the read, §10.1; no bare `@@`) |
 | 16 | `++` `--` `.` `..` `[]` `()` (postfix) | left |
 
 `^` at level 7 is bitwise XOR **between two operands**. In operand position — at the head of a chain, where no left operand exists — the same token is the **activation anchor** (§13.3): `^x`, `^^x`. The position decides; there is no other `^` form.
@@ -371,7 +371,7 @@ A callable is not a value — reading one is refused, `type()` included (`TypeEr
 
 Everything the script layer has no name of its own for — an object a host handed over, or a value of a variant type it does not model (only a host can pass one in: a 32-bit float, an unsigned integer, a `std::vector<T>`) — is named by its link first: a handle whose module registered a type name answers that name, and only the rest reaches the host's type-naming callback (`engine::set_type_extend`); an empty answer, or no callback installed, gives `"unknown"`. A `null` value and an empty handle both answer `"null"`, so **empty reads as null, not as "unknown"**; `type()` never answers a null value itself. A link names handles only: a plain unmodeled value never consults one.
 
-> `type`, `int`, `float`, `string`, `bool`, `bytes`, `vec`, `map`, `lst`, `env`, `here`, `eval`, `trap`, `yield` are all reserved words and cannot be used as a variable name, function name, parameter name or `as` alias. `$xxx` extension function names are registered by the host and are not reserved words.
+> `type`, `int`, `float`, `string`, `bool`, `bytes`, `vec`, `map`, `lst`, `env`, `here`, `eval`, `trap`, `yield` are all reserved words and cannot be used as a variable name, function name, parameter name, member name or `as` alias; a member whose key is a reserved word is reached with `obj["key"]`. `$xxx` extension function / static-definition names live in the host namespace and do not reserve `xxx` in scripts, but they must be identifier-shaped and cannot be a reserved word (registration refuses both).
 
 <div style="page-break-after: always;"></div>
 
@@ -503,9 +503,9 @@ m1 += m2;    // m1 = m1 + m2  (map merge, right overwrites)
 | map | read | — | — | ✅ size (key count) | ✅ string key only |
 | map | write | — | — | ❌ run-time TypeError | ✅ string key only |
 
-> **The `[null]` rule**: size semantics only at **the terminal of a chain + in a read position**, uniformly across vec/lst/string/bytes/map; a scalar parent value (`n[null]`, n being an int etc.) → `TypeError`. In a write position vec/lst/string/bytes append (one byte on a byte container), a map → `TypeError` without exception. A non-terminal `a[null].b` → `IndexError`; `delete a[null]` → `ConvError`.
+> **The `[null]` rule**: size semantics only at **the terminal of a chain + in a read position**, uniformly across vec/lst/string/bytes/map; a scalar parent value (`n[null]`, n being an int etc.) → `TypeError`. In a write position vec/lst/string/bytes append (one byte on a byte container), a map → `TypeError` without exception. A non-terminal `a[null].b` → `IndexError`; `remove a[null]` → `ConvError`.
 >
-> **A string / bytes element is its byte value (int 0-255), read and write alike**: the read gives the int, the write takes one. The value goes through the ordinary integer conversion, then the 0-255 write-back policy — wrap (`& 0xFF`) by default, an `OverflowError` under `overflow_check`. **The position is checked before the value**: `s[5] = 300` reports the `IndexError` under `overflow_check` (a `[null]` append has no position, so its value converts first). `+=` / `++` on a byte element is a run-time `TypeError` (a byte is not a variant slot): write the explicit `s[0] = s[0] + 1`. `delete` refuses a byte element too.
+> **A string / bytes element is its byte value (int 0-255), read and write alike**: the read gives the int, the write takes one. The value goes through the ordinary integer conversion, then the 0-255 write-back policy — wrap (`& 0xFF`) by default, an `OverflowError` under `overflow_check`. **The position is checked before the value**: `s[5] = 300` reports the `IndexError` under `overflow_check` (a `[null]` append has no position, so its value converts first). `+=` / `++` on a byte element is a run-time `TypeError` (a byte is not a variant slot): write the explicit `s[0] = s[0] + 1`. `remove` refuses a byte element too.
 > A map key must be a string; a non-string (including `null` and numbers) → `TypeError` — it is not silently turned into `""`.
 >
 > **Evaluation order**: the index expression evaluates before the base is read, so whatever it does to the container is what the read sees (`v[f()]` runs `f()` first) — the same order an assignment target uses (§6.2).
@@ -578,11 +578,11 @@ s[1, 3] = "EL";           // same type, byte-count matched → "hELlo"
 | operand | the **same container type**, scattered in the position order the read would produce (a negative step included); its element count must equal the position count. Anything else — a scalar included — is a TypeError, so a fill is written out: `v[1, 3] = [9:2]`, `l[1, 3] = lst([9:2])` |
 | count | equal exactly, else ArgError (`[v: N]` with a matching N, or `[]` for an empty slice) |
 | length | never changes: a slice write overwrites positions in place |
-| operators | `=` only: `v[1, 3] += [1, 2]` and `delete v[1, 3]` are run-time TypeErrors |
+| operators | `=` only: `v[1, 3] += [1, 2]` and `remove v[1, 3]` are run-time TypeErrors |
 
 > `[]` inside a dot chain accepts **literal** indices only (integer/string/null), so `o.s[0]` / `o.s[-1]` work while `o.s[i]` is illegal. The **comma form is the exception**: `o.v[1, 3]` is a slice whose base is the chain, and its bounds are full expressions.
 
-> **Rule**: the `[null]` read/write split is stated once in §6.3 — a null is the size at the terminal of a read, and an append position (one byte on a byte container) only where the container supports it. `a[null].b` (non-terminal) → `IndexError`. `delete a[null]` → `ConvError` (a null index may not be deleted), use `delete a[-1]` to drop the last element.
+> **Rule**: the `[null]` read/write split is stated once in §6.3 — a null is the size at the terminal of a read, and an append position (one byte on a byte container) only where the container supports it. `a[null].b` (non-terminal) → `IndexError`. `remove a[null]` → `ConvError` (a null index may not be removed), use `remove a[-1]` to drop the last element.
 > 
 > `[]` inside a dot chain accepts literals only (integer/string/null). A variable index `a[i]` is illegal in a dot chain — when the index must be computed at run time, build the path string first and access it through `@(path)` reflection. A standalone index `a[i]` (not in a dot chain) is not subject to this restriction, and a comma form (`o.v[1, 3]`) is a slice, not an index — its bounds may be any expression.
 
@@ -810,13 +810,7 @@ try {
 - `throw expr` → `RuntimeError`, `e = map{"what": "RuntimeError", "info": cov_string(expr)}` (the info is always a string: `throw 42` gives `"42"`). **The throw-container exception**: a map cannot be converted to a string (`cov_string`) → `ConvError` is actually thrown; a vec/lst converts by the UTF-8 rule (§5.2 — all-int encodes code points, all-string concatenates) and throws `RuntimeError` as usual, and only a mixed or invalid sequence → `ConvError`
 - an exception penetrates `def` boundaries and travels up the call stack
 - an uncaught exception terminates the script, prints the call stack automatically, and does not crash the host
-- **Declaration-time name conflicts**: a `var`/`def` name conflict inside a function body can be caught by `try/catch`, but try pushes an extra frame, so this is of little practical use. An `import/link as` name conflict is not catchable (the `as` grammar is confined to the top level and cannot be embedded in a `try` block). The recommended practice: `delete` proactively before declaring, to avoid the conflict.
-- **Defensive `delete .xxx`**: `delete` is an expression (returns `bool`) and silently returns `false` for a name that does not exist. So `delete` first, then declare, and the declaration cannot conflict:
-
-```js
-delete .init;           // silent — deletes if present, and it does not matter if it is not
-def init(x, y) { ... }  // always succeeds, the engine will not stop it for a name conflict
-```
+- **Stack-variable semantics & `remove`**: variables, functions, and `import`/`link` bindings follow stack-scope lifetimes and cannot be removed (`remove` on a variable, function, or module/link alias throws `TypeError`). `remove` applies only to container elements (`vec`/`lst`/`map`) and `link` area instances/namespaces (`remove link.area_inst`). Use block scoping (`{ ... }`) to bound the lifetime of local variables, `def`, `import`, and `link` aliases.
 
 ## 8.8 Exception type table
 
@@ -937,12 +931,12 @@ def outer() {
 ```
 
 - a parameter with no default that is not supplied → `ArgError`
-- **Argument evaluation semantics (the call order)**: the argument expressions are evaluated left to right (so the side-effect order is determined), the callee's path expressions run after them, and the callee's address is taken last — nothing runs script code between that and the invoke, so an argument that discards the callee's owner (`m.f(delete m)`) fails cleanly while the callee path resolves. The value of a variable argument is read **once every argument expression has been evaluated** — an assignment/rewrite of an earlier variable argument by a later argument expression is visible to the callee. In `f(x, x = 5)` the `x` is passed as `5`; in `f(count, next_count())` the `count` is passed as its post-call value. Script functions and link native functions behave identically
+- **Argument evaluation semantics (the call order)**: the argument expressions are evaluated left to right (so the side-effect order is determined), the callee's path expressions run after them, and the callee's address is taken last — nothing runs script code between that and the invoke, so an argument that discards the callee's owner (`m.f(m = null)`) fails cleanly while the callee path resolves. The value of a variable argument is read **once every argument expression has been evaluated** — an assignment/rewrite of an earlier variable argument by a later argument expression is visible to the callee. In `f(x, x = 5)` the `x` is passed as `5`; in `f(count, next_count())` the `count` is passed as its post-call value. Script functions and link native functions behave identically
 - **a callable is not a value**: any copy of one is refused by the type itself (`TypeError: function cannot be read as a value`) — a binding, a container, an expression handed to a call, a script def's parameter, and `type()`'s argument alike; call it instead (directly, through `@`, or by the name it is held under). The one channel open is **by reference, not by copy**: a `$`/link native receives a bare-name argument as a slot pointer and takes a callable that way
 - a call target that is a **value expression** evaluating to a non-callable → `NameError: not a function: <type>` (`type()` spells the type); a call that **finds no function** → `NameError: Undefined function: <name>`. A dot-chain call whose name exists as **data** says `not a function: <type>` instead; a bare-name call is function-only and keeps `Undefined function`
 - tail call optimisation (TCO): when `return f(args)` has `f` as the current function's name, the current frame is reused automatically — no new frame, no depth limit (does not apply when the name is locally shadowed, see §9.2.1)
 - indirect calls use the `@` prefix syntax, see §10
-- `delete funcName` removes a function definition (the current module, top layer only — from a frame it returns `false`)
+- Functions follow stack-scope lifetimes and cannot be removed (`remove funcName` throws `TypeError`)
 
 ### 9.2.1 Tail recursion
 
@@ -1070,29 +1064,30 @@ yield(ms, maxcnt); // also return early once maxcnt deliveries have been service
 
 ## 10. Reflection
 
-Indirect operations on variables/functions that **already exist**: read, write, delete, call. `@` is the language's **pointer substitute**: the string is parsed into an object — an *object alias*, a reference to an existing object. In `@name` / `@(expr)` the result of evaluating `name`/`expr` must be a `string`, used to determine the target at run time.
+Indirect operations on variables/functions/container elements that **already exist**: read, write, remove, call. `@` is the language's **pointer substitute**: the string is parsed into an object — an *object alias*, a reference to an existing object. In `@name` / `@(expr)` the result of evaluating `name`/`expr` must be a `string`, used to determine the target at run time.
 
 In a declaration position (`var`/`def`/`import as`/`link as`) `@` is **forbidden**; the name must be fixed at compile time.
 
 - **`@var`**: `var` must be an already defined variable whose value is a `string`. Its value is then used as the target name.
 - **`@(expr)`**: the result of evaluating `expr` must be a `string`. Any run-time expression is accepted.
-- The string must be a **legal identifier** (simple name) or a **path string** (containing `.` / `[N]`, such as `"a.b[0]"`; an activation anchor may head the path — `"^x"`, `"^^x"`, `"^m.a"` — §13.3) — the string is an **object alias**: it denotes an existing object for read / write / delete / call. Anything that is not a name or chain — an expression, a call, a slice — denotes no object and is refused (`NameError`, `reflection is not a legal name or chain: <string>`); evaluating a source string is `eval`'s job, not `@`'s.
-- non-string → `TypeError` (`Indirect load: variable did not evaluate to a string` on read / write, `delete @: expression did not evaluate to a string` on delete), while the **call port reports `NameError`**: `Indirect call: expected function name string, got <type>` — an empty string included (`got string`; at the other three ports it goes through and fails later, at the path parse: `RuntimeError: Cannot parse path`); target does not exist → `NameError` (a non-name/chain string is refused by the same layer: `NameError: reflection is not a legal name or chain: <string>`; the call position words it `Indirect call: invalid path '<string>'`).
+- The string must be a **legal identifier** (simple name) or a **path string** (containing `.` / `[N]`, such as `"a.b[0]"`; an activation anchor may head the path — `"^x"`, `"^^x"`, `"^m.a"` — §13.3) — the string is an **object alias**: it denotes an existing object for read / write / remove / call. Anything that is not a name or chain — an expression, a call, a slice — denotes no object and is refused (`NameError`, `reflection is not a legal name or chain: <string>`); evaluating a source string is `eval`'s job, not `@`'s.
+- non-string → `TypeError` (`Indirect load: variable did not evaluate to a string` on read / write, `remove @: expression did not evaluate to a string` on remove), while the **call port reports `NameError`**: `Indirect call: expected function name string, got <type>` — an empty string included (`got string`; at the other three ports it goes through and fails later, at the path parse: `RuntimeError: Cannot parse path`); target does not exist → `NameError` (a non-name/chain string is refused by the same layer: `NameError: reflection is not a legal name or chain: <string>`; the call position words it `Indirect call: invalid path '<string>'`).
 
 ### 10.1 Value reflection `@`
 
-Indirect operations on variables/functions that **already exist**: read, write, delete, call. The implementation and the opcodes name these *indirect* (`O_ILOAD`, `O_ICALL`); in the sources the same mechanism also shows up as `reflection_*` (`reflection_is_chain` / `check_reflection_chain`) and in the user-visible error `reflection is not a legal name or chain`.
+Indirect operations on variables/functions/container elements that **already exist**: read, write, remove, call. The implementation and the opcodes name these *indirect* (`O_ILOAD`, `O_ICALL`); in the sources the same mechanism also shows up as `reflection_*` (`reflection_is_chain` / `check_reflection_chain`) and in the user-visible error `reflection is not a legal name or chain`.
 
 ```
 var x = "y";
 var y = 42;
 
-// read / write / compound / inc-dec / delete
+// read / write / compound / inc-dec / remove
 $print(@x);       // 42 (reads y)
 @x = 5;          // writes y
 @x += 1;         // y += 1
 ++@x;            // increment
-delete @x;       // delete y
+var m = {"k": 1};
+remove @("m.k"); // remove map key "k" from m → true
 
 // call — the string may contain . for namespace navigation
 var fn = "f";
@@ -1152,7 +1147,7 @@ eval("");                        // null
 - **function form**, `eval` is a reserved word: `eval(str)` or `eval(str, map)`
 - `str` is any expression; its run-time value must be a string
 - the optional second argument `map` supplies **named parameters**: the key names become names usable inside the code
-- a third argument is an `ArgError`; an `import`/`link` inside the string is a `ParseError` — those statements are top-level-only, and eval's body is a block
+- a third argument is an `ArgError`; `import`/`link` inside `eval` are allowed and follow block-scope lifetime (released when the `eval` block finishes)
 
 ```js
 eval("a + b;", map{"a": 1, "b": 2});    // 3
@@ -1197,13 +1192,13 @@ import "math.axp" as math;    // compiled product
 ```
 
 - `as NAME` is mandatory; omitting it is a syntax error
-- top level only
+- allowed at module top level and inside blocks/functions/`eval` (non-root bindings are released when their enclosing block exits)
 - alias conflict (a var/def/link/import of the same name already in this module) → `NameError`
 - importing the same module several times in one module (under different aliases) is legal: the defs are shared, the data is isolated
 - the body runs on the first execution; later ones skip execution and copy the initial state directly
 - an optional compile-time embed (`compile(..., _embed=true)`): imports are resolved and inlined recursively at parse time (absolute paths looked up directly / the `"."` rule = the module's own directory), key = `"@"+sha256(absolute path+content)[0:16]`; in embed mode link/env() are compile errors, an import that cannot be resolved is a compile error, a circular import is a compile error, and an imported .axp must have an empty unresolved-dependency list. The product is self-contained
-- `delete aliasName` removes an import namespace (module top layer; from a frame a module-level alias returns `false` — an alias the frame declared itself, an `eval` body included, is the frame's own variable and deletes normally); it may be imported again afterwards
-- across modules a variable may only be read and written, not created or deleted
+- Import aliases follow stack-scope lifetimes and cannot be removed (`remove aliasName` throws `TypeError`); use block scoping (`{ import ... }`) or overwrite the slot (`aliasName = null`) to release an import instance early
+- across modules a variable may only be read and written, not created or removed
 - **multiple engines in parallel**: several engines in one process (in parallel across threads) may import the same module at once — parsing is shared, instances are isolated; once every module instance has been released, importing again re-parses (hot reload, so new content on disk takes effect)
 
 **import as a class pattern**: `as` is the instantiation, the module is the class. The module body runs once as a template, and every `as` gets an independent module instance. You can write an `init()` method and any other member methods:
@@ -1253,7 +1248,7 @@ b.ex.size(v);
 
 - **Variable lookup**: the current activation's frames → the declaration frames of the enclosing callables (a function-call frame is a boundary: the walk continues at the frame that callable was declared in, never at the caller's frames) → the entity's persistent m_map. Block/loop/catch/eval frames are transparent; the fallback is the running callable's own module. The activation anchor `^` (§13.3) moves the start of this lookup to the declaring activation — the non-destructive route to a shadowed outer name (nothing is deleted, the local shadow stays)
 - **Module isolation**: different import/link aliases create independent modules whose variables do not connect
-- **Alias values**: an import/link `as` alias is an ordinary value — a bare read (`var x = alias`) copies the instance, an assignment over it (`alias = v`) discards the instance and the value takes its place, and every hand-off — a call argument, a return, a container literal or element, `@("alias")` — copies the same way. The copy belongs to wherever it lands: bound to a variable or a parameter, `..` from the copy resolves in the module that holds that binding; a copy that never lands (a temporary) has no parent. The copy is independent of the original — its own store and sub-module instances — so a later `delete` of the original does not touch it. link additionally shields dot writes (`alias.x = v` → `TypeError`); dot writes on an import are allowed (they go into the import entity's `m_store`) — a write that lands on a nested alias slot discards that handle and puts the value in its place
+- **Alias values**: an import/link `as` alias is an ordinary value — a bare read (`var x = alias`) copies the instance, an assignment over it (`alias = v`) discards the instance and the value takes its place, and every hand-off — a call argument, a return, a container literal or element, `@("alias")` — copies the same way. The copy belongs to wherever it lands: bound to a variable or a parameter, `..` from the copy resolves in the module that holds that binding; a copy that never lands (a temporary) has no parent. The copy is independent of the original — its own store and sub-module instances — so later overwriting or exiting the scope of the original does not touch it. link additionally shields dot writes (`alias.x = v` → `TypeError`); dot writes on an import are allowed (they go into the import entity's `m_store`) — a write that lands on a nested alias slot discards that handle and puts the value in its place
 - **Frames**: only block / function call / eval / try / for / while / for-each push a new frame implicitly, and popping them rolls back (scope_frame RAII). A module's top level has no frame — `var` writes straight into the entity's persistent m_map
 - **dot chains across modules**: a positional dot (`.` / `..` / `::`) makes the chain's **terminal key** resolve in the target entity only — intermediate segments still walk the running activation's definition chain first, which is what lets `.m.k` find the frame's `m` (module value-semantics isolation) — and that holds for a **call** too: `.g()` / `::g()` reach that entity's function even when the frame declares a same-named `def` or variable, which only an unqualified `g()` sees
 
@@ -1302,9 +1297,9 @@ Usage constraints (in embed mode violating one is a compile error):
 link "mylib" as mylib;     // dlopen → dlsym("alexis_script_load"), the engine guesses the platform suffix
 ```
 
-- `as NAME` is mandatory, top level only
-- alias conflict (a var/def/link/import of the same name already in this module) → `NameError`
-- `delete aliasName` removes the link instance (the fly is released; the image stays loaded; module top layer — from a frame a module-level alias returns `false`, while an alias the frame declared itself deletes as its own variable); it may be linked again afterwards
+- `as NAME` is mandatory; allowed at top level, inside functions, and inside `{}` blocks (block-scoped bindings are released on block exit; `embed` packaging collects dependencies across all scopes)
+- alias conflict (a var/def/link/import of the same name already in the current block) → `NameError`
+- `remove aliasName` throws `TypeError` — link instances follow scope lifetime and are released automatically when their enclosing block/module exits; they may be linked again in a sibling or subsequent scope
 - **multiple engines in parallel**: several engines (in parallel across threads) may link the same library at once — the dlopen handle is shared, the template/instance is per-engine and independent; the image is loaded once per process generation of engines, and only reloaded (a fresh dlopen picking up the new file) after the process's last engine is destroyed
 - the four link ABI functions (all `void (*)(fwrap&)`, all optional):
   - `alexis_script_load` — whole-link initialisation (once per engine's link, builds the template; the dlopen itself is shared process-wide)
@@ -1372,15 +1367,15 @@ b.y.name();
 - teardown: the `anyptr` destructor deletes the C++ object automatically, so no `alexis_script_release` is needed
 - reflection `@` needs `@(string)` to call an area function indirectly
 - **Alias values**: an `import`/`link` `as` alias is an ordinary value — a bare read copies the instance and an assignment over it discards it (`alias += 1` reads the copy and dies in the operand's type check). link additionally shields dot writes (`alias.x = v` → `TypeError`); dot writes on import are allowed. A link's internal data is completely invisible to a script — unreadable, unwritable, undeletable. Native code can reach it through `iload`; the restriction applies to the script layer only
-- `delete` rules:
-  - `delete link.area_instance` → ✅ allowed (destroys the area instance, runs the anyptr destructor)
-  - `delete link.area_namespace` → ✅ allowed (removes the whole area registration)
-  - `delete link.func` → ❌ TypeError (a callable is not an object, deletion forbidden)
-  - `delete link.area.func` → ❌ TypeError (a callable is not an object, deletion forbidden)
-  - `delete link.data_var` → ❌ TypeError (link data is shielded from scripts — any depth, same as reading / writing)
+- `remove` rules:
+  - `remove link.area_instance` → ✅ allowed (destroys the area instance, runs the anyptr destructor)
+  - `remove link.area_namespace` → ✅ allowed (removes the whole area registration)
+  - `remove link.func` → ❌ TypeError (a callable is not an object, removal forbidden)
+  - `remove link.area.func` → ❌ TypeError (a callable is not an object, removal forbidden)
+  - `remove link.data_var` → ❌ TypeError (link data is shielded from scripts — any depth, same as reading / writing)
   - reading `link.data_var` / writing `link.data_var = val` → ❌ TypeError (link data is shielded from scripts, elements and nested keys at any depth alike: `link.data[0]`, `link.data.k`, direct / `@()` / nav forms)
   - writing an existing area native, `link.area.func = val` → ❌ NameError (`Cannot assign to function: <name>`) — the native table holds the registration, not a writable slot; a missing key still says `Undefined`
-- `@` reflection behaves exactly like the direct syntax: `delete @("b.x")` ≡ `delete b.x`
+- `@` reflection behaves exactly like the direct syntax: `remove @("b.x")` ≡ `remove b.x`
 
 ## 12.3 Writing a new link library
 
@@ -1551,6 +1546,8 @@ Each **module** (the entity an import creates) owns an independent scope (variab
 2. **Sub-module**: a direct `import` / `link` child of the current module
 3. **through a link**: its sub-data cannot be read — `TypeError` (a link alias itself is an ordinary value; see §11.3)
 
+Member names after `.` are identifiers only. A key that is a reserved word or not an identifier is reached with a bracket segment inside the chain: `lib.ex["remove"](x)`, `m["if"]`. The first segment after an alias — a link's root function or area name — must itself be an identifier, so hosts register those names accordingly; only segments after it may be arbitrary strings.
+
 ### Data access
 
 If a key resolves to a variable and that variable is a container (map/vec/lst), the following keys go through data access:
@@ -1661,13 +1658,13 @@ def outer() {
 - **The unit is the activation, not the frame**: block / loop / catch / eval frames do not count a level; `^^` is the parent's parent. Each `^` is one activation.
 - **Chain head only, followed by a name**: `^..x`, `^.x`, `^(...)` are compile errors, and `^` cannot appear inside a chain (between two operands it is XOR, §2.2).
 - **The parent activation must exist**: at the module top level, or inside a function declared at module top level, `^` raises `NavError: ^ exceeds activation depth` — it does not silently fall back to the module store. When the parent activation exists but the name is not on that chain, the ordinary lookup continues outward and ends in the module store.
-- **Ownership is unchanged**: `delete ^x` returns `false` (the slot belongs to the parent layer); `delete ^m.a` deletes the element — content, not a slot.
+- **Ownership is unchanged**: `remove ^x` throws `TypeError` (variables cannot be removed); `remove ^m.a` removes the element — content, not a slot.
 - **`@` shares the grammar**: `@("^x")`, `@("^" + name)` — the path string is parsed by the same parser, so there is no second door.
 - **Not a nav prefix**: `^` does not open a `.(...)` bridge (that needs `.` / `..` / `::`) — `^x.(a)` is a compile error, not only a `^` immediately followed by `.(`.
 
 ### The `.(...)` bridge
 
-The part in front of the bridge is the nav segment (navigation tokens and names); the bridge re-enters resolution from what that segment located, so a value's own keys and elements become reachable (`.bm.(a)`, `.bv.([0])`) and the bridge target takes assignment and `delete` (`.bm.(a) = 99`, `delete .bd.(x)`).
+The part in front of the bridge is the nav segment (navigation tokens and names); the bridge re-enters resolution from what that segment located, so a value's own keys and elements become reachable (`.bm.(a)`, `.bv.([0])`) and the bridge target takes assignment and `remove` (`.bm.(a) = 99`, `remove .bd.(x)`).
 
 **A bridge must carry a nav prefix and is chain-terminal**: the chain in front of `.(` must start with `.` / `..` / `::` — `..a.(b)`, `::x.(b)` are legal; `a.(b)` (bridging straight off an ordinary name) is a compile error (use `a.b` for ordinary member access), and a bare `.(b)` with no prefix is not a bridge at all — it parses as a call form and dies at run time with `NameError: empty function name`. Nothing may follow the bridge, a call included: `.a.(f)(args)` is a parse error — call through the chain directly (`.a.f(args)`), and chained bridges (`.a.(b).(c)`) are refused the same way.
 
@@ -1680,7 +1677,7 @@ The part in front of the bridge is the nav segment (navigation tokens and names)
 
 - `.(...)` accepts literals only (a string key / an int_64 index / null); expressions are not supported
 - `.(...)` appears at the chain's tail only; an empty `()` is a no-op (the chain's value passes through)
-- the segment before the bridge may land on a value; bridging into a non-container → `TypeError`; a container located there takes reads, writes and `delete` inside the bridge
+- the segment before the bridge may land on a value; bridging into a non-container → `TypeError`; a container located there takes reads, writes and `remove` inside the bridge
 
 ### Constraints
 
@@ -1689,38 +1686,37 @@ The part in front of the bridge is the nav segment (navigation tokens and names)
 - `..` may be repeated (`....` = two levels up)
 - `[]` on a positional chain works exactly as on an ordinary chain (`::math.mvv[0]`, `.bv[0]`)
 - **`[]` inside a dot chain accepts literals only** (integer, string, null, including `-N` constant folding) — a variable index in a chain (`d.a[i]`) is a compile error; when the index must be computed at run time, build the path by string concatenation first and access it through `@(path)` reflection. A bare `v[i]` is an ordinary index expression (not part of a chain) and takes any index. The **comma form is the exception**: `o.v[1, 3]` builds a slice whose base is the chain, and its bounds may be any expression
-- across modules, a **variable**: an existing variable may be read and written, not created or deleted (the import module rule)
+- across modules, a **variable**: an existing variable may be read and written, not created or removed (the import module rule)
 - across modules, a **container value**: after a bridge the container's keys are reachable
 - `..` beyond the tree depth → `NavError`
-- **Alias values**: an import/link `as` alias is an ordinary value — a bare read copies the instance and an assignment over it discards it. link additionally shields dot writes, and a link's sub-data stays opaque at any depth. See §11.3 and §13.4 for the link delete rules
+- **Alias values**: an import/link `as` alias is an ordinary value — a bare read copies the instance and an assignment over it discards it. link additionally shields dot writes, and a link's sub-data stays opaque at any depth. See §11.3 and §13.4 for the link remove rules
 
 > `@` is only effective at the chain's head (see §10). For cross-module reflection use the combination: `var fn = ..cb; @(".." + fn)(args);`.
 
-## 13.4 delete
+## 13.4 remove
 
-`delete` is a right-associative prefix expression at the same level as `@` — both are consumed by the same suffix-parsing layer, so it binds **tighter** than `!` / `~` / `+` / `-` (`delete -x` is a syntax error). It returns `bool`. Its operand is a suffix expression, so `delete a[0]` is `delete (a[0])`.
-It can be used in an expression context: `var r = delete x; r;` — `r` is `true` (the deletion happened) or `false` (a silent no-op). The operand must be a variable, a member access, an index expression or an `@()` dynamic path; any other shape — a literal, a call result, a slice — reports `TypeError` at run time.
+`remove` is a right-associative prefix expression at the same level as `@` — both are consumed by the same suffix-parsing layer, so it binds **tighter** than `!` / `~` / `+` / `-` (`remove -x` is a syntax error). It returns `bool`: `true` if an entry was removed, `false` if the target key/index was absent (a silent no-op). Its operand is a suffix expression, so `remove a[0]` is `remove (a[0])`.
 
-### Variable / function / module deletion
+### Scope bindings cannot be removed
+
+Variables, functions (`def`), and `import`/`link` aliases follow **stack-scope lifetimes** and cannot be removed:
 
 ```js
-delete x;             // delete a variable of the current layer
-delete func_name;     // delete a function definition of the current layer (a def declared higher is not deletable from a frame)
-delete alias;         // delete an import / link alias (module top layer)
+remove x;          // TypeError: remove target must be a container element or link area
+remove func_name;  // TypeError
+remove alias;      // TypeError
+remove ^x;         // TypeError
+remove @("x");     // TypeError
 ```
 
-- **execution layer**: only the module top layer — no frame pushed, i.e. the root script's top level and an imported module's top level — deletes from the entity's `m_store`; any frame (function / TCO / block / loop / eval / try) deletes its own variables only and returns `false` for anything outside it — a slot belongs to the frame that declared it, so an outer value is changed by assignment (which writes the resolved slot in place), never removed from inside — a `def` the layer declared is one of its own and deletes normally, while a function declared higher is not deletable here: a function is an execution right owned by its declaring layer, not a value, so a frame covers an outer function by **declaring its own** of that name, never by delete
-- **loop head**: the for-init declarations and the foreach iteration variable cannot be deleted from the body (`delete i` → `false`, the loop goes on); a body variable is deletable as usual
-- silent failure: a name that does not exist → returns `false`, no exception; the `@()` name expression itself must evaluate (a missing `x` in `delete @x` is a `NameError`)
-- after a deletion the name can be declared again — once it is out of every namespace, `var`/`def`/`link` all create it normally
-- **cross-module delete**: another module's variable cannot be deleted → throws `NameError`
-- **activation-anchored delete**: `delete ^x` returns `false` — the slot belongs to the parent layer — while `delete ^m.a` deletes the element (content), exactly as `delete .m.a` does
-- **resource deletion is exempt from the frame and cross-module slot rules**: deleting a link's area instance or namespace destroys a host object rather than removing a slot, so it is allowed wherever the path reaches it from (a frame, another module) — the barriers above are about variables
-- defensive use: `delete .init;` is safe before a declaration
+- `remove` only accepts a **container element** (`map` / `vec` / `lst`, via `m.k`, `c[i]`, `.m.k`, `^m.k`, `@("m.k")`) or a **`link` area instance / namespace** (`remove b.inst`, `remove b.fs`).
+- Any other target — a variable, a function, an import/link alias, a literal, a call result, a slice, a string/bytes element — reports `TypeError` at run time.
+- To bound the lifetime of local bindings (`var`, `def`, `import`, `link`), use block scoping (`{ ... }`); to drop a value held by a variable early, overwrite it (`x = null;`).
+- **Resource removal is exempt from frame and cross-module slot rules**: removing a link's area instance or namespace destroys a host object rather than removing a slot, so it is allowed wherever the path reaches it from (a frame or another module).
 
-### Container deletion
+### Container element removal
 
-`delete var[key]` — the full index range is supported, and it silently returns `false`.
+`remove c[key]` / `remove m.key` — the full index range is supported; a missing key or out-of-bounds index silently returns `false`.
 
 | Type | Index | Behaviour | Cost |
 |------|------|------|------|
@@ -1730,26 +1726,26 @@ delete alias;         // delete an import / link alias (module top layer)
 | vec | out of bounds / empty vec | no-op → `false` | O(1) |
 | lst | `0 ~ size-1` / `-1` | remove the node → `true` | O(n) |
 | lst | out of bounds / empty lst | no-op → `false` | O(1) |
-| non-container | any | TypeError | — |
+| non-container (incl. string/bytes) | any | TypeError | — |
 
-> A `null` index is not legal (`delete a[null]` → `ConvError`), use `delete a[-1]` to drop the last element.
+> A `null` index is not legal (`remove a[null]` → `ConvError`), use `remove a[-1]` to drop the last element. Removing from a temporary index expression (`remove f()[0]`) throws `TypeError` (`Cannot remove from temporary index`).
 
-### link/area delete rules
+### link/area remove rules
 
-An import/link `as` alias is an **ordinary value** — a bare read (`var x = alias`) copies the instance, an assignment over it discards it, and every hand-off — a call argument, a return, a container literal or element, `@("alias")` — copies the same way. The copy belongs to wherever it lands: bound to a variable or a parameter, `..` from the copy resolves in the module that holds that binding; a copy that never lands (a temporary) has no parent. The copy is independent of the original — its own store and sub-module instances — so a later `delete` of the original does not touch it. link additionally shields dot writes (`alias.x = v` → `TypeError`); dot writes on an import are allowed (they go into the import entity's `m_store`) — a write that lands on a nested alias slot discards that handle and puts the value in its place.
+An import/link `as` alias is an **ordinary value** — a bare read (`var x = alias`) copies the instance, an assignment over it discards it, and every hand-off — a call argument, a return, a container literal or element, `@("alias")` — copies the same way. The copy belongs to wherever it lands: bound to a variable or a parameter, `..` from the copy resolves in the module that holds that binding; a copy that never lands (a temporary) has no parent. The copy is independent of the original — its own store and sub-module instances — so later overwriting or exiting the scope of the original does not touch it. link additionally shields dot writes (`alias.x = v` → `TypeError`); dot writes on an import are allowed (they go into the import entity's `m_store`) — a write that lands on a nested alias slot discards that handle and puts the value in its place.
 
-A link module's internal data is **completely shielded** from a script. An area instance/namespace (mounted under a link, holding the host object's anyptr) **may be deleted** — deleting it destroys the host object (anyptr destructor → the host object is deleted); **functions (callables) and data variables may not be deleted**. Once an instance/namespace has been deleted, a script touching that path again throws.
+A link module's internal data is **completely shielded** from a script. An area instance/namespace (mounted under a link, holding the host object's anyptr) **may be removed** — removing it destroys the host object (anyptr destructor → the host object is deleted); **functions (callables) and data variables may not be removed**. Once an instance/namespace has been removed, a script touching that path again throws.
 
 | Target | Syntax | Behaviour |
 |------|------|------|
-| area instance | `delete b.inst` / `delete @("b.inst")` | ✅ deletion allowed (anyptr destructor → host object destroyed) |
-| area namespace | `delete b.fs` | ✅ deletion allowed (same as an instance) |
-| link/area function | `delete ts.set` / `delete b.fs.open` | ❌ TypeError (a callable is not an object, deletion forbidden) |
-| link data variable | `delete ts.data_x` | ❌ TypeError (link data is shielded, at any depth) |
-| positional dot | `delete .ts.data_x` | ❌ TypeError (same as an ordinary dot) |
-| @ reflection | `delete @("ts.data_x")` | ❌ TypeError (@ matches the direct syntax) |
+| area instance | `remove b.inst` / `remove @("b.inst")` | ✅ removal allowed (anyptr destructor → host object destroyed) |
+| area namespace | `remove b.fs` | ✅ removal allowed (same as an instance) |
+| link/area function | `remove ts.set` / `remove b.fs.open` | ❌ TypeError (a callable is not an object, removal forbidden) |
+| link data variable | `remove ts.data_x` | ❌ TypeError (link data is shielded, at any depth) |
+| positional dot | `remove .ts.data_x` | ❌ TypeError (same as an ordinary dot) |
+| @ reflection | `remove @("ts.data_x")` | ❌ TypeError (@ matches the direct syntax) |
 
-> **`@` and the direct syntax have exactly the same semantics**: `delete @("b.x")` ≡ `delete b.x`. `@` is only indirect addressing; it does not change what the operation means.
+> **`@` and the direct syntax have exactly the same semantics**: `remove @("b.x")` ≡ `remove b.x`. `@` is only indirect addressing; it does not change what the operation means.
 >
 > **native interop**: none of the script-layer restrictions above apply to native code. C++ functions of different link modules can reach each other's data through `iload`/`remove`; the data shielding applies to the script layer only.
 
@@ -1820,7 +1816,7 @@ Extension functions are at the same level as the builtins `int()` `float()` `vec
 
 ### 14.4 Naming restrictions
 
-`$` is a reserved symbol and identifiers do not contain `$` — so the `$xxx` form naturally belongs to extension functions alone.
+`$` is a reserved symbol and identifiers do not contain `$` — so the `$xxx` form naturally belongs to extension functions alone. The name after `$` must be identifier-shaped and must not be a reserved word; `set_extend` / `set_define` refuse anything else (a registered name that the source cannot spell would be unreachable).
 
 ### 14.5 How to register
 
@@ -2181,7 +2177,8 @@ eng->get_csys().connect([](uint_64 tid, const std::string& s) {
 | `set_yield_rsvprio(n)` | priorities above n are reserved for the host; a currying handle's deliveries and clears are clamped to n (default max_uint_32 = nothing reserved) |
 | `set_search_paths(paths)` | global search paths (`std::list<string>`, persist across reset) |
 | `set_type_extend(fn, ud)` | host type-naming callback (`type_ex`): `type()` asks it for a value the script layer cannot name and uses the returned name as-is; null removes it |
-| `set_debug_enable(on)` | statement-by-statement position tracking: the parser inserts a marker per statement and the walker records positions and fires `hook_event::debug`; off by default (an already compiled product stays without positions and reports row 0) |
+| `set_debug_enable(on)` | statement-by-statement position tracking: the parser inserts a marker per statement and the VM records positions and fires `hook_event::debug`; off by default (an already compiled product stays without positions and reports row 0) |
+| `set_opt_enable(on)` | enable or disable bytecode optimisation passes (`ascript_opt`) for subsequent compiles; on by default |
 
 ### Lifetime
 
@@ -2194,11 +2191,11 @@ eng->get_csys().connect([](uint_64 tid, const std::string& s) {
 
 | Method | Description |
 |------|------|
-| `set_extend(name, fn)` | register an extension function. Returns bool — false when the name collides with a script keyword/reserved word or with an existing static definition |
+| `set_extend(name, fn)` | register an extension function. Returns bool — false when the name is not an identifier, collides with a script keyword/reserved word, or an existing static definition holds it |
 | `del_extend(name)` | delete an extension function |
 | `get_extend(name)` | get the handler (`native_func`) |
 | `fid_extend(name)` | query whether an extension function exists (bool) |
-| `set_define(name, value)` | register a static definition (read as `$name` with no parentheses). Returns bool — it shares the `$` namespace with the extension functions, so one name excludes the other |
+| `set_define(name, value)` | register a static definition (read as `$name` with no parentheses). Returns bool — the name must be an identifier and not a reserved word; it shares the `$` namespace with the extension functions, so one name excludes the other |
 | `del_define(name)` | delete a static definition |
 | `get_define(name)` | get the definition's value (`variant`) |
 | `fid_define(name)` | query whether a definition exists (bool) |

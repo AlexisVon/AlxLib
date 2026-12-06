@@ -1,0 +1,30 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Empty values and null conversions: default values, count reads, caught index failures.
+var v = [];
+var l = lst[];
+var m = map{};
+var s = "";
+var b = bytes(null);
+var t = v[null];
+var n = m[null];
+try {
+    var x = s[0];
+} catch (e) {
+    e.what;
+}
+try {
+    var y = v[3];
+} catch (e) {
+    e.what;
+}
+try {
+    var z = null < 1;
+} catch (e) {
+    e.what;
+}
+var r = [int(null), float(null), string(null), bool(null), bytes(null)];
+v[null] = 5;
+remove v[0];
+[t, n, r, v, l, m, s, b];

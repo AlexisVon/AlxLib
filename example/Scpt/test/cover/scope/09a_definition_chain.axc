@@ -45,13 +45,17 @@ def at_outer() {
 }
 if (at_outer() == 4) { $print("PASS: 9a @ follows the chain\n"); } else { $print("FAIL: 9a @ did not follow the chain\n"); }
 
-// ownership is not visibility: a captured name is readable, never removable from the callee
+// stack semantics: removing a captured variable throws TypeError and leaves it intact
 def del_outer() {
     var z; z = 1;
-    def del_inner() { var r; r = delete z; return r ? 100 : z; }
+    def del_inner() {
+        var threw; threw = false;
+        try { remove z; } catch (e) { threw = (e.what == "TypeError"); }
+        return threw ? z : 100;
+    }
     return del_inner();
 }
-if (del_outer() == 1) { $print("PASS: 9a delete acts on the own frame only\n"); } else { $print("FAIL: 9a delete removed a captured name\n"); }
+if (del_outer() == 1) { $print("PASS: 9a remove on captured var throws TypeError\n"); } else { $print("FAIL: 9a remove acted on captured name\n"); }
 
 // eval reads the activation it was called in ...
 def eval_caller() { var gv; gv = 3; return eval("return gv;"); }

@@ -48,7 +48,7 @@ assert_eq(un, -5, "unary +(-5) = -5");
 // ========== §6.6 Mixed chain delete: a.b[-1].c ==========
 var mc; mc = map{"a": map{"b": [map{"c": 1}, map{"c": 2}]}};
 // Delete the last element's key 'c' in array b
-delete mc.a.b[-1].c;
+remove mc.a.b[-1].c;
 // b[-1] should now have no "c"
 var b_arr; b_arr = mc.a.b;
 assert_eq(b_arr[0].c, 1, "mixed delete: b[0].c = 1 (untouched)");

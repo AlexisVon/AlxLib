@@ -25,14 +25,21 @@ namespace alx {
             for (auto& s : _ast) {
                 if (!s.is_vec()) continue;
                 const auto& n = s.to<varvec>();
-                if (n.empty() || !n[0].is<OPTYPE>()) continue;
-                op_enum head = static_cast<op_enum>(n[0].to<OPTYPE>());
-                if (n.size() > 1) {
-                    if (head == O_IMPORT)
-                        _out.imports.push_back(n[1].to<std::string>());
-                    else if (head == O_LINK)
-                        _out.links.push_back(n[1].to<std::string>());
+                if (n.empty()) continue;
+                if (n[0].is<OPTYPE>()) {
+                    op_enum head = static_cast<op_enum>(n[0].to<OPTYPE>());
+                    if (n.size() > 1 && n[1].is<std::string>()) {
+                        if (head == O_IMPORT) {
+                            _out.imports.push_back(n[1].to<std::string>());
+                            continue;
+                        }
+                        if (head == O_LINK) {
+                            _out.links.push_back(n[1].to<std::string>());
+                            continue;
+                        }
+                    }
                 }
+                collect_deps(n, _out);
             }
         }
 
@@ -132,6 +139,103 @@ namespace alx {
             info["sha256"] = variant(verify::exec(verify::SHA_256, outer["ast"].to<bytes>()));
             outer["info"] = variant(std::move(info));
             return varsolid::to_bytes(outer);
+        }
+
+        bytes make_bc_compile_binary(const std::string& _file, const bc_package& _pkg,
+                                     const std::string& _etype, uint_64 _vtype,
+                                     const compile_result& _result, bool _cmps,
+                                     const bytes_view& _hint, const varvec* _debug_ast) {
+            bytes bc_raw;
+            if (!bc_encode_package(_pkg, bc_raw)) return bytes();
+
+            varmap outer;
+            outer["etype"] = variant(_etype);
+            outer["vtype"] = variant(_vtype);
+            if (!_file.empty()) {
+                file_info fi(_file);
+                outer["file"] = variant(fi.path());
+                outer["name"] = variant(fi.name());
+            }
+            if (!_result.imports.empty()) {
+                varvec iv;
+                for (auto& p : _result.imports) iv.push_back(variant(p));
+                outer["imports"] = variant(std::move(iv));
+            }
+            if (!_result.links.empty()) {
+                varvec lv;
+                for (auto& p : _result.links) lv.push_back(variant(p));
+                outer["links"] = variant(std::move(lv));
+            }
+            auto now = std::chrono::system_clock::now();
+            outer["time"] = variant(static_cast<int_64>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    now.time_since_epoch())
+                    .count()));
+
+            varmap info;
+            info["compressed"] = variant(_cmps);
+            info["bc_size"] = variant(static_cast<uint_64>(bc_raw.size()));
+            if (_cmps) {
+                outer["bc"] = variant(compress::encoder_lz4::sexec(bc_raw));
+            } else {
+                outer["bc"] = variant(std::move(bc_raw));
+            }
+            info["bc_sha256"] = variant(verify::exec(verify::SHA_256, outer["bc"].to<bytes>()));
+
+            // Optional debug AST payload, independently compressed & verified so runtime never touches it
+            if (_debug_ast && !_debug_ast->empty()) {
+                varmap inner;
+                inner["::"] = variant(*_debug_ast);
+                if (!_result.modules.empty()) {
+                    varmap mods;
+                    for (auto& kv : _result.modules) mods[kv.first] = kv.second;
+                    inner["modules"] = variant(std::move(mods));
+                }
+                bytes inner_bytes = varsolid::to_bytes(inner);
+                info["size"] = variant(static_cast<uint_64>(inner_bytes.size()));
+                if (_cmps) {
+                    outer["ast"] = variant(compress::encoder_lz4::sexec(inner_bytes));
+                } else {
+                    outer["ast"] = variant(std::move(inner_bytes));
+                }
+                info["sha256"] = variant(verify::exec(verify::SHA_256, outer["ast"].to<bytes>()));
+            }
+
+            if (!_hint.empty()) {
+                info["hintsize"] = variant(static_cast<uint_64>(_hint.size()));
+                outer["hint"] = _cmps ? variant(compress::encoder_lz4::sexec(_hint))
+                                      : variant(_hint.to_bytes());
+            }
+
+            outer["info"] = variant(std::move(info));
+            return varsolid::to_bytes(outer);
+        }
+
+        bool decompress_bc_inner(const varmap& _outer, bc_package& _out_pkg) {
+            variant bv = _outer.value("bc");
+            if (!bv.is<bytes>()) return false;
+            const bytes& stored = bv.to<bytes>();
+
+            variant iv = _outer.value("info");
+            if (!iv.is<varmap>()) return false;
+            const varmap& info = iv.to<varmap>();
+
+            if (info.value("bc_sha256").to<std::string>() != verify::exec(verify::SHA_256, stored))
+                return false;
+
+            bool compressed = info.value("compressed").to<bool>();
+            uint_64 size = info.value("bc_size").to<uint_64>(0);
+            if (size == 0 || size > k_max_axp_inner) return false;
+
+            bytes raw;
+            if (compressed) {
+                raw = compress::decoder_lz4::sexec(stored, static_cast<int_32>(size));
+                if (raw.empty() || raw.size() != size) return false;
+            } else {
+                if (stored.size() != size) return false;
+                raw = stored;
+            }
+            return bc_decode_package(bytes_view(raw), _out_pkg);
         }
 
         bool get_dependencies(const bytes_view& _data, compile_result& _out) {
@@ -292,29 +396,48 @@ namespace alx {
         bool unpack(const bytes_view& _data, varmap& _out) {
             varmap outer;
             if (!varsolid::to_varmap(_data, outer)) return false;
+
+            bool got_payload = false;
             varvec ast;
             varmap modules;
-            if (!decompress_inner(outer, ast, modules)) return false;
+            if (outer.contain("ast") && decompress_inner(outer, ast, modules)) {
+                got_payload = true;
+                std::string dump;
+                format_vec(dump, ast, 0);
+                _out["ast"] = variant(std::move(dump));
 
-            std::string dump;
-            format_vec(dump, ast, 0);
-            _out["ast"] = variant(std::move(dump));
-
-            if (!modules.empty()) {
-                varmap& mods = _out["modules"].as<varmap>();
-                for (auto& kv : modules) {
-                    const variant* mv = kv.second;
-                    // module entry {path, resolved, ast}: dump the ast; an entry without one is skipped
-                    if (mv->is<varmap>()) {
-                        const variant& av = mv->to<varmap>().value("ast");
-                        mv = &av;
+                if (!modules.empty()) {
+                    varmap& mods = _out["modules"].as<varmap>();
+                    for (auto& kv : modules) {
+                        const variant* mv = kv.second;
+                        // module entry {path, resolved, ast}: dump the ast; an entry without one is skipped
+                        if (mv->is<varmap>()) {
+                            const variant& av = mv->to<varmap>().value("ast");
+                            mv = &av;
+                        }
+                        if (!mv->is<varvec>()) continue;
+                        std::string md;
+                        format_vec(md, mv->to<varvec>(), 0);
+                        mods[kv.first] = variant(std::move(md));
                     }
-                    if (!mv->is<varvec>()) continue;
-                    std::string md;
-                    format_vec(md, mv->to<varvec>(), 0);
-                    mods[kv.first] = variant(std::move(md));
                 }
             }
+
+            if (outer.contain("bc")) {
+                bc_package pkg;
+                if (!decompress_bc_inner(outer, pkg)) return false;
+                got_payload = true;
+                _out["bc"] = variant(bc_disasm_module(pkg.main_mod));
+                if (!pkg.modules.empty() && !_out.contain("modules")) {
+                    varmap& mods = _out["modules"].as<varmap>();
+                    for (size_t i = 0; i < pkg.modules.size(); ++i) {
+                        bc_module sub;
+                        if (bc_decode(bytes_view(pkg.modules[i].bc_bytes), sub))
+                            mods[pkg.modules[i].key] = variant(bc_disasm_module(sub));
+                    }
+                }
+            }
+            if (!got_payload) return false;
 
             // outer scalars are hoisted to the top level, the "info" submap stays nested
             varmap info;
@@ -345,19 +468,29 @@ namespace alx {
             std::string result;
 
             if (varsolid::to_varmap(_data, vm)) {
-
-                varvec ast;
-                varmap modules;
-                if (decompress_inner(vm, ast, modules)) {
+                auto append_header = [&] {
                     variant etype_var = vm.value("etype");
                     variant vtype_var = vm.value("vtype");
                     if (etype_var.is<std::string>() && !etype_var.to<std::string>().empty())
                         result += ";; etype: " + etype_var.to<std::string>() + "\n";
                     if (vtype_var.is<uint_64>() && vtype_var.to<uint_64>(0) > 0)
                         result += ";; vtype: " + std::to_string(vtype_var.to<uint_64>()) + "\n";
+                };
+
+                varvec ast;
+                varmap modules;
+                if (vm.contain("ast") && decompress_inner(vm, ast, modules)) {
+                    append_header();
                     std::string out;
                     format_vec(out, ast, 0);
                     result += out + "\n";
+                    return result;
+                }
+
+                bc_package pkg;
+                if (vm.contain("bc") && decompress_bc_inner(vm, pkg)) {
+                    append_header();
+                    result += bc_disasm_module(pkg.main_mod);
                     return result;
                 }
             }
@@ -425,11 +558,18 @@ namespace alx {
             variant iv = vm.value("info");
             if (iv.is<varmap>()) {
                 const varmap& info = iv.to<varmap>();
-                result += ";; info: size=" +
-                          std::to_string(info.value("size").to<uint_64>()) +
-                          " compressed=" +
-                          (info.value("compressed").to<bool>() ? "true" : "false") +
-                          " sha256=" + info.value("sha256").to<std::string>() + "\n";
+                result += ";; info:";
+                if (info.contain("size"))
+                    result += " size=" + std::to_string(info.value("size").to<uint_64>());
+                if (info.contain("bc_size"))
+                    result += " bc_size=" + std::to_string(info.value("bc_size").to<uint_64>());
+                result += " compressed=" +
+                          std::string(info.value("compressed").to<bool>() ? "true" : "false");
+                if (info.contain("sha256"))
+                    result += " sha256=" + info.value("sha256").to<std::string>();
+                if (info.contain("bc_sha256"))
+                    result += " bc_sha256=" + info.value("bc_sha256").to<std::string>();
+                result += "\n";
             }
 
             return result;
@@ -604,7 +744,7 @@ namespace alx {
                 case T_DOT:
                 case T_COLONCOLON: {
                     indent_pre();
-                    bool stmt_kw = (prev == T_RETURN || prev == T_DELETE || prev == T_THROW ||
+                    bool stmt_kw = (prev == T_RETURN || prev == T_REMOVE || prev == T_THROW ||
                                     prev == T_ELSE);
                     if (stmt_kw || (!prev_is_value(prev) && !(prev >= T_VAR && prev <= T_EVAL)))
                         space();
@@ -617,7 +757,7 @@ namespace alx {
                     bool no_space = (prev == T_LP || prev == T_LB || prev == T_DOT ||
                                      prev == T_COLONCOLON || prev_is_value(prev) ||
                                      (prev >= T_VAR && prev <= T_EVAL));
-                    if (!no_space || prev == T_RETURN || prev == T_DELETE || prev == T_THROW ||
+                    if (!no_space || prev == T_RETURN || prev == T_REMOVE || prev == T_THROW ||
                         prev == T_ELSE)
                         space();
                     out.append(c, n);
@@ -648,7 +788,7 @@ namespace alx {
                     const bool prefix =
                         is_unary_op(t) && !prev_is_value(prev) &&
                         (prev_is_op(prev) || prev == T_RC || prev == T_ELSE ||
-                         prev == T_RETURN || prev == T_DELETE || prev == T_THROW ||
+                         prev == T_RETURN || prev == T_REMOVE || prev == T_THROW ||
                          prev == T_QUESTION || prev == T_COLON || line_start);
                     indent_pre();
                     if (prefix) {

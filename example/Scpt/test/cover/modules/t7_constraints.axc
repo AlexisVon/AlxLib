@@ -31,7 +31,7 @@ var caught_create = false;
 try { constmod.newkey = 1; } catch (e) { caught_create = true; }
 assert_true(caught_create, "8.2c cross-module create -> NameError");
 var caught_del = false;
-try { delete constmod.x; } catch (e) { caught_del = true; }
+try { remove constmod.x; } catch (e) { caught_del = true; }
 assert_true(caught_del, "8.2d cross-module delete -> TypeError");
 
 // ── §8.3 link ns read as variable -> a usable copy ──

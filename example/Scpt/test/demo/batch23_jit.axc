@@ -40,16 +40,17 @@ if (!r["success"]) {
     return;
 }
 
-// 4. Link & call
-link "/tmp/alexis_jit/gen.so" as jit;
-var v = jit.sq(7);
+// 4. Link & call (block-scoped so .so unloads before rm -rf)
+def run_jit() {
+    link "/tmp/alexis_jit/gen.so" as jit;
+    return jit.sq(7);
+}
+var v = run_jit();
 if (v != 49) {
     $print("FAIL: jit.sq(7) = %1, expected 49\n", v);
-    delete jit;
     $exec(string("rm -rf %1", dir));
     return;
 }
 
 // 5. Cleanup
-delete jit;
 $exec(string("rm -rf %1", dir));

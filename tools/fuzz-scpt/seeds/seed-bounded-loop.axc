@@ -1,0 +1,21 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Bounded compute loops, sized well under the harness instruction budget so the seed finishes
+// instead of being cut: the emitter's for/for-each shapes and a vec fill.
+var sum = 0;
+for (var i = 0; i < 100000; i = i + 1) {
+    sum += i % 7;
+}
+var grid = 0;
+for (var a = 0; a < 100; a++) {
+    for (var b = 0; b < 100; b++) {
+        grid += a ^ b;
+    }
+}
+var v = [0:512];
+var each = 0;
+for (var x : v) {
+    each += x;
+}
+[sum, grid, each];

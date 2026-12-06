@@ -66,11 +66,13 @@ assert_eq(x1, 42, "1b: var persists, no silent overwrite");
 def foo2() { return 100; }
 assert_eq(foo2(), 100, "2a: def defined and callable");
 
-// 2b: delete def, then create var with same name
-def temp2() { return 1; }
-delete temp2;
+// 2b: block-scoped def released, outer var with same name works
+{
+    def temp2() { return 1; }
+    assert_eq(temp2(), 1, "2b: scoped def works");
+}
 var temp2; temp2 = 200;
-assert_eq(temp2, 200, "2b: del def → var recreate");
+assert_eq(temp2, 200, "2b: scoped def → outer var");
 
 // ============================================================
 // 3. Cross-kind: def then var (walk-time via gtest)
@@ -82,11 +84,13 @@ def f3() { return 20; }
 assert_eq(v3, 10, "3a: var value correct");
 assert_eq(f3(), 20, "3a: def value correct");
 
-// 3b: delete var, then create def with same name
-var temp3; temp3 = 1;
-delete temp3;
+// 3b: block-scoped var released, outer def with same name works
+{
+    var temp3; temp3 = 1;
+    assert_eq(temp3, 1, "3b: scoped var works");
+}
 def temp3() { return 300; }
-assert_eq(temp3(), 300, "3b: del var → def recreate");
+assert_eq(temp3(), 300, "3b: scoped var → outer def");
 
 // ============================================================
 // 4. def → def: duplicate function (walk-time via gtest)
@@ -96,11 +100,13 @@ assert_eq(temp3(), 300, "3b: del var → def recreate");
 def foo4() { return 400; }
 assert_eq(foo4(), 400, "4a: def defined and callable");
 
-// 4b: delete def, recreate def
-def temp4() { return 1; }
-delete temp4;
+// 4b: block-scoped def released, outer def with same name works
+{
+    def temp4() { return 1; }
+    assert_eq(temp4(), 1, "4b: scoped def works");
+}
 def temp4() { return 401; }
-assert_eq(temp4(), 401, "4b: del def → re-def recreate");
+assert_eq(temp4(), 401, "4b: scoped def → outer def");
 
 // ============================================================
 // 5. assign (x=1) re-assignment is OK
@@ -137,32 +143,28 @@ assert_eq(foo7(), 700, "7a: def callable");
 assert_eq(z7, 701, "7a: var correct");
 
 // ============================================================
-// 8. Delete then recreate: comprehensive
+// 8. Scoped release then outer declaration: comprehensive
 // ============================================================
 
-// 8a: delete var, recreate var
-var d8; d8 = 99;
-delete d8;
+// 8a: scoped var, outer var
+{ var d8; d8 = 99; assert_eq(d8, 99, "8a: scoped var"); }
 var d8; d8 = 800;
-assert_eq(d8, 800, "8a: del var, re-var");
+assert_eq(d8, 800, "8a: outer var");
 
-// 8b: delete var, create def
-var e8; e8 = 1;
-delete e8;
+// 8b: scoped var, outer def
+{ var e8; e8 = 1; assert_eq(e8, 1, "8b: scoped var"); }
 def e8() { return 801; }
-assert_eq(e8(), 801, "8b: del var, create def");
+assert_eq(e8(), 801, "8b: outer def");
 
-// 8c: delete def, create var
-def f8() { return 1; }
-delete f8;
+// 8c: scoped def, outer var
+{ def f8() { return 1; } assert_eq(f8(), 1, "8c: scoped def"); }
 var f8; f8 = 802;
-assert_eq(f8, 802, "8c: del def, create var");
+assert_eq(f8, 802, "8c: outer var");
 
-// 8d: delete def, recreate def with new body
-def g8() { return 1; }
-delete g8;
+// 8d: scoped def, outer def with new body
+{ def g8() { return 1; } assert_eq(g8(), 1, "8d: scoped def"); }
 def g8() { return 803; }
-assert_eq(g8(), 803, "8d: del def, re-def");
+assert_eq(g8(), 803, "8d: outer def");
 
 // ============================================================
 // 9. NameError exception type verification

@@ -1,0 +1,16 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Frame-limit boundary: recursion past max_stack (1024) surfaces as a catchable StackError,
+// and a shallow recursion still completes.
+def down(n) {
+    if (n <= 0) return 0;
+    return down(n - 1) + 1;
+}
+var caught = 0;
+try {
+    down(5000);
+} catch (e) {
+    caught = e.what;
+}
+[caught, down(64)];

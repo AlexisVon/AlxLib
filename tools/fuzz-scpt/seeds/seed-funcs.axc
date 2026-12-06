@@ -1,0 +1,27 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// defs, defaults, recursion, closures, spread, and the native by-reference contract.
+def add(a, b = 1) {
+    return a + b;
+}
+def fib(n) {
+    if (n < 2) return n;
+    return fib(n - 1) + fib(n - 2);
+}
+def counter(start) {
+    var k = start;
+    def bump(step) {
+        k += step;
+        return k;
+    }
+    return bump(0);
+}
+var args = [2, 5];
+var r = add(args[]);
+var name = "fib";
+var h = @name(8);
+var k3 = counter(3);
+var x = 1;
+$fz_mut(x);
+$fz_echo(r, h, k3, x, "tail");

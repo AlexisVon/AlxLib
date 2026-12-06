@@ -121,22 +121,21 @@ cxor ^= cxor2 ^= 0x0A;
 assert_eq(cxor, 0xFA, "compound chain ^=: 0xFF^(0x0F^0x0A=0x05) = 0xFA");
 assert_eq(cxor2, 0x05, "compound chain ^=: cxor2=0x05");
 
-// ========== §10.1 delete @var ==========
+// ========== §10.1 remove @var → TypeError ==========
 var del_name; del_name = "del_target";
 var del_target; del_target = 42;
-assert_eq(del_target, 42, "delete @var: target exists");
-delete @del_name;
+assert_eq(del_target, 42, "remove @var: target exists");
 var del_hit; del_hit = false;
 var del_etype; del_etype = "";
-try { tmp = del_target; } catch (e) { del_hit = true; del_etype = e.what; }
-assert_true(del_hit, "delete @var → target removed");
-assert_eq(del_etype, "NameError", "delete @var → NameError on access");
+try { remove @del_name; } catch (e) { del_hit = true; del_etype = e.what; }
+assert_true(del_hit, "remove @var → throws TypeError");
+assert_eq(del_etype, "TypeError", "remove @var → TypeError");
 
-// delete @var on non-existent → silent no-op (already doesn't exist)
+// remove @var on non-existent → TypeError
 var del_bad; del_bad = "no_such_var_xyz";
-var del_bad_hit; del_bad_hit = true;
-try { delete @del_bad; del_bad_hit = true; } catch (e) { del_bad_hit = false; }
-assert_true(del_bad_hit, "delete @nonexistent → silent no-op");
+var del_bad_hit; del_bad_hit = false;
+try { remove @del_bad; } catch (e) { del_bad_hit = (e.what == "TypeError"); }
+assert_true(del_bad_hit, "remove @nonexistent → TypeError");
 
 // ========== §7.7 ++ / -- evaluation order (4 defined combos) ==========
 var a; a = 0;
@@ -167,10 +166,10 @@ var cv_create; cv_create = cm.try_create_in_parent();
 assert_true(cv_create != "no_error", ".. cross-module create throws");
 assert_eq(cv_create, "NameError", ".. cross-module create → NameError");
 
-// Cross-module delete — forbidden (same as create)
+// Cross-module remove — forbidden (TypeError)
 var cv_delete; cv_delete = cm.try_delete_parent_var();
-assert_true(cv_delete != "no_error", ".. cross-module delete throws");
-assert_eq(cv_delete, "NameError", ".. cross-module delete -> NameError");
+assert_true(cv_delete != "no_error", ".. cross-module remove throws");
+assert_eq(cv_delete, "TypeError", ".. cross-module remove -> TypeError");
 
 // ========== §13.3 .... 2-level grandparent navigation ==========
 // nav_child → chain_mid → main (root)
@@ -183,23 +182,25 @@ var gp_create; gp_create = cm.try_create_in_grandparent();
 assert_true(gp_create != "no_error", ".... cross-module create throws");
 assert_eq(gp_create, "NameError", ".... cross-module create → NameError");
 
-// ========== delete link namespace ==========
-// Delete a link alias then verify it's gone
-link "test_store.so" as ts_del;
-delete ts_del;
-var ts_hit; ts_hit = false;
-var ts_etype; ts_etype = "";
-try { ts_del.set("k", 1); } catch (e) { ts_hit = true; ts_etype = e.what; }
-assert_true(ts_hit, "delete link → access throws");
-assert_eq(ts_etype, "NameError", "delete link → NameError");
+// ========== block-scoped link namespace ==========
+def test_scoped_link() {
+    {
+        link "test_store.so" as ts_del;
+        ts_del.set("k", 1);
+    }
+    var ts_hit; ts_hit = false;
+    var ts_etype; ts_etype = "";
+    try { ts_del.set("k", 1); } catch (e) { ts_hit = true; ts_etype = e.what; }
+    assert_true(ts_hit, "scoped link → access outside throws");
+    assert_eq(ts_etype, "NameError", "scoped link → NameError");
 
-// Re-link after delete
-link "test_store.so" as ts_del;
-ts_del.set("recreated", 99);
-assert_eq(ts_del.get("recreated"), 99, "re-link after delete works");
-
-// Delete re-created link
-delete ts_del;
+    {
+        link "test_store.so" as ts_del;
+        ts_del.set("recreated", 99);
+        assert_eq(ts_del.get("recreated"), 99, "re-link in new block works");
+    }
+}
+test_scoped_link();
 
 // ========== TCO with default params ==========
 def tco_count(n, acc) {

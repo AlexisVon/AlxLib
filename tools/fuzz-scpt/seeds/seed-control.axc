@@ -1,0 +1,31 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Control flow, arithmetic, and the loop forms the emitter special-cases.
+var acc = 0;
+for (var i = 0; i < 16; i++) {
+    if (i % 3 == 0) {
+        acc += i;
+    } else if (i % 3 == 1) {
+        acc -= i;
+    } else {
+        acc ^= i;
+    }
+}
+var j = 0;
+while (j < 8) {
+    j++;
+    if (j == 5) continue;
+    acc += j;
+}
+switch (acc % 4) {
+    case 0:
+        acc += 1;
+        break;
+    case 1:
+        acc -= 1;
+        break;
+    default:
+        acc *= 2;
+}
+acc;

@@ -1,14 +1,14 @@
 /*****************************************************************/ /**
- * \file   ascript_walk.h
- * \brief  Script walker — interpreter: owns state, op dispatch, all builtin ops
+ * \file   ascript_rt.h
+ * \brief  Script runtime host — owns execution state, yield queue, entry ladder, and VM helpers
  *
  * \author alexis
  *
  * Copyright (c) 2026 AlexisVon
  * SPDX-License-Identifier: MIT
  ******************************************************************************/
-#ifndef _ALEXIS_SCRIPT_WALK_H_
-#define _ALEXIS_SCRIPT_WALK_H_
+#ifndef _ALEXIS_SCRIPT_RT_H_
+#define _ALEXIS_SCRIPT_RT_H_
 
 #include "ascript_dot.h"
 #include "ascript_resmng.h"
@@ -21,9 +21,6 @@
 
 namespace alx {
     namespace script {
-
-        using op_func = variant (*)(const varvec&, walker&);
-        using op_table = op_func[O_ENUMSIZE];
 
         // One delivery: late-bound by name; ttd and nbf are stamped at enqueue
         // (default = never expires / eligible immediately)
@@ -84,17 +81,24 @@ namespace alx {
             impl_import m_root;
             // synthetic fly owned by this walker alone; m_root carries no mod_mng, so it is never refcounted
             fly_import m_root_fly;
-            std::list<varvec> m_root_asts;
+            std::list<bc_module> m_root_bcs;
             // borrows the engine's config, which outlives this walker
             const engine_config& m_cfg;
 
             walk_state state;
             // non-owning back pointer to the module layer; import/link silently no-op while it is null
             mod_mng* mgr = nullptr;
-            // non-owning pointer to engine_impl::m_extend; bypasses virtual engine::get_extend when set
+            // non-owning pointers to engine_impl::m_extend / m_define and their mutation versions
             const script_map_readmore<std::string, native_func>* m_extends = nullptr;
+            const script_map_readmore<std::string, variant>* m_defines = nullptr;
+            const uint_64* m_ext_ver = nullptr;
+            const uint_64* m_def_ver = nullptr;
+            // persistent VM state (reuses register stack & call-site inline caches across execs)
+            struct vm_state* m_vm = nullptr;
+            // currently executing VM state (may point to a re-entrant stack vm_state)
+            struct vm_state* m_active_vm = nullptr;
 
-            ALX_SCRIPT_INL native_func find_extend(const std::string& _name) const {
+            ALX_FCINL native_func find_extend(const std::string& _name) const {
                 if (m_extends) {
                     const native_func* h = m_extends->peek(_name);
                     return h ? *h : nullptr;
@@ -124,33 +128,27 @@ namespace alx {
             walker(const engine_config& _cfg);
             ~walker();
 
-            void init();
-            /// Fill the process-wide dispatch table; init() runs it exactly once
-            static void fill_ops();
             void reset();
-            variant walk_tree(const varvec& _tree);
             // false = interrupted; the due hook_event::exec fires from inside checkpoint_fire()
-            ALX_SCRIPT_INL bool checkpoint() {
+            ALX_FCINL bool checkpoint() {
                 if (m_interrupted.load(std::memory_order_relaxed)) return false;
                 uint_64 interval = m_hook_interval.load(std::memory_order_relaxed);
                 if (!interval || ++m_insn < interval) return true;
                 return checkpoint_fire();
             }
             bool checkpoint_fire();
-            // stops at the first statement that sets a control-flow flag (return/break/continue/tail)
-            variant walk_forest(const varvec& _forest);
 
-            /// A walk body run_entry drives; _ud carries the entry's own context
+            /// An entry body run_entry drives; _ud carries the entry's own context
             using entry_fn = variant (walker::*)(void*);
 
             /// call()'s context for its entry
             struct call_ctx {
                 call_able* ca = nullptr;
                 std::string name;
-                varvec tree;
+                varvec args;
             };
 
-            variant entry_forest(void*);
+            variant entry_vm(void*);
             variant entry_call(void* _ud);
             variant entry_init(void* _ud);
 
@@ -159,96 +157,24 @@ namespace alx {
             /// the engine state stays, so nothing is reset here
             engine::result run_entry(const std::chrono::steady_clock::time_point& _t0,
                                      entry_fn _fn, void* _ud);
+            engine::result interrupt_result(const std::chrono::steady_clock::time_point& _t0);
 
         public:
-            static variant op_nop(const varvec&, walker&);
-            static variant op_unpack(const varvec&, walker&);
-            static variant op_here(const varvec&, walker&);
-            static variant op_trap(const varvec&, walker&);
-            static variant op_debug(const varvec&, walker&);
-            static variant op_eval(const varvec&, walker&);
             static variant op_yield(const varvec&, walker&);
-            static variant op_program(const varvec&, walker&);
-            static variant op_block(const varvec&, walker&);
-            static variant op_load(const varvec&, walker&);
             static variant op_iload(const varvec&, walker&);
-            static variant op_var(const varvec&, walker&);
-            static variant op_store(const varvec&, walker&);
-            static variant op_return(const varvec&, walker&);
-            static variant op_call(const varvec&, walker&);
-            static variant op_ncall(const varvec&, walker&);
-            static variant op_icall(const varvec&, walker&);
-            static variant op_tcall(const varvec&, walker&);
-            static variant op_def(const varvec&, walker&);
-            static variant op_if(const varvec&, walker&);
-            static variant op_while(const varvec&, walker&);
-            static variant op_for(const varvec&, walker&);
-            static variant op_foreach(const varvec&, walker&);
-            static variant op_break(const varvec&, walker&);
-            static variant op_continue(const varvec&, walker&);
-            static variant op_switch(const varvec&, walker&);
-            static variant op_try(const varvec&, walker&);
-            static variant op_throw(const varvec&, walker&);
-            static variant op_int(const varvec&, walker&);
-            static variant op_float(const varvec&, walker&);
-            static variant op_string(const varvec&, walker&);
-            static variant op_bool(const varvec&, walker&);
-            static variant op_bytes(const varvec&, walker&);
-            static variant op_vec(const varvec&, walker&);
-            static variant op_map(const varvec&, walker&);
-            static variant op_lst(const varvec&, walker&);
-            static variant op_type(const varvec&, walker&);
-            static variant op_env(const varvec&, walker&);
-            static variant op_import(const varvec&, walker&);
-            static variant op_link(const varvec&, walker&);
-            static variant op_uplus(const varvec&, walker&);
-            static variant op_uminus(const varvec&, walker&);
-            static variant op_add(const varvec&, walker&);
-            static variant op_sub(const varvec&, walker&);
-            static variant op_mul(const varvec&, walker&);
-            static variant op_div(const varvec&, walker&);
-            static variant op_mod(const varvec&, walker&);
-            static variant op_pre_inc(const varvec&, walker&);
-            static variant op_pre_dec(const varvec&, walker&);
-            static variant op_post_inc(const varvec&, walker&);
-            static variant op_post_dec(const varvec&, walker&);
-            static variant op_lshift(const varvec&, walker&);
-            static variant op_rshift(const varvec&, walker&);
-            static variant op_eq(const varvec&, walker&);
-            static variant op_ne(const varvec&, walker&);
-            static variant op_lt(const varvec&, walker&);
-            static variant op_gt(const varvec&, walker&);
-            static variant op_le(const varvec&, walker&);
-            static variant op_ge(const varvec&, walker&);
-            static variant op_bit_and(const varvec&, walker&);
-            static variant op_bit_or(const varvec&, walker&);
-            static variant op_bit_xor(const varvec&, walker&);
-            static variant op_bit_neg(const varvec&, walker&);
-            static variant op_and(const varvec&, walker&);
-            static variant op_or(const varvec&, walker&);
-            static variant op_not(const varvec&, walker&);
-            static variant op_ternary(const varvec&, walker&);
-            static variant op_comma(const varvec&, walker&);
+            static variant op_import(const varvec&, walker&, variant* _slot_out = nullptr);
+            static variant op_link(const varvec&, walker&, variant* _slot_out = nullptr);
             static variant op_dot(const varvec&, walker&);
-            static variant op_index(const varvec&, walker&);
-            static variant op_slice(const varvec&, walker&);
-            static variant op_del(const varvec&, walker&);
+            static void slice_eval_bounds(const varvec& _tree, walker& _w,
+                                          variant& _fv, variant& _tv, int_64& _step);
+            static void slice_apply_bounds(const variant& _obj, const variant& _fv, const variant& _tv,
+                                           int_64& _step, int_64& _from, int_64& _to);
+            static variant slice_vec(const varvec& _vec, int_64 _start, int_64 _end, int_64 _step);
+            static variant slice_lst(const varlst& _lst, int_64 _start, int_64 _end, int_64 _step);
+            static variant slice_str(const std::string& _str, int_64 _start, int_64 _end, int_64 _step);
+            static variant slice_bytes(const bytes& _buf, int_64 _start, int_64 _end, int_64 _step);
+            static variant op_remove(const varvec&, walker&);
 
-            static variant op_ass_add(const varvec&, walker&);
-            static variant op_ass_sub(const varvec&, walker&);
-            static variant op_ass_mul(const varvec&, walker&);
-            static variant op_ass_div(const varvec&, walker&);
-            static variant op_ass_mod(const varvec&, walker&);
-            static variant op_ass_lshift(const varvec&, walker&);
-            static variant op_ass_rshift(const varvec&, walker&);
-            static variant op_ass_bit_and(const varvec&, walker&);
-            static variant op_ass_bit_or(const varvec&, walker&);
-            static variant op_ass_bit_xor(const varvec&, walker&);
-
-            static variant op_excall(const varvec&, walker&);
-            static variant op_econst(const varvec&, walker&);
-
-        public:
             // What an assignment target resolved to: a variant slot, one byte of a string/bytes, or a
             // slice range. One pass decides all three, so the evaluation order -- index/bounds before
             // the container, nothing after the address is taken -- lives in a single place
@@ -292,15 +218,11 @@ namespace alx {
             // position order, and its length must equal the position count
             static void store_slice(const target_resolved& _t, const variant& _val);
             static void store_raw(walker& _w, const variant& _name, variant&& _init_val);
-            static variant* assign_raw(walker& _w, const variant& _name, const variant& _val);
-            static variant* assign_raw(walker& _w, const variant& _name, variant&& _val);
             static const call_able* find_def(walker& _w, const std::string& _name);
             static variant eval_arg(const variant& _node, walker& _w);
             // call()'s look-up, shared by the yield service: a root-scope name to its def; null
             // with _err filled when the name is absent or is not a def
             static call_able* resolve_def(impl_import& _root, const std::string& _name, std::string& _err);
-            // call()'s argument tree from plain values, moved in
-            static varvec make_call_tree(const std::string& _name, varvec&& _args);
 
             /// An argument scanned before any address is taken: a value, or a bare name deferred until
             /// the callee's path has run
@@ -308,12 +230,14 @@ namespace alx {
                 enum kind_enum {
                     V_VALUE,
                     V_NAME,
-                    V_UNPACK
+                    V_UNPACK,
+                    V_REF
                 };
                 kind_enum kind = V_VALUE;
                 variant val;
-                // non-owning pointer into the live AST node for the duration of the call
+                // non-owning aliases into live storage for the duration of the call
                 const std::string* name = nullptr;
+                variant* ref = nullptr;
             };
 
             // Inline 8-arg buffer so typical calls avoid heap allocation; spills to heap vector above 8
@@ -345,40 +269,20 @@ namespace alx {
                 call_arg* end() { return data() + count; }
             };
 
-            static void scan_call_args(const varvec& _tree, size_t _arg_start, walker& _w, call_arg_buf& _out);
             // deferred names resolve to their slots into caller-owned storage of at least _args.size()
             static void native_arg_ptrs(call_arg_buf& _args, walker& _w, variant** _out);
 
             static bool is_bare_ext_name(const std::string& _s);
             static variant invoke_extend(walker& _w, const std::string& _name,
                                          call_arg_buf& _args);
-            // _tco reuses _tco_frame (or the top frame) instead of pushing: params are written in place
-            static void eval_and_bind_args(impl_import* _ent, const call_able* _ca,
-                                           const std::string& _func_name,
-                                           const varvec& _tree, walker& _w, bool _tco,
-                                           scope_frame* _tco_frame, call_arg_buf& _args);
-            static variant invoke_def(impl_import* _ent, const call_able* _ca,
-                                      const std::string& _func_name,
-                                      const varvec& _tree, walker& _w,
+            static variant invoke_dot(const dot_resolved& _r, walker& _w,
                                       call_arg_buf& _args);
-            static variant invoke_dot(const dot_resolved& _r, const varvec& _tree, walker& _w,
-                                      call_arg_buf& _args);
-            static bool del_name(const variant& _target, walker& _w);
-            static bool del_dot(const varvec& _tree, walker& _w);
-            static bool del_index(const varvec& _tree, walker& _w);
-            static bool del_vec(variant& _container, const variant& _key);
-            static bool del_lst(variant& _container, const variant& _key);
-            static bool del_map(variant& _container, const variant& _key);
-            // Bounds evaluate first (they can run script code), then fold against the container's size
-            static void slice_eval_bounds(const varvec& _tree, walker& _w,
-                                          variant& _fv, variant& _tv, int_64& _step);
-            static void slice_apply_bounds(const variant& _obj, const variant& _fv, const variant& _tv,
-                                           int_64& _step, int_64& _from, int_64& _to);
-            static variant slice_vec(const varvec& _vec, int_64 _start, int_64 _end, int_64 _step);
-            static variant slice_lst(const varlst& _lst, int_64 _start, int_64 _end, int_64 _step);
-            static variant slice_str(const std::string& _str, int_64 _start, int_64 _end, int_64 _step);
-            static variant slice_bytes(const bytes& _buf, int_64 _start, int_64 _end, int_64 _step);
-            static std::string find_func_name(impl_import* _ent, const varvec* _def);
+            static bool remove_name(const variant& _target, walker& _w);
+            static bool remove_dot(const varvec& _tree, walker& _w);
+            static bool remove_index(const varvec& _tree, walker& _w);
+            static bool remove_vec(variant& _container, const variant& _key);
+            static bool remove_lst(variant& _container, const variant& _key);
+            static bool remove_map(variant& _container, const variant& _key);
 
             // _f = nullptr = top level: the root script's file, or walk_state::top_pos in pos_map
             static std::string pos_file(const scope_frame* _f, impl_import* _root);
@@ -388,21 +292,19 @@ namespace alx {
 
             // _clear_insn = false (debug events) leaves the checkpoint counter alone, so the cadence holds
             static bool call_hook(walker& _w, hook_event _type, variant _info, bool _clear_insn = true);
-            static bool check_dependencies(const bytes_view& _data, walker& _w,
-                                           std::list<std::string>& _missing_imports,
-                                           std::list<std::string>& _missing_links);
 
             static void check_name_conflict(walker& _w, const std::string& _name);
             static bool is_simple_name(const std::string& _s);
+            static varvec parse_path_expr(const std::string& _path, size_t _max_nest,
+                                          const char* _err_prefix, error_type _empty_err,
+                                          bool _quote_shown);
             static varvec iload_parse_expr(const std::string& _path, size_t _max_nest);
-
-        private:
-            static variant walk_body(const varvec& _body, walker& _w);
-            engine::result interrupt_result(const std::chrono::steady_clock::time_point& _t0);
-
-        private:
-            // process-wide dispatch table filled once by init(); a null slot means the opcode has no handler
-            static op_table s_ops;
+            static variant index_get_val(const variant& _obj, const variant& _key);
+            static variant index_set_val(variant& _obj, const variant& _key, variant&& _val,
+                                         impl_import* _owner, bool _overflow_check);
+            static variant eval_type_cast(uint_8 _cast_type, const variant* _args, size_t _argc,
+                                          walker& _w);
+            static variant store_target_val(const varvec& _lhs, variant&& _val, walker& _w);
         };
 
     }

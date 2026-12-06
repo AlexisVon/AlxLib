@@ -1,0 +1,17 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// @ name reflection, eval, here(), and an indirect call held as a string.
+var x = 7;
+var name = "x";
+var y = @name;
+@name = 9;
+def add(a, b) {
+    return a + b;
+}
+var fn = "add";
+var sum = @fn(2, 3);
+var ev = eval("x + 1");
+var q = eval("a + b;", map{"a": 1, "b": 2});
+var p = here();
+[sum, ev, q, p["row"], y];

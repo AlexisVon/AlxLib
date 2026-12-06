@@ -80,75 +80,16 @@ namespace alx {
             static constexpr bool is_constexpr() noexcept { return false; }
         };
 
-        /**
-         * \brief 64-bit wyhash (Wang Yi's final v4.3 construction; public domain), entirely inline
-         *
-         * No CPU dispatch and no .so call: every call site compiles the mixing inline. The portable
-         * product path keeps the answers identical on compilers without a 128-bit integer type.
-         * The two primitive forms are independent, the same way ah_64's are.
-         */
-        class ALXBASE_API wy_64 {
-        public:
-            wy_64() = delete;
-
-            static uint_64 hash(const void* _data, size_t _size) noexcept {
-                const uint_8* p = static_cast<const uint_8*>(_data);
-                uint_64 seed = mix(S0, S1);
-                uint_64 a, b;
-                if (_size <= 16) {
-                    if (_size >= 4) {
-                        a = (read4(p) << 32) | read4(p + ((_size >> 3) << 2));
-                        b = (read4(p + _size - 4) << 32) | read4(p + _size - 4 - ((_size >> 3) << 2));
-                    } else if (_size > 0) {
-                        a = read3(p, _size);
-                        b = 0;
-                    } else {
-                        a = b = 0;
-                    }
-                } else {
-                    size_t i = _size;
-                    if (i >= 48) {
-                        uint_64 see1 = seed;
-                        uint_64 see2 = seed;
-                        do {
-                            seed = mix(read8(p) ^ S1, read8(p + 8) ^ seed);
-                            see1 = mix(read8(p + 16) ^ S2, read8(p + 24) ^ see1);
-                            see2 = mix(read8(p + 32) ^ S3, read8(p + 40) ^ see2);
-                            p += 48;
-                            i -= 48;
-                        } while (i >= 48);
-                        seed ^= see1 ^ see2;
-                    }
-                    while (i > 16) {
-                        seed = mix(read8(p) ^ S1, read8(p + 8) ^ seed);
-                        i -= 16;
-                        p += 16;
-                    }
-                    a = read8(p + i - 16);
-                    b = read8(p + i - 8);
-                }
-                a ^= S1;
-                b ^= seed;
-                mum(a, b);
-                return mix(a ^ S0 ^ (uint_64) _size, b ^ S1);
-            }
-            static uint_64 hash(uint_64 _x) noexcept {
-                uint_64 a = _x ^ S0;
-                uint_64 b = S1;
-                mum(a, b);
-                return mix(a ^ S0, b ^ S1);
-            }
-            static constexpr bool is_hard() noexcept { return false; }
-            static constexpr bool is_constexpr() noexcept { return false; }
-
-        private:
+        namespace wy_64_detail {
             static constexpr uint_64 S0 = 0x2D358DCCAA6C78A5ULL;
             static constexpr uint_64 S1 = 0x8BB84B93962EACC9ULL;
             static constexpr uint_64 S2 = 0x4B33A62ED433D4A3ULL;
             static constexpr uint_64 S3 = 0x4D5A2DA51DE1AA47ULL;
+            // precomputed mix(S0, S1)
+            static constexpr uint_64 SEED0 = 0xCA813BF4C7ABF0A9ULL;
 
             /// The 64x64 -> 128 product, low half in _a and high half in _b
-            static void mum(uint_64& _a, uint_64& _b) noexcept {
+            ALX_FCINL void mum(uint_64& _a, uint_64& _b) noexcept {
 #if defined(__SIZEOF_INT128__)
                 const __uint128_t r = (__uint128_t) _a * _b;
                 _a = (uint_64) r;
@@ -164,23 +105,96 @@ namespace alx {
                 _b = rh + (rm0 >> 32) + (rm1 >> 32) + c;
 #endif
             }
-            static uint_64 mix(uint_64 _a, uint_64 _b) noexcept {
+            ALX_FCINL uint_64 mix(uint_64 _a, uint_64 _b) noexcept {
                 mum(_a, _b);
                 return _a ^ _b;
             }
-            static uint_64 read8(const uint_8* _p) noexcept {
+            ALX_FCINL uint_64 read8(const uint_8* _p) noexcept {
                 uint_64 v;
                 std::memcpy(&v, _p, 8);
                 return v;
             }
-            static uint_64 read4(const uint_8* _p) noexcept {
+            ALX_FCINL uint_64 read4(const uint_8* _p) noexcept {
                 uint_32 v;
                 std::memcpy(&v, _p, 4);
                 return v;
             }
-            static uint_64 read3(const uint_8* _p, size_t _k) noexcept {
+            ALX_FCINL uint_64 read3(const uint_8* _p, size_t _k) noexcept {
                 return ((uint_64) _p[0] << 16) | ((uint_64) _p[_k >> 1] << 8) | _p[_k - 1];
             }
+
+            // Kept outside ALXBASE_API so header-only consumers never pull an exported symbol from alxbase
+#if defined(__GNUC__) || defined(__clang__)
+            ALX_NOINL inline __attribute__((visibility("hidden"))) uint_64 hash_long(
+#else
+            ALX_NOINL inline uint_64 hash_long(
+#endif
+                const uint_8* _p, size_t _size) noexcept {
+                uint_64 seed = SEED0;
+                size_t i = _size;
+                if (i >= 48) {
+                    uint_64 see1 = seed;
+                    uint_64 see2 = seed;
+                    do {
+                        seed = mix(read8(_p) ^ S1, read8(_p + 8) ^ seed);
+                        see1 = mix(read8(_p + 16) ^ S2, read8(_p + 24) ^ see1);
+                        see2 = mix(read8(_p + 32) ^ S3, read8(_p + 40) ^ see2);
+                        _p += 48;
+                        i -= 48;
+                    } while (i >= 48);
+                    seed ^= see1 ^ see2;
+                }
+                while (i > 16) {
+                    seed = mix(read8(_p) ^ S1, read8(_p + 8) ^ seed);
+                    i -= 16;
+                    _p += 16;
+                }
+                uint_64 a = read8(_p + i - 16) ^ S1;
+                uint_64 b = read8(_p + i - 8) ^ seed;
+                mum(a, b);
+                return mix(a ^ S0 ^ (uint_64) _size, b ^ S1);
+            }
+        }
+
+        /**
+         * \brief 64-bit wyhash (Wang Yi's final v4.3 construction; public domain), entirely inline
+         *
+         * No CPU dispatch and no .so call: every call site compiles the mixing inline. The portable
+         * product path keeps the answers identical on compilers without a 128-bit integer type.
+         * The two primitive forms are independent, the same way ah_64's are.
+         */
+        class ALXBASE_API wy_64 {
+        public:
+            wy_64() = delete;
+
+            ALX_FCINL static uint_64 hash(const void* _data, size_t _size) noexcept {
+                const uint_8* p = static_cast<const uint_8*>(_data);
+                if (_size <= 16) {
+                    uint_64 a, b;
+                    if (_size >= 4) {
+                        a = (wy_64_detail::read4(p) << 32) | wy_64_detail::read4(p + ((_size >> 3) << 2));
+                        b = (wy_64_detail::read4(p + _size - 4) << 32) | wy_64_detail::read4(p + _size - 4 - ((_size >> 3) << 2));
+                    } else if (_size > 0) {
+                        a = wy_64_detail::read3(p, _size);
+                        b = 0;
+                    } else {
+                        a = b = 0;
+                    }
+                    a ^= wy_64_detail::S1;
+                    b ^= wy_64_detail::SEED0;
+                    wy_64_detail::mum(a, b);
+                    return wy_64_detail::mix(a ^ wy_64_detail::S0 ^ (uint_64) _size, b ^ wy_64_detail::S1);
+                }
+                return wy_64_detail::hash_long(p, _size);
+            }
+            ALX_FCINL static uint_64 hash(uint_64 _x) noexcept {
+                uint_64 a = _x ^ wy_64_detail::S0;
+                uint_64 b = wy_64_detail::S1;
+                wy_64_detail::mum(a, b);
+                return wy_64_detail::mix(a ^ wy_64_detail::S0, b ^ wy_64_detail::S1);
+            }
+            static constexpr bool is_hard() noexcept { return false; }
+            static constexpr bool is_constexpr() noexcept { return false; }
         };
 
         /**
@@ -197,10 +211,10 @@ namespace alx {
         public:
             auto_64() = delete;
 
-            static uint_64 hash(const void* _data, size_t _size) noexcept {
+            ALX_FCINL static uint_64 hash(const void* _data, size_t _size) noexcept {
                 return _size <= WY_MAX ? wy_64::hash(_data, _size) : ah_64::hash(_data, _size);
             }
-            static uint_64 hash(uint_64 _x) noexcept { return wy_64::hash(_x); }
+            ALX_FCINL static uint_64 hash(uint_64 _x) noexcept { return wy_64::hash(_x); }
             static bool is_hard() noexcept { return ah_64::is_hard(); }
             static constexpr bool is_constexpr() noexcept { return false; }
 

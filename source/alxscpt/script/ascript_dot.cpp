@@ -38,13 +38,15 @@ namespace alx {
                 throw script_exception{error_type::TypeError,
                                        std::string("expected key name in entity context")};
 
-            std::string key = elem.to<std::string>();
+            const std::string& key = elem.to<std::string>();
 
             variant* v = nullptr;
             bool in_frame = false;
             ParentKind pk = ParentKind::Entity;
             // the frame chain is consulted only while the chain still stands in the running activation's entity
-            if (_s.current && !_s.frames->empty() && _s.frames->back().ent == _s.current) {
+            if (_s.current &&
+                ((!_s.frames->empty() && _s.frames->back().ent == _s.current) ||
+                 vm_has_active_clean_frame(_s.vm, _s.current) || r.act_base <= -2)) {
                 v = _s.var_ptr(key, &in_frame, r.act_base);
                 if (v) pk = in_frame ? ParentKind::Frame : ParentKind::Entity;
             } else if (_s.current) {
@@ -98,7 +100,7 @@ namespace alx {
                 throw script_exception{error_type::TypeError,
                                        std::string("expected key name in link context")};
 
-            std::string key = elem.to<std::string>();
+            const std::string& key = elem.to<std::string>();
 
             impl_link* link = nullptr;
             if (r.parent && r.parent->is<anyptr>())
@@ -141,7 +143,7 @@ namespace alx {
                 throw script_exception{error_type::TypeError,
                                        std::string("expected key name in area context")};
 
-            std::string key = elem.to<std::string>();
+            const std::string& key = elem.to<std::string>();
 
             link_area* area = nullptr;
             if (r.parent && r.parent->is<anyptr>())
@@ -168,7 +170,7 @@ namespace alx {
                                    std::string("Undefined: " + key)};
         }
 
-        // must describe what parent points at, not the container it was read from -- del_dot dispatches on it
+        // must describe what parent points at, not the container it was read from -- remove_dot dispatches on it
         static void set_parent_kind(dot_resolved& _r) {
             if (_r.parent->is<varmap>()) _r.parent_kind = ParentKind::Map;
             else if (_r.parent->is<varvec>()) _r.parent_kind = ParentKind::Vec;
@@ -184,8 +186,7 @@ namespace alx {
                 if (!r.parent->is<varmap>())
                     throw script_exception{error_type::TypeError,
                                            std::string("not a map")};
-                alx::varmap dummy;
-                auto& map = r.parent->to(dummy);
+                auto& map = r.parent->as<varmap>();
                 const std::string& key = elem.to<std::string>();
                 variant* slot = map.peek(key);
                 if (!slot)
@@ -199,8 +200,7 @@ namespace alx {
             if (elem.is<int_64>()) {
                 int_64 i = elem.to<int_64>();
                 if (r.parent->is<varvec>()) {
-                    alx::varvec dummy;
-                    auto& vec = r.parent->to(dummy);
+                    auto& vec = r.parent->as<varvec>();
                     if (i == -1) i = static_cast<int_64>(vec.size()) - 1;
                     if (i < 0 || static_cast<size_t>(i) >= vec.size())
                         throw script_exception{error_type::IndexError,
@@ -210,8 +210,7 @@ namespace alx {
                     return;
                 }
                 if (r.parent->is<varlst>()) {
-                    alx::varlst dummy;
-                    auto& lst = r.parent->to(dummy);
+                    auto& lst = r.parent->as<varlst>();
                     if (i == -1) i = static_cast<int_64>(lst.size()) - 1;
                     if (i < 0 || static_cast<size_t>(i) >= lst.size())
                         throw script_exception{error_type::IndexError,
@@ -280,7 +279,8 @@ namespace alx {
 
         bool dot_failure(DotOp _op, const dot_resolved& _r, const DotTerminal& _t, DotMiss _miss,
                          error_type& _type, std::string& _msg) {
-            const std::string k = _r.key.is<std::string>() ? _r.key.to<std::string>() : std::string();
+            const variant& rk = _r.key();
+            const std::string k = rk.is<std::string>() ? rk.to<std::string>() : std::string();
             const bool have = _t.value != nullptr;
             const bool is_map = _r.parent && _r.parent->is<varmap>();
             const bool is_seq = _r.parent && (_r.parent->is<varvec>() || _r.parent->is<varlst>());
@@ -299,12 +299,12 @@ namespace alx {
                     return true;
                 }
                 if (_r.kind != TerminalKind::T_Variant || !_r.parent) return false;
-                if (_r.key.null()) {
+                if (rk.null()) {
                     _type = error_type::TypeError;
                     _msg = "type does not support [null] index";
                     return true;
                 }
-                if (_r.key.is<int_64>()) {
+                if (rk.is<int_64>()) {
                     if (is_seq) {
                         _type = error_type::IndexError;
                         _msg = "vec index out of range";
@@ -314,7 +314,7 @@ namespace alx {
                     }
                     return true;
                 }
-                if (_r.key.is<std::string>() && !is_map) {
+                if (rk.is<std::string>() && !is_map) {
                     _type = error_type::TypeError;
                     _msg = "not a map";
                     return true;
@@ -340,14 +340,14 @@ namespace alx {
                     }
                     return false;
                 }
-                if (_r.key.null()) {
+                if (rk.null()) {
                     _type = error_type::TypeError;
                     if (_r.parent->is<std::string>()) _msg = "string does not support index write";
                     else if (is_map) _msg = "map does not support [null] write";
                     else _msg = "type does not support [null] write";
                     return true;
                 }
-                if (_r.key.is<int_64>()) {
+                if (rk.is<int_64>()) {
                     if (is_seq) {
                         _type = error_type::IndexError;
                         _msg = "vec index out of range";
@@ -360,7 +360,7 @@ namespace alx {
                     }
                     return true;
                 }
-                if (_r.key.is<std::string>() && !is_map) {
+                if (rk.is<std::string>() && !is_map) {
                     _type = error_type::TypeError;
                     _msg = "not a map";
                     return true;
@@ -390,37 +390,37 @@ namespace alx {
                            : "Undefined function: " + k;
                 return true;
 
-            case DotOp::Delete:
+            case DotOp::Remove:
                 if (_t.what == DotWhat::Callable) {
                     _type = error_type::TypeError;
                     _msg = _t.where == DotWhere::LinkTable || _t.where == DotWhere::AreaTable
-                               ? "cannot delete function: " + k
-                               : "cannot delete callable via dot";
+                               ? "cannot remove function: " + k
+                               : "cannot remove callable via dot";
                     return true;
                 }
-                if (_r.key.null()) {
+                if (rk.null()) {
                     _type = error_type::ConvError;
-                    _msg = "Cannot delete with null index";
+                    _msg = "Cannot remove with null index";
                     return true;
                 }
                 if (_t.where == DotWhere::LinkTable) {
                     _type = error_type::TypeError;
-                    _msg = "cannot delete link data variable" + (k.empty() ? std::string() : ": " + k);
+                    _msg = "cannot remove link data variable" + (k.empty() ? std::string() : ": " + k);
                     return true;
                 }
                 if (_t.where == DotWhere::AreaTable) {
                     _type = error_type::TypeError;
-                    _msg = "cannot delete function: " + k;
+                    _msg = "cannot remove function: " + k;
                     return true;
                 }
                 if (_t.where == DotWhere::Slot && have) {
                     _type = error_type::TypeError;
-                    _msg = "Type does not support delete ." + k;
+                    _msg = "Type does not support remove ." + k;
                     return true;
                 }
                 if (_t.where == DotWhere::Element && _r.parent && !is_map && !is_seq) {
                     _type = error_type::TypeError;
-                    _msg = "Type does not support delete [i]";
+                    _msg = "Type does not support remove [i]";
                     return true;
                 }
                 return false;
@@ -428,7 +428,7 @@ namespace alx {
             return false;
         }
 
-        dot_resolved resolve_dot(const varvec& dot_ast, walk_state& _s) {
+        dot_resolved resolve_dot(const varvec& dot_ast, walk_state& _s, size_t _start) {
             dot_resolved r;
             r.kind = TerminalKind::T_Slot;
             r.parent = nullptr;
@@ -437,13 +437,13 @@ namespace alx {
             impl_import* orig_current = _s.current;
             impl_import* nav_ent = _s.current;
 
-            if (dot_ast.size() < 3) {
+            if (dot_ast.size() <= _start + 1) {
                 r.slot_owner = nav_ent;
-                r.key = dot_ast.size() > 1 ? dot_ast[1] : variant();
+                r.key_ptr = dot_ast.size() > _start ? &dot_ast[_start] : nullptr;
                 return r;
             }
 
-            for (size_t i = 1; i + 1 < dot_ast.size(); i++) {
+            for (size_t i = _start; i + 1 < dot_ast.size(); i++) {
                 auto& elem = dot_ast[i];
 
                 if (r.kind == TerminalKind::T_Variant) {
@@ -484,7 +484,7 @@ namespace alx {
                                        std::string("cannot navigate beyond a callable")};
 
             // the last element is not walked: it becomes the terminal key, resolved against parent or slot_owner
-            r.key = dot_ast.back();
+            r.key_ptr = &dot_ast.back();
             r.slot_owner = nav_ent;
             _s.current = orig_current;
 
@@ -493,32 +493,30 @@ namespace alx {
 
         variant* dot_resolved::get(bool _readonly) const {
             // _readonly: the read path never creates (a miss or a null key becomes nullptr); the write path may insert or append
+            const variant& rk = key();
             switch (kind) {
             case TerminalKind::T_Variant: {
                 if (!parent) return nullptr;
 
-                if (key.is<std::string>()) {
+                if (rk.is<std::string>()) {
                     if (!parent->is<varmap>()) return nullptr;
-                    alx::varmap dummy;
-                    auto& map = parent->to(dummy);
-                    const std::string& k = key.to<std::string>();
+                    auto& map = parent->as<varmap>();
+                    const std::string& k = rk.to<std::string>();
                     variant* slot = map.peek(k);
                     if (slot) return slot;
                     return _readonly ? nullptr : &map[k];
                 }
 
-                if (key.is<int_64>()) {
-                    int_64 i = key.to<int_64>();
+                if (rk.is<int_64>()) {
+                    int_64 i = rk.to<int_64>();
                     if (parent->is<varvec>()) {
-                        alx::varvec dummy;
-                        auto& vec = parent->to(dummy);
+                        auto& vec = parent->as<varvec>();
                         if (i == -1) i = static_cast<int_64>(vec.size()) - 1;
                         if (i < 0 || static_cast<size_t>(i) >= vec.size()) return nullptr;
                         return &vec[static_cast<size_t>(i)];
                     }
                     if (parent->is<varlst>()) {
-                        alx::varlst dummy;
-                        auto& lst = parent->to(dummy);
+                        auto& lst = parent->as<varlst>();
                         if (i == -1) i = static_cast<int_64>(lst.size()) - 1;
                         if (i < 0 || static_cast<size_t>(i) >= lst.size()) return nullptr;
                         auto it = lst.begin();
@@ -529,17 +527,17 @@ namespace alx {
                 }
 
                 // null key: the write path appends an empty element and returns it for the caller to fill
-                if (key.null()) {
+                if (rk.null()) {
                     if (!_readonly) {
                         if (parent->is<varvec>()) {
-                            alx::varvec dummy;
-                            parent->to(dummy).push_back(variant());
-                            return &parent->to(dummy).back();
+                            auto& vec = parent->as<varvec>();
+                            vec.push_back(variant());
+                            return &vec.back();
                         }
                         if (parent->is<varlst>()) {
-                            alx::varlst dummy;
-                            parent->to(dummy).push_back(variant());
-                            return &parent->to(dummy).back();
+                            auto& lst = parent->as<varlst>();
+                            lst.push_back(variant());
+                            return &lst.back();
                         }
                     }
                     return nullptr;
@@ -549,10 +547,10 @@ namespace alx {
 
             case TerminalKind::T_Slot:
 
-                if (parent_kind == ParentKind::Area && parent && parent->is<anyptr>() && key.is<std::string>()) {
+                if (parent_kind == ParentKind::Area && parent && parent->is<anyptr>() && rk.is<std::string>()) {
                     auto* area = anyptr_ex<link_area>::as(parent->to<anyptr>());
                     if (area) {
-                        if (variant* native = area->m_natives.peek(key.to<std::string>())) return native;
+                        if (variant* native = area->m_natives.peek(rk.to<std::string>())) return native;
                     }
                     return nullptr;
                 }
@@ -562,8 +560,8 @@ namespace alx {
                 if (parent)
                     return parent;
 
-                if (slot_owner && key.is<std::string>()) {
-                    return slot_owner->m_store.find(key.to<std::string>());
+                if (slot_owner && rk.is<std::string>()) {
+                    return slot_owner->m_store.find(rk.to<std::string>());
                 }
                 return nullptr;
 

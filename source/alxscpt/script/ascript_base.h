@@ -30,14 +30,35 @@
 namespace alx {
     namespace script {
 
+        // Register stack page size: 256 * sizeof(variant) (16 B) = 4 KiB (1 OS page)
+        static constexpr uint_32 VM_REG_PAGE_SLOTS = 256;
+        static constexpr size_t VM_REG_KEEP_SPARE = 2;
 
         struct link_area;
+        struct bc_module;
+        struct bc_proto;
+        struct vm_state;
+        class impl_import;
 
-        // the union member in use is picked by m_is_def; m_def points into the def's AST, never owned here
+        // Probe register frame lexical chain from _from_vm (-1 = top): >0 hit (_out set), 0 boundary miss (_home set), <0 non-clean
+        int vm_find_in_vm_chain(vm_state* _vm, int_32 _from_vm, const std::string& _name,
+                                variant*& _out, int_32& _home);
+        // Probe top register frame in _vm: >0 hit local slot (_out set), 0 clean boundary miss (_home set), <0 non-clean
+        int vm_find_top_clean_local(vm_state* _vm, const std::string& _name, variant*& _out,
+                                    int_32& _home);
+        // Resolve ^ (O_ACT) parent frame from _from (-1 = top, <= -2 = vm frame): returns encoded act_base or -1 if non-clean
+        int_32 vm_act_parent(vm_state* _vm, int_32 _from);
+        bool vm_has_active_clean_frame(vm_state* _vm, const impl_import* _ent);
+        // Probe clean register frame anchored at _scope_depth (used by eval inside clean functions)
+        int vm_find_clean_local_at_scope(vm_state* _vm, size_t _scope_depth,
+                                         const std::string& _name, variant*& _out, int_32& _home);
+
+        // m_is_def selects bytecode def (m_mod/m_proto) vs native (m_fn); pointers borrow module storage
         class call_able {
         public:
             call_able() = default;
-            call_able(const varvec* def) : m_is_def(true), m_def(def) {}
+            call_able(const bc_module* mod, const bc_proto* proto)
+                : m_is_def(true), m_mod(mod), m_proto(proto) {}
             call_able(native_func fn) : m_is_def(false), m_fn(fn) {}
 
             // A callable is not a value — a facet of its owner, not an entity: any copy is refused here,
@@ -54,24 +75,34 @@ namespace alx {
             static call_able* clone(const call_able& _o) {
                 call_able* c = new call_able();
                 c->m_is_def = _o.m_is_def;
-                if (_o.m_is_def) c->m_def = _o.m_def;
-                else c->m_fn = _o.m_fn;
+                if (_o.m_is_def) {
+                    c->m_mod = _o.m_mod;
+                    c->m_proto = _o.m_proto;
+                } else {
+                    c->m_fn = _o.m_fn;
+                }
                 c->m_area = _o.m_area;
                 c->home = _o.home;
+                c->home_vm = _o.home_vm;
+                c->home_pc = _o.home_pc;
                 return c;
             }
 
             bool is_def() const { return m_is_def; }
             bool is_native() const { return !m_is_def; }
+            bool is_bc() const { return m_is_def && m_proto != nullptr; }
 
             bool m_is_def = true;
-            union {
-                const varvec* m_def = nullptr;
-                native_func m_fn;
-            };
+            native_func m_fn = nullptr;
+            const bc_module* m_mod = nullptr;
+            const bc_proto* m_proto = nullptr;
             link_area* m_area = nullptr;
             // frame index this def was declared in; -1 = module top level
             int_32 home = -1;
+            // register frame index this def was declared in; -1 = not in a register frame
+            int_32 home_vm = -1;
+            // PC in home_vm at declaration time (scopes later sibling blocks out of lexical chain)
+            uint_32 home_pc = 0;
         };
 
         struct link_area {
@@ -299,6 +330,7 @@ namespace alx {
             FF_BREAK = 1 << 1,
             FF_CONT = 1 << 2,
             FF_TAIL = 1 << 3,
+            FF_CTRL_MASK = FF_RET | FF_BREAK | FF_CONT | FF_TAIL,
         };
 
         // row/col are 1-based; row 0 means no position has been recorded
@@ -323,7 +355,6 @@ namespace alx {
             // the callable this activation runs; null on eval and non-activation frames
             const call_able* def = nullptr;
             // names this layer may not delete: the for/foreach head snapshot
-            const slot_map<4>* prot = nullptr;
             uint_8 flags = FF_NONE;
             src_pos pos;
 
@@ -343,7 +374,7 @@ namespace alx {
                 : ent(_other.ent), base(_other.base), root_ver(_other.root_ver),
                   free(std::move(_other.free)),
                   var_map(std::move(_other.var_map)),
-                  def(_other.def), prot(_other.prot), flags(_other.flags), pos(_other.pos) {
+                  def(_other.def), flags(_other.flags), pos(_other.pos) {
                 _other.ent = nullptr;
             }
 
@@ -355,7 +386,6 @@ namespace alx {
                     free = std::move(_other.free);
                     var_map = std::move(_other.var_map);
                     def = _other.def;
-                    prot = _other.prot;
                     flags = _other.flags;
                     pos = _other.pos;
                     _other.ent = nullptr;
@@ -375,7 +405,6 @@ namespace alx {
                 base = _ent ? _ent->m_store.m_data.size() : 0;
                 root_ver = _ent ? _ent->m_store.m_remove_ver : 0;
                 def = nullptr;
-                prot = nullptr;
                 flags = FF_NONE;
                 pos = src_pos();
             }
@@ -391,12 +420,11 @@ namespace alx {
                 free.clear();
                 var_map.clear();
                 def = nullptr;
-                prot = nullptr;
                 flags = FF_NONE;
                 pos = src_pos();
             }
 
-            ALX_SCRIPT_INL variant* find(const std::string& _name, size_t* _idx = nullptr, bool* _is_root = nullptr) const {
+            ALX_FCINL variant* find(const std::string& _name, size_t* _idx = nullptr, bool* _is_root = nullptr) const {
                 if (!ent) return nullptr;
                 uint_64 vi = var_map.get(_name);
                 if (vi == uint_64_npos) return nullptr;
@@ -404,24 +432,14 @@ namespace alx {
                     if (root_ver != ent->m_store.m_remove_ver) return nullptr;
                     size_t ri = static_cast<size_t>(vi & ~ROOT_TAG);
                     if (ri >= ent->m_store.m_data.size()) return nullptr;
-                    if (_idx) *_idx = vi;
-                    if (_is_root) *_is_root = true;
+                    safe_set(_idx, vi);
+                    safe_set(_is_root, true);
                     return const_cast<variant*>(&ent->m_store.m_data[ri]);
                 }
                 if (vi >= ent->m_store.m_data.size()) return nullptr;
-                if (_idx) *_idx = vi;
-                if (_is_root) *_is_root = false;
+                safe_set(_idx, vi);
+                safe_set(_is_root, false);
                 return const_cast<variant*>(&ent->m_store.m_data[vi]);
-            }
-
-            // takes the var_map entry even when the variable is an outer frame's, then reports false without freeing it
-            bool remove(const std::string& _name) {
-                if (prot && prot->has(_name)) return false;
-                uint_64 vi = var_map.take(_name);
-                if (vi == uint_64_npos) return false;
-                if ((vi & ROOT_TAG) || vi < base) return false;
-                free.push_back(vi - base);
-                return true;
             }
 
             variant* store(const std::string& _name, const variant& _val) {
@@ -432,10 +450,6 @@ namespace alx {
             variant* store(const std::string& _name, variant&& _val) {
                 if (!ent) return nullptr;
                 return raw_store(_name, std::move(_val));
-            }
-
-            bool contain(const std::string& _name) const {
-                return var_map.has(_name);
             }
 
         private:
@@ -500,8 +514,8 @@ namespace alx {
             size_t size() const { return m_depth; }
             bool empty() const { return m_depth == 0; }
 
-            ALX_SCRIPT_INL scope_frame& back() { return *m_top; }
-            ALX_SCRIPT_INL const scope_frame& back() const { return *m_top; }
+            ALX_FCINL scope_frame& back() { return *m_top; }
+            ALX_FCINL const scope_frame& back() const { return *m_top; }
 
             scope_frame& operator[](size_t _i) { return m_buf[_i]; }
             const scope_frame& operator[](size_t _i) const { return m_buf[_i]; }
@@ -578,10 +592,11 @@ namespace alx {
 
             src_pos top_pos;
 
-            bool break_flag = false;
-            bool cont_flag = false;
-            bool ret_flag = false;
-            bool tail_flag = false;
+            // bitmask of FF_RET | FF_BREAK | FF_CONT | FF_TAIL
+            uint_8 ctrl_flags = 0;
+            // bumped on frame push/pop and frame-local store/remove to validate VM variable ICs
+            uint_64 scope_ver = 1;
+            vm_state* vm = nullptr;
 
             const varmap* compiled_modules = nullptr;
 
@@ -600,6 +615,7 @@ namespace alx {
             ~walk_state() { clear(); }
             void clear() {
                 frames->shrink_clear();
+                ++scope_ver;
                 current = nullptr;
                 root = nullptr;
                 root_entity = nullptr;
@@ -608,7 +624,10 @@ namespace alx {
 
             // frames must die inner-to-outer: a frame's dtor truncates its entity's store, freeing handles a lower frame still points at
             void unwind_frames() {
-                while (!frames->empty()) frames->pop_back();
+                if (!frames->empty()) {
+                    while (!frames->empty()) frames->pop_back();
+                    ++scope_ver;
+                }
             }
 
             src_pos& pos_slot() { return frames->empty() ? top_pos : frames->back().pos; }
@@ -621,18 +640,15 @@ namespace alx {
                     throw script_exception{error_type::StackError, std::string("stack overflow")};
                 frames->emplace_back(_ent ? _ent : current);
                 frames->back().flags = _flags;
+                ++scope_ver;
                 return frames->back();
             }
             // popping the last frame leaves current on the popped entity until the caller restores it
             void pop_frame() {
                 if (!frames->empty()) {
-
-                    uint_8 f = frames->back().flags;
-                    if (f & FF_RET) ret_flag = false;
-                    if (f & FF_BREAK) break_flag = false;
-                    if (f & FF_CONT) cont_flag = false;
-                    if (f & FF_TAIL) tail_flag = false;
+                    ctrl_flags &= ~(frames->back().flags & FF_CTRL_MASK);
                     frames->pop_back();
+                    ++scope_ver;
                     if (!frames->empty()) current = frames->back().ent;
                 }
             }
@@ -646,6 +662,10 @@ namespace alx {
 
             // the declaration frame of the callable enclosing _from (-1 = the running activation)
             int_32 act_parent(int_32 _from = -1) const {
+                if (vm && _from < 0) {
+                    int_32 res = vm_act_parent(vm, _from);
+                    if (res != -1) return res;
+                }
                 int_32 i = _from < 0 ? static_cast<int_32>(frames->size()) - 1 : _from;
                 while (i >= 0 && !(*frames)[i].def) --i;
                 if (i < 0) throw script_exception{error_type::NavError, std::string("^ exceeds activation depth")};
@@ -657,13 +677,39 @@ namespace alx {
 
             // a callable's frame is the activation boundary: the walk continues where that callable was declared;
             // any hit below the top (frame or entity store) is cached into the top frame
-            ALX_SCRIPT_INL variant* var_ptr(const std::string& _name, bool* _in_frame = nullptr, int_32 _from = -1) {
+            ALX_FCINL variant* var_ptr(const std::string& _name, bool* _in_frame = nullptr, int_32 _from = -1) {
+                if (_from <= -2 && vm) {
+                    variant* vp = nullptr;
+                    int_32 home = -1;
+                    int hit = vm_find_in_vm_chain(vm, -(_from + 2), _name, vp, home);
+                    if (hit > 0) {
+                        safe_set(_in_frame, true);
+                        return vp;
+                    }
+                    if (home >= 0) return var_ptr_slow(_name, _in_frame, home);
+                    safe_set(_in_frame, false);
+                    return current ? current->m_store.find(_name) : nullptr;
+                }
+                if (_from < 0 && vm) {
+                    variant* vp = nullptr;
+                    int_32 home = -1;
+                    int hit = vm_find_top_clean_local(vm, _name, vp, home);
+                    if (hit > 0) {
+                        safe_set(_in_frame, true);
+                        return vp;
+                    }
+                    if (hit == 0) {
+                        if (home >= 0) return var_ptr_slow(_name, _in_frame, home);
+                        safe_set(_in_frame, false);
+                        return current ? current->m_store.find(_name) : nullptr;
+                    }
+                }
                 if (_from < 0 && !frames->empty()) {
                     bool is_root = false;
                     auto& top = frames->back();
                     if (variant* p = top.find(_name, nullptr, &is_root)) {
                         if (!is_root || top.ent == current) {
-                            if (_in_frame) *_in_frame = !is_root;
+                            safe_set(_in_frame, !is_root);
                             return p;
                         }
                     }
@@ -673,20 +719,47 @@ namespace alx {
 
             // Called only from var_ptr(): when _from < 0, the top frame was already checked above
             variant* var_ptr_slow(const std::string& _name, bool* _in_frame, int_32 _from) {
-                if (_in_frame) *_in_frame = false;
+                safe_set(_in_frame, false);
                 if (!frames->empty()) {
                     int_32 top = static_cast<int_32>(frames->size()) - 1;
                     int_32 i = _from < 0 ? top : _from;
                     if (_from < 0) {
                         auto& tf = (*frames)[top];
                         if (tf.def) {
-                            int_32 home = tf.def->home;
-                            if (home >= top)
-                                throw script_exception{error_type::RuntimeError,
-                                                       "frame home out of order: " + _name};
-                            i = home;
+                            if (tf.def->home < 0 && tf.def->home_vm >= 0 && vm) {
+                                variant* vp = nullptr;
+                                int_32 home = -1;
+                                int hit = vm_find_in_vm_chain(vm, tf.def->home_vm, _name, vp, home);
+                                if (hit > 0) {
+                                    safe_set(_in_frame, true);
+                                    return vp;
+                                }
+                                i = home;
+                            } else {
+                                int_32 home = tf.def->home;
+                                if (home >= top)
+                                    throw script_exception{error_type::RuntimeError,
+                                                           "frame home out of order: " + _name};
+                                i = home;
+                            }
                         } else {
-                            i = top - 1;
+                            if (vm) {
+                                variant* vp = nullptr;
+                                int_32 home = -1;
+                                int hit = vm_find_clean_local_at_scope(
+                                    vm, static_cast<size_t>(top), _name, vp, home);
+                                if (hit > 0) {
+                                    safe_set(_in_frame, true);
+                                    return vp;
+                                }
+                                if (hit == 0) {
+                                    i = home;
+                                } else {
+                                    i = top - 1;
+                                }
+                            } else {
+                                i = top - 1;
+                            }
                         }
                     }
                     while (i >= 0) {
@@ -706,18 +779,46 @@ namespace alx {
                                             bf.var_map.set(_name, idx);
                                     }
                                 }
-                                if (_in_frame) *_in_frame = !is_root;
+                                safe_set(_in_frame, !is_root);
                                 return p;
                             }
                         }
                         if (f.def) {
-                            int_32 home = f.def->home;
-                            // a declared frame is always strictly below the activation that runs it
-                            if (home >= i)
-                                throw script_exception{error_type::RuntimeError,
-                                                       "frame home out of order: " + _name};
-                            i = home;
+                            if (f.def->home < 0 && f.def->home_vm >= 0 && vm) {
+                                variant* vp = nullptr;
+                                int_32 home = -1;
+                                int hit = vm_find_in_vm_chain(vm, f.def->home_vm, _name, vp, home);
+                                if (hit > 0) {
+                                    safe_set(_in_frame, true);
+                                    return vp;
+                                }
+                                i = home;
+                            } else {
+                                int_32 home = f.def->home;
+                                // a declared frame is always strictly below the activation that runs it
+                                if (home >= i)
+                                    throw script_exception{error_type::RuntimeError,
+                                                           "frame home out of order: " + _name};
+                                i = home;
+                            }
                         } else {
+                            if (vm) {
+                                variant* vp = nullptr;
+                                int_32 home = -1;
+                                int hit = vm_find_clean_local_at_scope(
+                                    vm, static_cast<size_t>(i), _name, vp, home);
+                                if (hit > 0) {
+                                    safe_set(_in_frame, true);
+                                    return vp;
+                                }
+                                if (hit == 0) {
+                                    if (home >= 0) {
+                                        i = home;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
                             --i;
                         }
                     }

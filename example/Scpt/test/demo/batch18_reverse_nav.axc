@@ -90,17 +90,17 @@ assert_eq(bv[2], 300, ". bridge vec write");
 
 // ========== .() bridge: delete map key ==========
 var bd; bd = map {"x": 1, "y": 2, "z": 3};
-delete .bd.(x);
+remove .bd.(x);
 var has_x; has_x = false;
 try { var tmp; tmp = bd["x"]; has_x = true; } catch(e) { has_x = false; }
 assert_true(!has_x, ". bridge delete map key");
 
-// ========== delete .var via dot chain (now allowed) ==========
+// ========== remove .var via dot chain → TypeError ==========
 var dv; dv = 42;
-delete .dv;
-var del_ok; del_ok = 0;
-try { var tmp = dv; } catch(e) { del_ok = 1; }
-assert_eq(del_ok, 1, "delete .dv -> var is gone");
+var dv_err; dv_err = "";
+try { remove .dv; } catch (e) { dv_err = e.what; }
+assert_eq(dv_err, "TypeError", "remove .var throws TypeError");
+assert_eq(dv, 42, "remove .dv leaves dv intact");
 
 // ========== .() bridge: non-container -> TypeError ==========
 var bn; bn = 42;

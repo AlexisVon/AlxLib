@@ -20,10 +20,16 @@
     <ClCompile Include="..\..\source\alxscpt\ascript.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_bc.cpp">
+      <Filter>Source Files\script</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\source\alxscpt\script\ascript_compile.cpp">
       <Filter>Source Files\script</Filter>
     </ClCompile>
     <ClCompile Include="..\..\source\alxscpt\script\ascript_dot.cpp">
+      <Filter>Source Files\script</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_emit.cpp">
       <Filter>Source Files\script</Filter>
     </ClCompile>
     <ClCompile Include="..\..\source\alxscpt\script\ascript_fwrap.cpp">
@@ -33,6 +39,9 @@
       <Filter>Source Files\script</Filter>
     </ClCompile>
     <ClCompile Include="..\..\source\alxscpt\script\ascript_modmng.cpp">
+      <Filter>Source Files\script</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_opt.cpp">
       <Filter>Source Files\script</Filter>
     </ClCompile>
     <ClCompile Include="..\..\source\alxscpt\script\ascript_parse.cpp">
@@ -47,7 +56,13 @@
     <ClCompile Include="..\..\source\alxscpt\script\ascript_utils.cpp">
       <Filter>Source Files\script</Filter>
     </ClCompile>
-    <ClCompile Include="..\..\source\alxscpt\script\ascript_walk.cpp">
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_vm.cpp">
+      <Filter>Source Files\script</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_rt_host.cpp">
+      <Filter>Source Files\script</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_rt_ops.cpp">
       <Filter>Source Files\script</Filter>
     </ClCompile>
   </ItemGroup>
@@ -55,10 +70,16 @@
     <ClInclude Include="..\..\include\alxscpt\ascript.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_bc.h">
+      <Filter>Header Files\script</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\source\alxscpt\script\ascript_compile.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>
     <ClInclude Include="..\..\source\alxscpt\script\ascript_dot.h">
+      <Filter>Header Files\script</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_emit.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>
     <ClInclude Include="..\..\source\alxscpt\script\ascript_enum.h">
@@ -76,6 +97,9 @@
     <ClInclude Include="..\..\source\alxscpt\script\ascript_modmng.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_opt.h">
+      <Filter>Header Files\script</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\source\alxscpt\script\ascript_parse.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>
@@ -88,7 +112,10 @@
     <ClInclude Include="..\..\source\alxscpt\script\ascript_utils.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>
-    <ClInclude Include="..\..\source\alxscpt\script\ascript_walk.h">
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_vm.h">
+      <Filter>Header Files\script</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_rt.h">
       <Filter>Header Files\script</Filter>
     </ClInclude>
     <ClInclude Include="..\..\source\alxscpt\script\ascript_base.h">

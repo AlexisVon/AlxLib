@@ -54,15 +54,16 @@ f.open(alx::file_info("/tmp/a.txt"), alx::file::READ | alx::file::R__W);
 `IO_TYPE` is a bit mask, but only six combinations are accepted: `READ` ("rb"), `WRIT` ("wb"), `APED` ("ab"), or any one of the three OR-ed with `R__W` ("rb+"/"wb+"/"ab+"). Anything else -- `NONE`, `READ | WRIT`, `R__W` alone -- makes `open()` fail.
 
 ```cpp
-f.is_open();  f.io_type();  f.info();  f.is_read_able();  f.is_write_able();
+f.is_open();  f.io_type();  f.info();  f.is_read_able();  f.is_write_able();  f.is_seekable();
 alx::bytes part = f.read(pos, size, &ok);  // position + length; ok=false when the source cannot seek
+alx::bytes chunk = f.read_some(0x10000, &eof);  // sequential; never seeks, so a FIFO/pipe works; empty + eof tells EOF from an error
 f.write(data, size, pos);                  // with pos omitted, writes at the current position
 f.write(bytes_view / std::string / std::wstring);
 f.flush();  f.close();                     // flush returns whether the data reached the disk
 ```
 
-`read_all` goes by EOF rather than `st_size`, so sources like procfs and FIFOs that "report 0 bytes yet have content" come back complete;
-`read()` is a positional read and holds only on a seekable source. `file` is `noncopyable`, and its destructor runs `close()`.
+`read_all` goes by EOF rather than `st_size`, so sources like procfs and FIFOs that "report 0 bytes yet have content" come back complete, and a directory is refused before any read;
+`read()` is a positional read and holds only on a seekable source; `read_some()` is the sequential one -- it never seeks, reaches bytes appended after the open, and its empty result with `_eof` true is EOF, with `_eof` false a failed read or no read at all. `file` is `noncopyable`, and its destructor runs `close()`.
 
 ---
 

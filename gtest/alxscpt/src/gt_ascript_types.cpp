@@ -71,9 +71,11 @@ TEST(gt_ascript_types, LinkNamesItsOwnHandle) {
 
 TEST(gt_ascript_types, HandleOutlivesLinkInstance) {
     engine* eng = engine::create();
-    ASSERT_TRUE(seed_box(eng)) << "fixture link failed to load";
-    auto r = eng->exec(bytes_view(bytes("delete t; 0;")), "");
-    ASSERT_EQ(r.error, error_type::NoError) << "deleting the link instance failed";
+    // Scope the link inside a block so it is released on block exit while b outlives it
+    std::string src =
+        std::string("var b; { link \"") + probe_link() + "\" as t; b = t.make_box(); } 0;";
+    auto r = eng->exec(bytes_view(bytes(src)), "");
+    ASSERT_EQ(r.error, error_type::NoError) << "scoped link block failed";
 
     const variant* slot = eng->load("b");
     ASSERT_NE(slot, nullptr);

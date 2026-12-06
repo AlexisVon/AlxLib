@@ -91,7 +91,7 @@
         { "match": "\\b(break|continue|return)\\b", "name": "keyword.control.axc" },
         { "match": "\\b(import|link|as)\\b", "name": "keyword.control.import.axc" },
         { "match": "\\b(try|catch|throw)\\b", "name": "keyword.control.exception.axc" },
-        { "match": "\\bdelete\\b", "name": "keyword.control.delete.axc" }
+        { "match": "\\bremove\\b", "name": "keyword.control.remove.axc" }
       ]
     },
 

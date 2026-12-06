@@ -9,6 +9,7 @@
  ******************************************************************************/
 #include "ascript_fwrap.h"
 #include "ascript_modmng.h"
+#include "ascript_vm.h"
 
 namespace alx {
     namespace script {
@@ -258,20 +259,10 @@ namespace alx {
                 return ret;
             }
 
-            varvec tree;
-            tree.push_back(variant(OPTYPE(O_CALL)));
-            tree.push_back(std::string());
-            for (const auto& a : _args) {
-                varvec leaf;
-                leaf.push_back(a);
-                tree.push_back(variant(std::move(leaf)));
-            }
-            std::string fn = ca->m_def->size() >= 2 && (*ca->m_def)[1].is<std::string>()
-                                 ? (*ca->m_def)[1].to<std::string>()
-                                 : std::string();
-            walker::call_arg_buf args;
-            walker::scan_call_args(tree, 2, *m_ws, args);
-            variant result = walker::invoke_def(m_ws->state.current, ca, fn, tree, *m_ws, args);
+            varvec va(_args);
+            variant result = vm_call_def(*m_ws, m_ws->state.current, ca,
+                                         ca->m_proto ? ca->m_proto->name : std::string(),
+                                         va.empty() ? nullptr : va.data(), va.size());
             delete rl;
             return result;
         }

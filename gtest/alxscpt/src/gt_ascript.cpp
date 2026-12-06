@@ -898,6 +898,22 @@ TEST(gt_ascript_engine, Ext_ReservedNameRejected) {
     delete eng;
 }
 
+TEST(gt_ascript_engine, Ext_NameShapeRejected) {
+
+    engine* eng = engine::create();
+    EXPECT_FALSE(eng->set_extend("", ext_hello));
+    EXPECT_FALSE(eng->set_extend("1x", ext_hello));
+    EXPECT_FALSE(eng->set_extend("a b", ext_hello));
+    EXPECT_FALSE(eng->set_extend("a-b", ext_hello));
+    EXPECT_TRUE(eng->set_extend("_x1", ext_hello));
+
+    EXPECT_FALSE(eng->set_define("", variant(int_64(1))));
+    EXPECT_FALSE(eng->set_define("1x", variant(int_64(1))));
+    EXPECT_FALSE(eng->set_define("a b", variant(int_64(1))));
+    EXPECT_TRUE(eng->set_define("_PI2", variant(int_64(1))));
+    delete eng;
+}
+
 TEST(gt_ascript_engine, Ext_ExecE2E) {
     engine* eng = engine::create();
     eng->set_extend("hello", ext_hello);

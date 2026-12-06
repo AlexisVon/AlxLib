@@ -1,0 +1,12 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Historical crasher: resolution accepts any existing path, so a directory reached read_all(),
+// whose seek-to-end offset (INT64_MAX) was taken as a file size (fuzz 2026-12-03). It must stay
+// a catchable ImportError.
+try {
+    import "." as a;
+} catch (e) {
+    e.what;
+}
+1;

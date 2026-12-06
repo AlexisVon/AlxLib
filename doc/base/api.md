@@ -52,6 +52,7 @@ alx::bit_set(obj, offset, state);
 
 ```cpp
 alx::safe_delete(ptr);            // delete then null; pass true as the second argument for an array
+alx::safe_set(ptr, value);        // assign through ptr; a null pointer is a no-op
 alx::r_interpret<T>(ptr);         // view the memory at ptr as a T&; ptr has to be aligned for T
 alx::m_interpret<T>(ptr);         // the same read, answered by value through memcpy, any alignment
 alx::m_interpret(ptr, v);         // the writing side: memcpy v into ptr

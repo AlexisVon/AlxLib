@@ -1,0 +1,12 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Byte-string boundary: NUL, invalid UTF-8, raw strings, multibyte char literals, encodings.
+var nul = "a\0b";
+var bad = "\xff\xfe\x80";
+var raw = `raw \n "quoted" 'single'`;
+var ch = '你';
+var wide = '𝄞';
+var hex = string(bytes(bad, "hex"), "utf8");
+var back = bytes(string(bytes(bad), "hex"), "hex");
+[nul, bad, raw, ch, wide, hex, back];

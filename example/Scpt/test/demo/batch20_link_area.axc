@@ -40,7 +40,7 @@ ts.set("data_x", 42);
 
 // delete ts.data_x → TypeError
 var hit, err_what; hit = false; err_what = "";
-try { delete ts.data_x; }
+try { remove ts.data_x; }
 catch (e) { hit = true; err_what = string(e.what); }
 assert_eq(err_what, "TypeError", "delete link data var (dot) → TypeError");
 assert_true(hit, "delete link data var (dot) throws");
@@ -64,7 +64,7 @@ assert_true(hit, "write link data var (dot) throws");
 // ========================================================================
 b.fs.open("f", "/tmp/test_area_del.txt", "w");
 hit = false;
-try { delete b.f; hit = true; }
+try { remove b.f; hit = true; }
 catch (e) { assert_true(false, "delete area instance should not throw: " + string(e.info)); }
 assert_true(hit, "delete area instance succeeded");
 
@@ -76,7 +76,7 @@ assert_true(hit, "delete area instance succeeded");
 
 b.fs.open("g", "/tmp/test_area_del2.txt", "w");
 hit = false;
-try { delete b.g; hit = true; }
+try { remove b.g; hit = true; }
 catch (e) { assert_true(false, "delete 2nd area instance should not throw: " + string(e.info)); }
 assert_true(hit, "delete 2nd area instance succeeded");
 
@@ -85,7 +85,7 @@ assert_true(hit, "delete 2nd area instance succeeded");
 // ========================================================================
 link "base.so" as b2;
 hit = false;
-try { delete b2.fs; hit = true; }
+try { remove b2.fs; hit = true; }
 catch (e) { assert_true(false, "delete area namespace should not throw: " + string(e.info)); }
 assert_true(hit, "delete area namespace succeeded");
 
@@ -102,7 +102,7 @@ ts.set("nav_x", 99);
 
 // delete .ts.nav_x → TypeError
 hit = false; err_what = "";
-try { delete .ts.nav_x; }
+try { remove .ts.nav_x; }
 catch (e) { hit = true; err_what = string(e.what); }
 assert_eq(err_what, "TypeError", "delete nav link data var → TypeError");
 assert_true(hit, "delete nav link data var throws");
@@ -140,7 +140,7 @@ assert_true(hit, "@write link data var throws");
 
 // @ delete dot-path → link data shielded
 hit = false; err_what = "";
-try { delete @("ts.data_x"); }
+try { remove @("ts.data_x"); }
 catch (e) { hit = true; err_what = string(e.what); }
 assert_eq(err_what, "TypeError", "@delete link data var → TypeError");
 assert_true(hit, "@delete link data var throws");
@@ -148,18 +148,24 @@ assert_true(hit, "@delete link data var throws");
 // @ delete dot-path → area instance → allowed
 b.fs.open("at_f", "/tmp/test_at_f.txt", "w");
 hit = false;
-try { delete @("b.at_f"); hit = true; }
+try { remove @("b.at_f"); hit = true; }
 catch (e) { assert_true(false, "@delete area instance should not throw: " + string(e.info)); }
 assert_true(hit, "@delete area instance succeeded");
 
 // ========================================================================
-// §8 Self-delete: delete link alias, then re-link
+// §8 Scoped link: link alias released on block exit, then re-link
 // ========================================================================
-link "base.so" as b3;
-assert_eq(b3.mt.abs(-5), 5, "b3.mt.abs before self-delete");
-delete b3;
-link "base.so" as b3;
-assert_eq(b3.mt.abs(-5), 5, "b3.mt.abs after relink");
+def test_relink_b3() {
+    {
+        link "base.so" as b3;
+        assert_eq(b3.mt.abs(-5), 5, "b3.mt.abs before scope exit");
+    }
+    {
+        link "base.so" as b3;
+        assert_eq(b3.mt.abs(-5), 5, "b3.mt.abs after relink");
+    }
+}
+test_relink_b3();
 
 // ========================================================================
 // §9 Area instance/ns deletion → allowed (objptr dtor)
@@ -168,11 +174,11 @@ link "base.so" as b4;
 b4.fs.open("x", "/tmp/test_cleanup.txt", "w");
 b4.fs.info("y", "/tmp");
 hit = false;
-try { delete b4.x; hit = true; }
+try { remove b4.x; hit = true; }
 catch (e) { assert_true(false, "delete area instance should not throw: " + string(e.info)); }
 assert_true(hit, "delete area instance succeeded");
 hit = false;
-try { delete b4.fs; hit = true; }
+try { remove b4.fs; hit = true; }
 catch (e) { assert_true(false, "delete area ns should not throw: " + string(e.info)); }
 assert_true(hit, "delete area ns succeeded");
 
@@ -180,13 +186,13 @@ assert_true(hit, "delete area ns succeeded");
 // §8 Delete link/area function → TypeError (functions blocked)
 // ========================================================================
 hit = false; err_what = "";
-try { delete ts.set; }
+try { remove ts.set; }
 catch (e) { hit = true; err_what = string(e.what); }
 assert_eq(err_what, "TypeError", "delete link function → TypeError");
 assert_true(hit, "delete link function throws");
 
 hit = false; err_what = "";
-try { delete b.mt.abs; }
+try { remove b.mt.abs; }
 catch (e) { hit = true; err_what = string(e.what); }
 assert_eq(err_what, "TypeError", "delete area sub-function → TypeError");
 assert_true(hit, "delete area sub-function throws");

@@ -64,9 +64,9 @@
     "body": "throw ${1:\"error message\"};",
     "description": "Throw exception"
   },
-  "delete": {
-    "prefix": "delete",
-    "body": "delete ${1:var};",
+  "remove": {
+    "prefix": "remove",
+    "body": "remove ${1:target};",
     "description": "Delete variable"
   },
   "return": {
@@ -201,7 +201,7 @@
   },
   "ex.remove": {
     "prefix": "ex.remove",
-    "body": "ex.remove(${1:vec}, ${2:index})",
+    "body": "ex[\"remove\"](${1:vec}, ${2:index})",
     "description": "Remove element at index"
   },
   "ex.sort": {

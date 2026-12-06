@@ -11,7 +11,7 @@
 #include "ascript_resmng.h"
 #include "ascript_utils.h"
 #include "script/ascript_fwrap.h"
-#include "script/ascript_walk.h"
+#include "script/ascript_rt.h"
 #include <algorithm>
 
 namespace alx {
@@ -356,6 +356,7 @@ namespace alx {
 
             sub.state.m_engine = _w->state.m_engine;
             sub.m_extends = _w->m_extends;
+            sub.m_defines = _w->m_defines;
             sub.state.m_search_paths = _w->state.m_search_paths;
             sub.state.m_cfg = _w->state.m_cfg;
             sub.state.on_cerr = _w->state.on_cerr;

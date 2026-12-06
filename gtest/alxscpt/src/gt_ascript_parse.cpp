@@ -980,6 +980,18 @@ TEST(gt_ascript_parse, DotChainIndex_LiteralsOnlyWithSliceException) {
     EXPECT_TRUE(parse_has_error("var o; o.v[1, 3].x;")) << "a member of a slice result is not navigable";
 }
 
+TEST(gt_ascript_parse, KeywordNamesRejectDotAndDollar) {
+    EXPECT_TRUE(parse_has_error("var m; m.if;"));
+    EXPECT_TRUE(parse_has_error("var m; m.remove;"));
+    EXPECT_TRUE(parse_has_error("var m; m.true;"));
+    EXPECT_FALSE(parse_has_error("var m; m[\"if\"];")) << "reserved keys go through a bracket segment";
+    EXPECT_FALSE(parse_has_error("var b; b.ex[\"remove\"](1, 0);"));
+
+    EXPECT_TRUE(parse_has_error("$var(1);"));
+    EXPECT_TRUE(parse_has_error("$if(1);"));
+    EXPECT_FALSE(parse_has_error("$ok(1);"));
+}
+
 
 TEST(gt_ascript_parse, NavReject_BareIndex) {
     EXPECT_TRUE(parse_has_error("..[0];"));

@@ -1,0 +1,36 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Exception shapes: non-error throws, container conversion failures, nesting, and a rethrow
+// through def frames into an outer catch.
+def raise_deep(n) {
+    if (n == 0) throw "deep";
+    raise_deep(n - 1);
+}
+var log = "";
+try {
+    throw 42;
+} catch (e) {
+    log += e.what + ":" + e.info + ";";
+}
+try {
+    throw [1, 2];
+} catch (e) {
+    log += e.what + ";";
+}
+try {
+    throw map{"k": 1};
+} catch (e) {
+    log += e.what + ";";
+}
+try {
+    try {
+        raise_deep(3);
+    } catch (e) {
+        log += e.what + ":" + e.info + ";";
+        throw e;
+    }
+} catch (e) {
+    log += "outer;";
+}
+log;

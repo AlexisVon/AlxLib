@@ -113,6 +113,16 @@ TEST(gt_afile, read_all_missing_file_reports_failure) {
     EXPECT_FALSE(ok);
 }
 
+TEST(gt_afile, read_all_directory_reports_failure) {
+    bool ok = true;
+    EXPECT_TRUE(file::read_all(std::string("tmp-alxcore-gtest"), &ok).empty());
+    EXPECT_FALSE(ok);
+
+    ok = true;
+    EXPECT_TRUE(file::read_all(file_info("tmp-alxcore-gtest"), &ok).empty());
+    EXPECT_FALSE(ok);
+}
+
 TEST(gt_afile, read_past_eof_is_not_a_failure) {
     const std::string path = "tmp-alxcore-gtest/alx_gt_afile_eof.bin";
     ASSERT_TRUE(file::write_all(file_info(path), "abc", 3, false));
@@ -123,6 +133,78 @@ TEST(gt_afile, read_past_eof_is_not_a_failure) {
     EXPECT_TRUE(rd.read(4096, uint_64_npos, &ok).empty());
     EXPECT_TRUE(ok);
     rd.close();
+    std::remove(path.c_str());
+}
+
+TEST(gt_afile, read_some_reports_eof_on_a_regular_file) {
+    const std::string path = "tmp-alxcore-gtest/alx_gt_afile_some.bin";
+    ASSERT_TRUE(file::write_all(file_info(path), "abcdef", 6, false));
+
+    file rd;
+    ASSERT_TRUE(rd.open(file_info(path), file::READ));
+    bool eof = true;
+    EXPECT_EQ(rd.read_some(3, &eof).to_string(), "abc");
+    EXPECT_FALSE(eof);
+    EXPECT_EQ(rd.read_some(3, &eof).to_string(), "def");
+    EXPECT_FALSE(eof);
+    EXPECT_TRUE(rd.read_some(3, &eof).empty());
+    EXPECT_TRUE(eof);
+    rd.close();
+    std::remove(path.c_str());
+}
+
+TEST(gt_afile, read_some_reads_a_file_that_grew) {
+    const std::string path = "tmp-alxcore-gtest/alx_gt_afile_grow.bin";
+    ASSERT_TRUE(file::write_all(file_info(path), "abc", 3, false));
+
+    file rd;
+    ASSERT_TRUE(rd.open(file_info(path), file::READ));
+    bool eof = false;
+    EXPECT_EQ(rd.read_some(16, &eof).to_string(), "abc");
+    EXPECT_TRUE(eof);
+
+    ASSERT_TRUE(file::write_all(file_info(path), "def", 3, true));
+    EXPECT_EQ(rd.read_some(16, &eof).to_string(), "def");
+    EXPECT_TRUE(eof);
+    rd.close();
+    std::remove(path.c_str());
+}
+
+TEST(gt_afile, read_some_zero_size_reads_nothing) {
+    const std::string path = "tmp-alxcore-gtest/alx_gt_afile_some_zero.bin";
+    ASSERT_TRUE(file::write_all(file_info(path), "abc", 3, false));
+
+    file rd;
+    ASSERT_TRUE(rd.open(file_info(path), file::READ));
+    bool eof = true;
+    EXPECT_TRUE(rd.read_some(0, &eof).empty());
+    EXPECT_FALSE(eof);
+    EXPECT_EQ(rd.read_some(3, &eof).to_string(), "abc");
+    rd.close();
+    std::remove(path.c_str());
+}
+
+TEST(gt_afile, read_some_on_a_write_handle_is_empty) {
+    const std::string path = "tmp-alxcore-gtest/alx_gt_afile_some_wr.bin";
+    file wr;
+    ASSERT_TRUE(wr.open(file_info(path), file::WRIT));
+    bool eof = true;
+    EXPECT_TRUE(wr.read_some(4, &eof).empty());
+    EXPECT_FALSE(eof);
+    wr.close();
+    std::remove(path.c_str());
+}
+
+TEST(gt_afile, is_seekable_reports_the_source) {
+    const std::string path = "tmp-alxcore-gtest/alx_gt_afile_seekable.bin";
+    ASSERT_TRUE(file::write_all(file_info(path), "x", 1, false));
+
+    file rd;
+    EXPECT_FALSE(rd.is_seekable());
+    ASSERT_TRUE(rd.open(file_info(path), file::READ));
+    EXPECT_TRUE(rd.is_seekable());
+    rd.close();
+    EXPECT_FALSE(rd.is_seekable());
     std::remove(path.c_str());
 }
 
@@ -182,6 +264,39 @@ TEST(gt_afile, positional_read_on_a_fifo_reports_failure) {
     EXPECT_FALSE(ok);
     rd.close();
     holder.join();
+
+    std::remove(path);
+}
+
+TEST(gt_afile, read_some_streams_a_fifo) {
+    const char* path = "tmp-alxcore-gtest/alx_gt_afile_fifo_some";
+    std::remove(path);
+    ASSERT_EQ(0, mkfifo(path, 0644));
+
+    const std::string first = "first-";
+    const std::string second = "second";
+    std::thread writer([path, first, second] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const int fd = ::open(path, O_WRONLY);
+        if (fd >= 0) {
+            (void) !::write(fd, first.data(), first.size());
+            (void) !::write(fd, second.data(), second.size());
+            ::close(fd);
+        }
+    });
+
+    file rd;
+    ASSERT_TRUE(rd.open(file_info(path), file::READ));
+    EXPECT_FALSE(rd.is_seekable());
+    bool eof = false;
+    EXPECT_EQ(rd.read_some(first.size(), &eof).to_string(), first);
+    EXPECT_FALSE(eof);
+    EXPECT_EQ(rd.read_some(64, &eof).to_string(), second);
+    EXPECT_TRUE(eof);
+    EXPECT_TRUE(rd.read_some(64, &eof).empty());
+    EXPECT_TRUE(eof);
+    rd.close();
+    writer.join();
 
     std::remove(path);
 }

@@ -1,0 +1,50 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// One compact pass over the main opcode families: arithmetic, strings, containers, scopes,
+// calls/closures, exceptions, natives, @/eval. Mutations do the rest.
+var i = 7;
+var d = 2.5;
+var s = "a" + string(i);
+var b = (i * 3 - 1) % 5 != 0 && d > 1.0 || false;
+var v = [i, 2, 3];
+v[0] += 1;
+var l = lst["x", "y"];
+l[1] = s;
+var m = map{"k": v[0], "s": s};
+m.k -= 1;
+def add(a, b = 1) {
+    return a + b;
+}
+var fname = "add";
+var r = @fname(2, 3);
+var e = eval("m.k + " + string(add(1)) + ";");
+def closure(k) {
+    def bump(x) {
+        k += x;
+        return k;
+    }
+    return bump(2);
+}
+var c = closure(10);
+var out = 0;
+for (var x : v) {
+    out += x;
+}
+for (var j = 0; j < 3; j++) {
+    if (j == 1) continue;
+    out ^= j;
+}
+var w = 0;
+while (w < 5) {
+    w += 1;
+}
+out += w;
+try {
+    throw "smoke";
+} catch (ex) {
+    out += 1;
+}
+$fz_mut(i);
+trap();
+[r, e, c, out, i, s, b, $fz_echo(l, m)];

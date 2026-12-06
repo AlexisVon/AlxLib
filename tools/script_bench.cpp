@@ -99,6 +99,9 @@ static volatile int_64 N_MAPKEY = 100;
 static volatile int_64 N_MAPGET = 5000;
 static volatile int_64 N_WHILE = 100000;
 static volatile int_64 N_FLOAT = 50000;
+static volatile int_64 N_DOT = 5000;
+static volatile int_64 N_ECONST = 50000;
+static volatile int_64 C_ECONST = 7;
 static volatile int_64 sink;
 
 __attribute__((noinline)) static int_64 native_echo(int_64 x) { return x; }
@@ -231,6 +234,30 @@ static double native_string_concat() {
     return (double) s.size();
 }
 
+static double native_dot_access() {
+    std::unordered_map<std::string, std::unordered_map<std::string, int_64>> m;
+    m["a"]["b"] = 0;
+    m["a"]["c"] = 1;
+    int_64 n = N_DOT, sum = 0;
+    for (int_64 i = 0; i < n; ++i) {
+        m["a"]["b"] = i;
+        sum += m["a"]["b"] + m["a"]["c"];
+        asm volatile("" : "+r"(sum));
+    }
+    sink = sum;
+    return (double) sum;
+}
+
+static double native_econst_read() {
+    int_64 n = N_ECONST, sum = 0;
+    for (int_64 i = 0; i < n; ++i) {
+        sum += C_ECONST;
+        asm volatile("" : "+r"(sum));
+    }
+    sink = sum;
+    return (double) sum;
+}
+
 static const char* S_EX_CALL0 = R"(
 for (var i = 0; i < 100000; ++i) {
     $ex_noop();
@@ -334,6 +361,33 @@ for (var i = 0; i < 2000; ++i) {
     s = s + "a" + string(i % 10);
 }
 s;
+)";
+
+static const char* S_NCALL = R"(
+def echo(x) { return x; }
+var x = 0;
+for (var i = 0; i < 100000; ++i) {
+    x = .echo(i);
+}
+x;
+)";
+
+static const char* S_DOT_ACCESS = R"(
+var m = map{"a": map{"b": 0, "c": 1}};
+var sum = 0;
+for (var i = 0; i < 5000; ++i) {
+    m.a.b = i;
+    sum = sum + m.a.b + m.a.c;
+}
+sum;
+)";
+
+static const char* S_ECONST_READ = R"(
+var sum = 0;
+for (var i = 0; i < 50000; ++i) {
+    sum = sum + $C_VAL;
+}
+sum;
 )";
 
 // ---------------------------------------------------------------- table-scale cases
@@ -479,18 +533,18 @@ static double native_roots64() {
 static std::vector<BenchCase> build_cases() {
     std::vector<BenchCase> v = {
 
-        {"ex_call0", S_EX_CALL0, native_ex_call0, 0, false, 0.0, 10},
+        {"ex_call0", S_EX_CALL0, native_ex_call0, 0, false, 0.0, 8},
         {"ex_echo", S_EX_ECHO, native_ex_echo, 99999, true, 0.0, 20},
-        {"func_call", S_FUNC_CALL, native_ex_echo, 99999, true, 0.0, 10},
+        {"func_call", S_FUNC_CALL, native_ex_echo, 99999, true, 0.0, 8},
 
-        {"int_loop", S_INT_LOOP, native_int_loop, 0, true, 0.0, 6},
+        {"int_loop", S_INT_LOOP, native_int_loop, 0, true, 0.0, 4},
         {"fib(28)", S_FIB, native_fib, 317811, true, 0.0, 2},
         {"fib_tail", S_FIB_TAIL, native_fib_tail, 0, false, 0.0, 2},
         {"while_count", S_WHILE_COUNT, native_while_count, 0, true, 0.0, 4},
         {"float_arith", S_FLOAT_ARITH, native_float_arith, 0, true, 1e-9, 4},
         {"vec_access", S_VEC_ACCESS, native_vec_access, 49995000, true, 0.0, 4},
         {"foreach", S_FOREACH, native_foreach, 49995000, true, 0.0, 4},
-        {"map_access", S_MAP_ACCESS, native_map_access, 495000, true, 0.0, 8},
+        {"map_access", S_MAP_ACCESS, native_map_access, 495000, true, 0.0, 6},
         {"string_concat", S_STRING_CONCAT, native_string_concat, 4000, true, 0.0, 4},
     };
 
@@ -562,6 +616,12 @@ static std::vector<BenchCase> build_cases() {
         b.setup = ext_base;
         v.push_back(std::move(b));
     }
+
+    // dot-chain / qualified call / $define constant cases (appended to preserve CSV column order)
+    v.push_back({"ncall", S_NCALL, native_ex_echo, 99999, true, 0.0, 4});
+    v.push_back({"dot_access", S_DOT_ACCESS, native_dot_access, 12502500, true, 0.0, 2});
+    v.push_back({"econst_read", S_ECONST_READ, native_econst_read, 350000, true, 0.0, 2,
+                 [] { s_eng->set_define("C_VAL", variant(int_64(7))); }});
 
     // every case registers the two bridge extends; normalize both weight groups to 100
     for (auto& b : v) {
@@ -789,7 +849,7 @@ int main(int argc, char** argv) {
     printf("\n");
 
     if (filter.empty())
-        printf("%d/%d benchmarks passed (3 bridge + 9 interp + 5 table). %d rounds x %d "
+        printf("%d/%d benchmarks passed (3 bridge + 12 interp + 5 table). %d rounds x %d "
                "samples, IQR over round values, 3s sleep between rounds, compile "
                "and reset excluded from timing, verify on.\n",
                passed, total, rounds, N_PER);

@@ -24,6 +24,6 @@ def try_create_in_mid() {
 
 def try_delete_in_mid() {
     var e; e = "no_error";
-    try { delete ..mid_tag; } catch (err) { e = string(err.what); }
+    try { remove ..mid_tag; } catch (err) { e = string(err.what); }
     return e;
 }

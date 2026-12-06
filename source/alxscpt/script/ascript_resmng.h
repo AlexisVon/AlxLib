@@ -11,6 +11,7 @@
 #define _ALEXIS_SCRIPT_RESMNG_H_
 
 #include "ascript_base.h"
+#include "ascript_bc.h"
 #include "athread_safe.h"
 #include <atomic>
 #include <condition_variable>
@@ -25,10 +26,12 @@ namespace alx {
         struct ast_resource {
             uint_64 m_id;
             std::string m_path;
-            // call_able::m_def points into this storage, so a fly's ref is what pins it
+            // call_able::m_proto points into m_bc storage, so a fly's ref is what pins it
             varvec m_ast;
             // .axp embedded module table (empty for .axc) that resolves its nested imports
             varmap m_inner_modules;
+            // bytecode payload (populated directly from "bc" .axp or emitted on load)
+            bc_module m_bc;
             ref_count m_ref;
         };
 

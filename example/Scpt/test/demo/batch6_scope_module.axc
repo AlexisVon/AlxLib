@@ -72,15 +72,13 @@ def scope_a() {
 }
 assert_eq(scope_a(), 100, "nested function captures outer var");
 
-// ========== Delete function ==========
+// ========== Remove function → TypeError ==========
 def del_me2() { return 1; }
-assert_eq(del_me2(), 1, "function exists before delete");
-delete del_me2;
-// Calling deleted/undefined function → NameError
+assert_eq(del_me2(), 1, "function exists");
 var df_hit; df_hit = false; var df_type; df_type = "";
-try { var tmp; tmp = del_me2(); } catch (e) { df_hit = true; df_type = e.what; }
-assert_true(df_hit, "delete function: call throws NameError");
-assert_eq(df_type, "NameError", "delete function: call → NameError");
+try { remove del_me2; } catch (e) { df_hit = true; df_type = e.what; }
+assert_true(df_hit, "remove function throws TypeError");
+assert_eq(df_type, "TypeError", "remove function → TypeError");
 
 // ========== type() on various values ==========
 assert_eq(type(42), "int", "type int");

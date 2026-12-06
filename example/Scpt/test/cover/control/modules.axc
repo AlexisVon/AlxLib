@@ -56,51 +56,23 @@ var outer = 1;
 }
 // Can't test inner is out of scope directly
 
-// === Delete ===
+// === Remove on var/func/import/.nonexistent → TypeError ===
 var to_delete = 42;
-delete to_delete;
-// After delete, should be NameError
 var del_ok = false;
-try {
-    var tmp = to_delete;
-} catch (e) {
-    del_ok = true;
-}
-if (!del_ok) { $print("FAIL: delete var\n"); }
+try { remove to_delete; } catch (e) { del_ok = (e.what == "TypeError"); }
+if (!del_ok) { $print("FAIL: remove var\n"); }
 
-// Delete function
 def temp_func() { return 1; }
-delete temp_func;
 var del_func_ok = false;
-try {
-    temp_func();
-} catch (e) {
-    del_func_ok = true;
-}
-if (!del_func_ok) { $print("FAIL: delete func\n"); }
+try { remove temp_func; } catch (e) { del_func_ok = (e.what == "TypeError"); }
+if (!del_func_ok) { $print("FAIL: remove func\n"); }
 
-// Delete import
-delete mod;
 var del_import_ok = false;
-try {
-    var tmp = mod.x;
-} catch (e) {
-    del_import_ok = true;
-}
-if (!del_import_ok) { $print("FAIL: delete import\n"); }
+try { remove mod; } catch (e) { del_import_ok = (e.what == "TypeError"); }
+if (!del_import_ok) { $print("FAIL: remove import\n"); }
 
-// Delete link (requires test_store.so)
-// delete ts;
-// var del_link_ok = false;
-// try {
-//     ts.set("x", 1);
-// } catch (e) {
-//     del_link_ok = true;
-// }
-// if (!del_link_ok) { $print("FAIL: delete link\n"); }
-
-// === Defensive delete ===
-delete .nonexistent;
-// Should not throw
+var del_nonexist_ok = false;
+try { remove .nonexistent; } catch (e) { del_nonexist_ok = (e.what == "TypeError"); }
+if (!del_nonexist_ok) { $print("FAIL: remove .nonexistent\n"); }
 
 $print("modules: OK\n");

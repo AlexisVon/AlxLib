@@ -12,10 +12,11 @@
 #include "averify.h"
 #include "avarsolid.h"
 #include "script/ascript_compile.h"
+#include "script/ascript_emit.h"
 #include "script/ascript_fwrap.h"
 #include "script/ascript_lex.h"
 #include "script/ascript_parse.h"
-#include "script/ascript_walk.h"
+#include "script/ascript_rt.h"
 
 #if defined(__linux__)
 #    include <dlfcn.h>
@@ -304,16 +305,32 @@ namespace alx {
             if (_w->state.compiled_modules) {
                 if (_w->state.compiled_modules->contain(_path)) {
                     const variant& mod_v = _w->state.compiled_modules->value(_path);
+                    if (mod_v.is<bytes>()) {
+                        if (bc_decode(bytes_view(mod_v.to<bytes>()), _res->m_bc) &&
+                            !_res->m_bc.empty())
+                            return true;
+                    }
                     if (mod_v.is_map()) {
                         const varmap& vm = mod_v.to<varmap>();
+                        if (vm.contain("bc") && vm.value("bc").is<bytes>()) {
+                            if (bc_decode(bytes_view(vm.value("bc").to<bytes>()), _res->m_bc) &&
+                                !_res->m_bc.empty())
+                                return true;
+                        }
                         if (vm.contain("ast")) {
                             _res->m_ast = vm.value("ast").to<varvec>();
-                            if (!_res->m_ast.empty()) return true;
+                            if (!_res->m_ast.empty()) {
+                                emit_module(_res->m_ast, _res->m_bc, nullptr, _w->m_cfg.opt_enable);
+                                return !_res->m_bc.empty();
+                            }
                         }
                     }
                     if (mod_v.is_vec()) {
                         _res->m_ast = mod_v.to<varvec>();
-                        if (!_res->m_ast.empty()) return true;
+                        if (!_res->m_ast.empty()) {
+                            emit_module(_res->m_ast, _res->m_bc, nullptr, _w->m_cfg.opt_enable);
+                            return !_res->m_bc.empty();
+                        }
                     }
                 }
             }
@@ -329,10 +346,21 @@ namespace alx {
                 if (!content.empty() && varsolid::is_valid(bytes_view(content))) {
                     varmap outer = varsolid::to_varmap(bytes_view(content));
                     if (!outer.empty()) {
+                        if (outer.contain("bc")) {
+                            bc_package pkg;
+                            if (decompress_bc_inner(outer, pkg)) {
+                                _res->m_bc = std::move(pkg.main_mod);
+                                for (size_t i = 0; i < pkg.modules.size(); ++i)
+                                    _res->m_inner_modules[pkg.modules[i].key] =
+                                        variant(std::move(pkg.modules[i].bc_bytes));
+                                return true;
+                            }
+                        }
                         varmap inner_modules;
-                        if (decompress_inner(outer, _res->m_ast, inner_modules)) {
+                        if (outer.contain("ast") && decompress_inner(outer, _res->m_ast, inner_modules)) {
                             _res->m_inner_modules = std::move(inner_modules);
-                            return true;
+                            emit_module(_res->m_ast, _res->m_bc, nullptr, _w->m_cfg.opt_enable);
+                            return !_res->m_bc.empty();
                         }
                     }
                 }
@@ -344,7 +372,10 @@ namespace alx {
                              _w->m_cfg.parse_depth, nullptr, nullptr, nullptr, std::string(), 0,
                              _w->m_cfg.debug_enable);
                     _res->m_ast = p.parse();
-                    if (!p.has_error() && !_res->m_ast.empty()) return true;
+                    if (!p.has_error() && !_res->m_ast.empty()) {
+                        emit_module(_res->m_ast, _res->m_bc, nullptr, _w->m_cfg.opt_enable);
+                        return !_res->m_bc.empty();
+                    }
                 }
             }
             if (0 == flag || 1 == flag) {
@@ -357,7 +388,11 @@ namespace alx {
                          _w->m_cfg.parse_depth, nullptr, nullptr, nullptr, std::string(), 0,
                          _w->m_cfg.debug_enable);
                 _res->m_ast = p.parse();
-                return !p.has_error() && !_res->m_ast.empty();
+                if (!p.has_error() && !_res->m_ast.empty()) {
+                    emit_module(_res->m_ast, _res->m_bc, nullptr, _w->m_cfg.opt_enable);
+                    return !_res->m_bc.empty();
+                }
+                return false;
             }
             return false;
         }

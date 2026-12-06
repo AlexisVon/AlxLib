@@ -35,6 +35,10 @@ After a successful `file::write`, the internal `file_info`'s `size` is advanced 
 
 `open()` copies the `file_info` at its entry and works from that copy, so a self-aliasing call (`f.open(f.info(), ...)`) reads a stable snapshot even though `close()` clears `m_info`.
 
+### 1.4 `file::read_some` and its cursor
+
+`read_some` is the cursor of a `file`: it freads from the current stdio position and advances it without seeking, so a FIFO or pipe works where `read(pos, size)` refuses, and it is not bounded by the `file_info` size taken at `open()`. `feof` is cleared before every call -- the flag is sticky, and clearing it is what lets a file that grew be read past the old end; the cost is per-call error reporting, an error belongs to the call that hit it. An empty result plus `_eof` splits EOF from failure; a short non-empty result with `_eof` false is an error mid-read. There is no `write_some` counterpart: `write(..., pos=npos)` plus `flush()` already streams, and a blocking write is all-or-false.
+
 ---
 
 ## 2. Compression

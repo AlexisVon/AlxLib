@@ -1,0 +1,21 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Load failures: a missing module, an absolute path that does not resolve, and a missing link
+// are catchable errors, not crashes.
+try {
+    import "missing_module.axc" as m;
+} catch (e) {
+    e.what;
+}
+try {
+    import "/nonexistent/dir/mod.axc" as n;
+} catch (e) {
+    e.what;
+}
+try {
+    link "missing_lib.so" as L;
+} catch (e) {
+    e.what;
+}
+1;

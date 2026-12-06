@@ -30,29 +30,29 @@ encoder::~encoder() {
 
 encoder* encoder::create(bool _cmps, uint_8* _err, uint_64 _blck_size) {
     if (0 == _blck_size || _blck_size > ARC_MAX_BLCK) {
-        if (nullptr != _err) *_err = encoder::badparams;
+        safe_set(_err, encoder::badparams);
         return nullptr;
     }
-    if (nullptr != _err) *_err = encoder::success;
+    safe_set(_err, encoder::success);
     return new encoder(new encoder_v1(_cmps, _blck_size, std::string()));
 }
 
 encoder* encoder::create_encrypt_v1(const std::string& _pswd, bool _cmps, uint_8* _err, uint_64 _blck_size) {
     if (_pswd.empty() || 0 == _blck_size || _blck_size > ARC_MAX_BLCK) {
-        if (nullptr != _err) *_err = encoder::badparams;
+        safe_set(_err, encoder::badparams);
         return nullptr;
     }
-    if (nullptr != _err) *_err = encoder::success;
+    safe_set(_err, encoder::success);
     return new encoder(new encoder_v1(_cmps, _blck_size, _pswd));
 }
 
 encoder* encoder::create_encrypt_v2(const std::string& _pswd, bool _cmps, uint_8* _err, uint_64 _blck_size, uint_32 _iterations) {
     if (_pswd.empty() || _blck_size < ARC_AESG_MIN_BLCK || _blck_size > ARC_MAX_BLCK || 0 == _iterations ||
         _iterations > ARC_AESG_MAX_ITER) {
-        if (nullptr != _err) *_err = encoder::badparams;
+        safe_set(_err, encoder::badparams);
         return nullptr;
     }
-    if (nullptr != _err) *_err = encoder::success;
+    safe_set(_err, encoder::success);
     return new encoder(new encoder_v2(_cmps, _blck_size, _pswd, _iterations));
 }
 

@@ -32,5 +32,5 @@ so.s[0] = 74;
 if (so.s[0] == 74) { $print("PASS: 7c dot chain string[0] write\n"); } else { $print("FAIL: dot chain string[0] write\n"); }
 
 caught = false;
-try { delete so.s[0]; } catch (e) { caught = true; }
+try { remove so.s[0]; } catch (e) { caught = true; }
 if (caught) { $print("PASS: 7c string index delete throws\n"); } else { $print("FAIL: delete returned silently\n"); }

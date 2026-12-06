@@ -195,9 +195,28 @@ namespace alx {
                         on_cerr(verr);
                         return res;
                     }
+
+                    bytes enc_key;
+                    if (!walker::call_verify_hook(m_w, m_src_file, vm, enc_key)) {
+                        std::string msg = m_w.m_interrupt_desc.empty()
+                                              ? std::string("interrupted")
+                                              : m_w.m_interrupt_desc;
+                        res.error = error_type::InterruptedError;
+                        res.value = variant(msg);
+                        on_cerr(msg);
+                        return res;
+                    }
+                    if (vm.contain("enc") && enc_key.empty()) {
+                        const char* msg = "encrypted binary: missing key";
+                        res.error = error_type::ImportError;
+                        res.value = variant(msg);
+                        on_cerr(msg);
+                        return res;
+                    }
+
                     if (vm.contain("bc")) {
                         bc_package pkg;
-                        if (!decompress_bc_inner(vm, pkg)) {
+                        if (!decompress_bc_inner(vm, pkg, bytes_view(enc_key))) {
                             const char* msg = "corrupt or tampered binary";
                             res.error = error_type::ImportError;
                             res.value = variant(msg);
@@ -215,7 +234,7 @@ namespace alx {
                     } else {
                         varvec ast;
                         varmap inner_modules;
-                        if (!decompress_inner(vm, ast, inner_modules)) {
+                        if (!decompress_inner(vm, ast, inner_modules, bytes_view(enc_key))) {
                             const char* msg = "corrupt or tampered binary";
                             res.error = error_type::ImportError;
                             res.value = variant(msg);
@@ -278,13 +297,20 @@ namespace alx {
             }
 
             bytes compile(const bytes_view& _data,
-                          const std::string& _home_dir, bool _cmps, bool _embed,
-                          const bytes_view& _hint) const override {
+                          const std::string& _home_dir,
+                          const compile_options& _opt) const override {
                 compile_result result;
-                auto ast = do_parse(_data, _home_dir, _embed ? &result : nullptr);
+                auto ast = do_parse(_data, _home_dir, _opt.embed ? &result : nullptr);
                 if (ast.empty()) return bytes();
                 // embed mode already filled result, and its AST holds module keys, not paths
-                if (!_embed) collect_deps(ast, result);
+                if (!_opt.embed) collect_deps(ast, result);
+
+                const std::string& main_file = m_src_file.empty() ? _home_dir : m_src_file;
+                if (_opt.target == compile_target::ast) {
+                    return make_compile_binary(main_file, ast, m_cfg.etype, m_cfg.vtype, result,
+                                               _opt.compress, bytes_view(_opt.hint),
+                                               bytes_view(_opt.enc_key), _opt.enc_desc);
+                }
 
                 bc_package pkg;
                 if (!emit_module(ast, pkg.main_mod, nullptr, m_cfg.opt_enable)) return bytes();
@@ -312,9 +338,10 @@ namespace alx {
                     if (!em.bc_bytes.empty()) pkg.modules.push_back(std::move(em));
                 }
 
-                const std::string& main_file = m_src_file.empty() ? _home_dir : m_src_file;
-                return make_bc_compile_binary(main_file, pkg, m_cfg.etype, m_cfg.vtype, result,
-                                              _cmps, _hint, m_cfg.debug_enable ? &ast : nullptr);
+                return make_bc_compile_binary(
+                    main_file, pkg, m_cfg.etype, m_cfg.vtype, result, _opt.compress,
+                    bytes_view(_opt.hint), _opt.target == compile_target::both ? &ast : nullptr,
+                    bytes_view(_opt.enc_key), _opt.enc_desc);
             }
 
             std::string type(const variant& _v) const override {
@@ -484,13 +511,18 @@ namespace alx {
 
         engine* engine::create(const engine_config& _cfg) { return new engine_impl(_cfg); }
 
-        bool engine::unpack(const bytes_view& _data, varmap& _out) {
-            return ::alx::script::unpack(_data, _out);
+        bool engine::unpack(const bytes_view& _data, varmap& _out, const bytes_view& _key) {
+            return ::alx::script::unpack(_data, _out, _key);
         }
 
-        std::string engine::prtast(const bytes_view& _data) {
+        std::string engine::prtast(const bytes_view& _data, const bytes_view& _key) {
 
-            return ::alx::script::prtast(_data, nullptr);
+            return ::alx::script::prtast(_data, nullptr, _key);
+        }
+
+        std::string engine::prtbc(const bytes_view& _data, bool _opt, const bytes_view& _key) {
+
+            return ::alx::script::prtbc(_data, _opt, _key);
         }
 
         bytes engine::prtfmt(const bytes_view& _data) {
@@ -516,17 +548,14 @@ namespace alx {
             return exec(bytes_view(content), home_dir);
         }
 
-        bytes engine::compile(const std::string& _path, bool _cmps, bool _embed,
-                              const std::string& _hint) const {
+        bytes engine::compile(const std::string& _path, const compile_options& _opt) const {
             bytes content = file::read_all(_path);
             if (content.empty()) return bytes();
-            bytes hint;
-            if (!_hint.empty()) hint = file::read_all(_hint);
             file_info fi(_path);
             std::string home_dir = fi.is_dir() ? fi.path() : fi.get_parent().path();
             auto* impl = const_cast<engine_impl*>(static_cast<const engine_impl*>(this));
             engine_impl::src_file_guard g(impl, fi.is_dir() ? std::string() : fi.path());
-            return compile(bytes_view(content), home_dir, _cmps, _embed, bytes_view(hint));
+            return compile(bytes_view(content), home_dir, _opt);
         }
 
         const engine_config& hook_info::wkconfig() const {

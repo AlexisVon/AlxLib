@@ -2106,12 +2106,13 @@ The version convention: extensions only added, never changed → a minor version
 **The execution interrupt hook (set_hook — unified resource control)**:
 
 ```cpp
-enum class hook_event { exec, import, link, trap, debug };
+enum class hook_event { exec, import, link, trap, debug, verify };
 
 struct hook_info {
     hook_event type;   // event kind
-    variant info;      // exec: checkpoint sequence number (one per interval); import/link: the resolved absolute path; trap: {here, args?}
+    variant info;      // exec: checkpoint sequence number; import/link: resolved absolute path; trap: {here, args?}; debug: empty; verify: {path, encrypted, desc}
     std::string* desc; // refusal reason: an entity the engine supplies, so a hook refusing writes *desc = "..." directly (the engine reads the last write)
+    bytes* key;        // verify key output slot (non-null only on verify when encrypted is true)
     void* hkdt;        // host data passed to set_hook, forwarded on every event
     const void* wkdt;  // read-only execution view, valid during the callback only
     uint_64 freq;      // checkpoint frequency: the engine fills in the current interval, the callback may change it
@@ -2160,8 +2161,8 @@ eng->get_csys().connect([](uint_64 tid, const std::string& s) {
 | `yield(name, args, pri, expiry, delay)` | queue a call to a root-scope def, serviced at the script's next `yield()` — `call()` serialized onto the running timeline (`api.md` §3.2b); returns `future<result>`, every outcome inside. `delay` holds the delivery ineligible until it elapses (granted by the yield service's background pass). Cross-thread; the `varvec&&` overload moves only on acceptance. `fwrap::currying` mints a caller-owned handle that carries the same delivery (§12.4) |
 | `clr_yield(pri, maxcnt)` | settle queued deliveries without running them: oldest first, priority `<= pri`, at most `maxcnt` (0=unlimited), each as `YieldError("cleared")`; returns the count. Effective only while a run is in progress (otherwise 0). Cross-thread; the in-flight delivery is unaffected |
 | `load(name, auto_create)` | read and write a root scope variable. Returns a `variant*` (nullptr when absent; created automatically when auto_create=true) |
-| `compile(data, home_dir, cmps, embed, hint)` | compile to .axp; `embed=true` compiles self-contained (link/env are errors, imports must resolve); `hint` (bytes_view) = a host JSON payload stored as given (compressed internally when `cmps=true`), empty leaves the key out of the product; the path version's hint is a JSON file path |
-| `compile(path, cmps, embed, hint)` | compile from a file path (hint = a JSON file path the engine reads and then takes the same path with) |
+| `compile(data, home_dir, opt)` | compile to `.axp` under `compile_options` (`compress`, `embed`, `target`: `bc`/`ast`/`both`, `hint`, `enc_key`, `enc_desc`); `embed=true` compiles self-contained (link/env are errors, imports must resolve; encrypted imported `.axp` embeds opaquely for runtime `verify`) |
+| `compile(path, opt)` | compile from a file path under the same `compile_options` |
 
 ### Configuration
 
@@ -2228,7 +2229,8 @@ eng->get_csys().connect([](uint_64 tid, const std::string& s) {
 
 | Method | Description |
 |------|------|
-| `unpack(data, out)` | unpack an .axp into a readable form (varmap): `ast` (text dump) / `modules` (embedded module key→dump) / `info` (a subset of the metadata) / `hint` (in clear) |
-| `prtast(data)` | print the AST (recognises source/compiled/compressed automatically; `$xxx` shows as an EXCALL node) |
+| `unpack(data, out, key)` | unpack an .axp into a readable form (varmap): `bc` / `ast` (text dump) / `modules` (embedded module key→dump) / `info` (metadata, incl. `encrypted`/`enc_desc`) / `hint` (in clear); pass `key` for encrypted .axp |
+| `prtast(data, key)` | print the AST (source, or an .axp built with `compile_target::ast`/`both`; refuses bytecode-only .axp; `$xxx` shows as an EXCALL node) |
+| `prtbc(data, opt, key)` | disassemble bytecode from an .axp, or compile and disassemble source (`opt = true` enables optimisation passes) |
 | `prtfmt(data)` | lexical-level formatting (no parse needed, so syntactically incomplete input works; 4-space indent, K&R braces, spaces around operators) |
-| `prtinf(data)` | dump .axp metadata (etype/vtype/file/name/imports/links/time/info, without the AST) |
+| `prtinf(data)` | dump .axp metadata (etype/vtype/file/name/imports/links/time/encrypted/enc_desc/info, without the bytecode/AST) |

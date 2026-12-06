@@ -374,3 +374,20 @@ Version ALXLIB 1.7.0 → 1.7.1.
 - **Migration notes**: SONAME moves `.so.1.7` → `.so.2.0` (`engine_config` layout and `engine` vtable changed); rebuild all hosts and link modules, migrate external scripts from `delete` to `remove`, and recompile `.axp` products. Standard `script_bench` (weights v3) weighted GEOMEAN improves from 74 (`1.7.1`) to **35** (`2.0.0`, >2.1× faster; >4.8× vs `1.7.0`); Windows 14600KF median GEOMEAN: MSVC **71**, clang-cl **41**.
 
 Version ALXLIB 1.7.1 → 2.0.0.
+
+**Migration log (2026-12-06, version 2.1.0: `prtbc`, `compile_options` + `compile_target`, AES-256-GCM `.axp` encryption & `hook_event::verify`)**:
+
+- **Bytecode disassembly API (`alxscpt`)**: added `engine::prtbc(const bytes_view& _data, bool _opt = true, const bytes_view& _key = bytes_view())` to disassemble `.axp` bytecode directly or compile and disassemble source text (with `_opt` toggling optimisation passes). `engine::prtast` no longer falls back to bytecode disassembly on bytecode-only `.axp` products and returns `"Error: compiled binary does not contain AST\n"` instead.
+- **`compile_options` & `compile_target` (`ascript.h`)**:
+  - Added `enum class compile_target : uint_8 { bc = 0, ast = 1, both = 2 }` and `struct compile_options { bool compress; bool embed; compile_target target; bytes hint; bytes enc_key; std::string enc_desc; }`.
+  - Both `engine::compile()` overloads now take `const compile_options& _opt = compile_options()` (replacing trailing `bool _cmps, bool _embed, _hint` parameters; `hint` is now always raw `bytes` on both overloads).
+  - `debug_enable` is decoupled from AST inclusion in `.axp`: `debug_enable` controls line info (`O_DEBUG` / `bc_line`) and `hook_event::debug` only, while `compile_target::ast` / `both` explicitly controls whether AST is stored in `.axp`.
+- **`.axp` AES-256-GCM encryption & `hook_event::verify`**:
+  - When `compile_options::enc_key` is non-empty, `bc` and/or `ast` payloads are compressed-then-encrypted with AES-256-GCM using an internal random 16-byte salt + HKDF-SHA256 key derivation and independent random 12-byte nonces per section, with outer header fields bound as GCM AAD. `hint` and outer metadata stay cleartext; `engine::prtinf()` reports `;; encrypted: true/false` and `;; enc_desc: ...` without exposing the salt.
+  - Added `hook_event::verify` and `hook_info::key` (`bytes*`): fires before decoding any `.axp` in `exec()` and on first `res_mng` module load (`info = {path, encrypted, desc}`). Returning `false` rejects the binary with `InterruptedError` (allowing hosts to forbid plaintext `.axp`); for encrypted products, the hook writes the secret/key to `*hook_info::key`. Cached modules in `res_mng` decrypt once.
+  - In `embed` mode, encrypted imported `.axp` modules are validated on their cleartext header and embedded opaquely, deferring `hook_event::verify` and decryption to runtime `import`.
+  - `engine::unpack`, `engine::prtast`, and `engine::prtbc` gain an optional trailing `const bytes_view& _key = bytes_view()` for offline inspection of encrypted `.axp` products.
+- **CLI (`example/Scpt`)**: added `-b` (bytecode disassembly), `--no-opt`, `--target bc|ast|both`, `--enc-key`, and `--enc-desc`.
+- **Migration notes**: SONAME moves `.so.2.0` → `.so.2.1` (`engine::compile` signature, `hook_info` layout, and static helper signatures changed); rebuild hosts and update `engine::compile(...)` call sites to pass `compile_options`.
+
+Version ALXLIB 2.0.0 → 2.1.0.

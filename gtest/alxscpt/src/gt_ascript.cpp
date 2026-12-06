@@ -135,7 +135,7 @@ TEST(gt_ascript_engine, VersionMatch) {
     eng->set_etype("test");
     eng->set_vtype(10);
     alx::bytes src("42;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     EXPECT_FALSE(bin.empty());
     variant v = eng->exec(alx::bytes_view(bin), "").value;
     EXPECT_EQ(v.to<int_64>(), 42);
@@ -148,7 +148,7 @@ TEST(gt_ascript_engine, Version_EtypeMismatch) {
     eng->set_etype("test");
     eng->set_vtype(10);
     alx::bytes src("42;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
 
     engine* eng2 = engine::create();
     eng2->set_etype("other");
@@ -164,7 +164,7 @@ TEST(gt_ascript_engine, VersionUniversalAcceptsAny) {
     eng->set_etype("test");
     eng->set_vtype(10);
     alx::bytes src("99;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     delete eng;
 
     engine* eng2 = engine::create();
@@ -180,7 +180,7 @@ TEST(gt_ascript_engine, Version_SameEngineRoundTrip) {
     eng->set_vtype(10);
 
     alx::bytes src("77;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     variant v = eng->exec(alx::bytes_view(bin), "").value;
     EXPECT_EQ(v.to<int_64>(), 77);
     delete eng;
@@ -251,7 +251,7 @@ TEST(gt_ascript_engine, ExecFuncDefCall) {
 
 TEST(gt_ascript_engine, ExecCompiledBinary) {
     engine* eng = engine::create();
-    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("99;")), "", false);
+    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("99;")), "");
     ASSERT_FALSE(bin.empty());
     variant result = eng->exec(alx::bytes_view(bin), "").value;
     EXPECT_EQ(result.to<int_64>(), 99);
@@ -374,7 +374,7 @@ TEST(gt_ascript_engine, ExecTypedVar_ForCStyle) {
 
 TEST(gt_ascript_engine, ExecCompiledBinary_Compressed) {
     engine* eng = engine::create();
-    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("42;")), "", true);
+    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("42;")), "", alx::script::compile_options{true});
     ASSERT_FALSE(bin.empty());
     variant result = eng->exec(alx::bytes_view(bin), "").value;
     EXPECT_EQ(result.to<int_64>(), 42);
@@ -384,7 +384,7 @@ TEST(gt_ascript_engine, ExecCompiledBinary_Compressed) {
 TEST(gt_ascript_engine, Compile) {
     engine* eng = engine::create();
     alx::bytes src("var x; x = 1; x;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     EXPECT_FALSE(bin.empty());
 
     variant v = eng->exec(alx::bytes_view(bin), "").value;
@@ -394,7 +394,7 @@ TEST(gt_ascript_engine, Compile) {
 
 TEST(gt_ascript_engine, Compile_Compressed) {
     engine* eng = engine::create();
-    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("var x; x=1;")), "", true);
+    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("var x; x=1;")), "", alx::script::compile_options{true});
     EXPECT_FALSE(bin.empty());
     EXPECT_TRUE(varsolid::is_valid(alx::bytes_view(bin)));
     delete eng;
@@ -446,7 +446,7 @@ TEST(gt_ascript, Here_IndexChain) {
 TEST(gt_ascript, Here_AxpRoundTrip) {
     auto* eng = engine::create();
     alx::bytes src("here();");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     EXPECT_FALSE(bin.empty());
     variant v = eng->exec(alx::bytes_view(bin), "").value;
     ASSERT_TRUE(v.is<varmap>());
@@ -556,7 +556,7 @@ TEST(gt_ascript, ExecFilePath) {
 
 TEST(gt_ascript, CompileBytesView) {
     auto* eng = engine::create();
-    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("55;")), "", false);
+    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("55;")), "");
     EXPECT_FALSE(bin.empty());
     EXPECT_TRUE(varsolid::is_valid(alx::bytes_view(bin)));
     delete eng;
@@ -564,7 +564,7 @@ TEST(gt_ascript, CompileBytesView) {
 
 TEST(gt_ascript, CompileBytesView_Compressed) {
     auto* eng = engine::create();
-    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("55;")), "", true);
+    alx::bytes bin = eng->compile(alx::bytes_view(alx::bytes("55;")), "", alx::script::compile_options{true});
     EXPECT_FALSE(bin.empty());
     delete eng;
 }
@@ -576,7 +576,7 @@ TEST(gt_ascript, CompileFilePath) {
         ofs << "var z; z = 77; z;";
     }
     auto* eng = engine::create();
-    alx::bytes bin = eng->compile(path, false);
+    alx::bytes bin = eng->compile(path);
     std::remove(path.c_str());
     EXPECT_FALSE(bin.empty());
     delete eng;
@@ -598,7 +598,7 @@ TEST(gt_ascript_engine, EmbedEndToEnd) {
 
     auto* eng = engine::create();
 
-    alx::bytes bin = eng->compile(main_path, false, true);
+    alx::bytes bin = eng->compile(main_path, alx::script::compile_options{false, true});
 
     std::remove(mod_path.c_str());
     std::remove(main_path.c_str());
@@ -725,7 +725,7 @@ TEST(gt_ascript_engine, TypeArityInCompiledProduct) {
     // the product stores the AST, so the guard fires the same way from a compiled script
     auto* eng = engine::create();
     alx::bytes src("var what = \"\"; try { type(1, 2); } catch(e) { what = e.what; } what;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     ASSERT_FALSE(bin.empty());
     auto r = eng->exec(alx::bytes_view(bin), "");
     delete eng;
@@ -880,7 +880,7 @@ TEST(gt_ascript_engine, Ext_CompileCheck) {
 
     engine* eng = engine::create();
     alx::bytes src("$foo(1);");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     EXPECT_TRUE(bin.empty());
     delete eng;
 }
@@ -1060,7 +1060,7 @@ TEST(gt_ascript_engine, Ext_RuntimeNotFound) {
     engine* eng = engine::create();
     eng->set_extend("hello", ext_hello);
     alx::bytes src("$hello();");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     EXPECT_FALSE(bin.empty());
 
     eng->del_extend("hello");
@@ -1189,14 +1189,14 @@ TEST(gt_ascript_engine, Def_NotFoundCompileError) {
     eng->on_cmpl.connect([&](const compile_error& e) { errors.push_back(e); });
 
     alx::bytes src("$no_such_define;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     EXPECT_TRUE(bin.empty());
     ASSERT_GE(errors.size(), 1u);
     EXPECT_EQ(errors[0].msg, "undefined static definition: $no_such_define");
 
     eng->set_extend("print", ext_hello);
     errors.clear();
-    bytes bin2 = eng->compile(alx::bytes_view(alx::bytes("$print;")), "", false);
+    bytes bin2 = eng->compile(alx::bytes_view(alx::bytes("$print;")), "");
     EXPECT_TRUE(bin2.empty());
     ASSERT_GE(errors.size(), 1u);
     EXPECT_EQ(errors[0].msg, "extension function cannot be read as value: $print");
@@ -1223,7 +1223,7 @@ TEST(gt_ascript_engine, Def_CompiledSelfContained) {
     engine* eng = engine::create();
     EXPECT_TRUE(eng->set_define("cfg_max", variant(int_64(42))));
     alx::bytes src("$cfg_max * 2;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
     EXPECT_FALSE(bin.empty());
     eng->del_define("cfg_max");
     EXPECT_FALSE(eng->fid_define("cfg_max"));
@@ -1264,7 +1264,7 @@ TEST(gt_ascript_engine, Version_AxpTooNew) {
     eng->set_etype("test");
     eng->set_vtype(5);
     alx::bytes src("42;");
-    bytes bin = eng->compile(alx::bytes_view(src), "", false);
+    bytes bin = eng->compile(alx::bytes_view(src), "");
 
     engine* eng2 = engine::create();
     eng2->set_etype("test");
@@ -2652,7 +2652,7 @@ t.to_string() + " area=" + string(t.area());
 )");
 
     auto* c_eng = engine::create();
-    bytes bin = c_eng->compile(dir + "main.axc", false, true);
+    bytes bin = c_eng->compile(dir + "main.axc", alx::script::compile_options{false, true});
     delete c_eng;
     ASSERT_FALSE(bin.empty());
     ASSERT_TRUE(varsolid::is_valid(bytes_view(bin)));
@@ -2947,7 +2947,7 @@ TEST(gt_ascript_engine, Parse_NestOverflowReportsOnce) {
     std::vector<compile_error> errors;
     eng->on_cmpl.connect([&](const compile_error& e) { errors.push_back(e); });
     std::string src = "return " + std::string(300, '(') + "1" + std::string(300, ')') + ";";
-    bytes bin = eng->compile(alx::bytes_view(alx::bytes(src.data(), src.size())), "", false);
+    bytes bin = eng->compile(alx::bytes_view(alx::bytes(src.data(), src.size())), "");
     EXPECT_TRUE(bin.empty());
     ASSERT_EQ(errors.size(), 1u);
     EXPECT_EQ(errors[0].msg, "nesting too deep");

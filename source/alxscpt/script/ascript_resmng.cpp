@@ -177,9 +177,11 @@ namespace alx {
                                      auto_delete<ast_resource> guard(r);
                                      r->m_id = key;
                                      r->m_path = _path;
-                                     if (!load_module_ast(_path, _w, r)) {
-                                         _err = {error_type::ImportError,
-                                                 std::string("Cannot load module: ") + _path};
+                                     _err = {error_type::NoError, std::string()};
+                                     if (!load_module_ast(_path, _w, r, _err)) {
+                                         if (_err.type == error_type::NoError)
+                                             _err = {error_type::ImportError,
+                                                     std::string("Cannot load module: ") + _path};
                                          return nullptr;
                                      }
                                      r->m_ref.init_owned();
@@ -298,25 +300,72 @@ namespace alx {
             }
         }
 
+        static bool load_axp_outer(const varmap& _outer, const std::string& _path, walker* _w,
+                                   ast_resource* _res, script_exception& _err) {
+            bytes enc_key;
+            if (!walker::call_verify_hook(*_w, _path, _outer, enc_key)) {
+                _err = {error_type::InterruptedError,
+                        _w->m_interrupt_desc.empty() ? std::string("interrupted")
+                                                     : _w->m_interrupt_desc};
+                return false;
+            }
+            if (_outer.contain("enc") && enc_key.empty()) {
+                _err = {error_type::ImportError,
+                        std::string("encrypted binary: missing key: ") + _path};
+                return false;
+            }
+            if (_outer.contain("bc")) {
+                bc_package pkg;
+                if (decompress_bc_inner(_outer, pkg, bytes_view(enc_key))) {
+                    _res->m_bc = std::move(pkg.main_mod);
+                    for (size_t i = 0; i < pkg.modules.size(); ++i)
+                        _res->m_inner_modules[pkg.modules[i].key] =
+                            variant(std::move(pkg.modules[i].bc_bytes));
+                    return true;
+                }
+                _err = {error_type::ImportError,
+                        std::string("corrupt or tampered binary: ") + _path};
+                return false;
+            }
+            varmap inner_modules;
+            if (_outer.contain("ast")) {
+                if (decompress_inner(_outer, _res->m_ast, inner_modules, bytes_view(enc_key))) {
+                    _res->m_inner_modules = std::move(inner_modules);
+                    emit_module(_res->m_ast, _res->m_bc, nullptr, _w->m_cfg.opt_enable);
+                    return !_res->m_bc.empty();
+                }
+                _err = {error_type::ImportError,
+                        std::string("corrupt or tampered binary: ") + _path};
+                return false;
+            }
+            return false;
+        }
+
+        static bool load_embedded_bc_bytes(const bytes& _raw, const std::string& _path, walker* _w,
+                                           ast_resource* _res, script_exception& _err) {
+            if (bc_decode(bytes_view(_raw), _res->m_bc) && !_res->m_bc.empty()) return true;
+            if (varsolid::is_valid(bytes_view(_raw))) {
+                varmap outer = varsolid::to_varmap(bytes_view(_raw));
+                if (!outer.empty() && (outer.contain("bc") || outer.contain("ast")))
+                    return load_axp_outer(outer, _path, _w, _res, _err);
+            }
+            return false;
+        }
+
         bool res_mng::load_module_ast(const std::string& _path, walker* _w,
-                                      ast_resource* _res) const {
+                                      ast_resource* _res, script_exception& _err) const {
 
             // fast path: the .axp-embedded module table -- an inner module need not exist as a file
             if (_w->state.compiled_modules) {
                 if (_w->state.compiled_modules->contain(_path)) {
                     const variant& mod_v = _w->state.compiled_modules->value(_path);
-                    if (mod_v.is<bytes>()) {
-                        if (bc_decode(bytes_view(mod_v.to<bytes>()), _res->m_bc) &&
-                            !_res->m_bc.empty())
-                            return true;
-                    }
+                    if (mod_v.is<bytes>())
+                        return load_embedded_bc_bytes(mod_v.to<bytes>(), _path, _w, _res, _err);
                     if (mod_v.is_map()) {
                         const varmap& vm = mod_v.to<varmap>();
-                        if (vm.contain("bc") && vm.value("bc").is<bytes>()) {
-                            if (bc_decode(bytes_view(vm.value("bc").to<bytes>()), _res->m_bc) &&
-                                !_res->m_bc.empty())
-                                return true;
-                        }
+                        if (vm.contain("bc") && vm.value("bc").is<bytes>())
+                            return load_embedded_bc_bytes(vm.value("bc").to<bytes>(), _path, _w, _res,
+                                                          _err);
                         if (vm.contain("ast")) {
                             _res->m_ast = vm.value("ast").to<varvec>();
                             if (!_res->m_ast.empty()) {
@@ -345,24 +394,8 @@ namespace alx {
                 bytes content = file::read_all(_path);
                 if (!content.empty() && varsolid::is_valid(bytes_view(content))) {
                     varmap outer = varsolid::to_varmap(bytes_view(content));
-                    if (!outer.empty()) {
-                        if (outer.contain("bc")) {
-                            bc_package pkg;
-                            if (decompress_bc_inner(outer, pkg)) {
-                                _res->m_bc = std::move(pkg.main_mod);
-                                for (size_t i = 0; i < pkg.modules.size(); ++i)
-                                    _res->m_inner_modules[pkg.modules[i].key] =
-                                        variant(std::move(pkg.modules[i].bc_bytes));
-                                return true;
-                            }
-                        }
-                        varmap inner_modules;
-                        if (outer.contain("ast") && decompress_inner(outer, _res->m_ast, inner_modules)) {
-                            _res->m_inner_modules = std::move(inner_modules);
-                            emit_module(_res->m_ast, _res->m_bc, nullptr, _w->m_cfg.opt_enable);
-                            return !_res->m_bc.empty();
-                        }
-                    }
+                    if (!outer.empty() && (outer.contain("bc") || outer.contain("ast")))
+                        return load_axp_outer(outer, _path, _w, _res, _err);
                 }
 
                 if (!content.empty()) {

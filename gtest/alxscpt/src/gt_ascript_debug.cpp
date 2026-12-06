@@ -339,7 +339,9 @@ TEST(gt_ascript_debug, DumpShowsMarkers) {
     {
         auto* ce = engine::create();
         ce->set_debug_enable(true);
-        axp = ce->compile(bytes_view(bytes(src)), "");
+        compile_options opt;
+        opt.target = compile_target::both;
+        axp = ce->compile(bytes_view(bytes(src)), "", opt);
         delete ce;
     }
     ASSERT_FALSE(axp.empty());

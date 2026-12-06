@@ -7,13 +7,16 @@
  * SPDX-License-Identifier: MIT
  ******************************************************************/
 
+#include "afile.h"
 #include "ascript.h"
 #include "ascript_bc.h"
 #include "ascript_compile.h"
 #include "ascript_lex.h"
 #include "ascript_parse.h"
 #include "avarsolid.h"
+#include "averify.h"
 #include <cmath>
+#include <cstdio>
 #include <gtest/gtest.h>
 
 using namespace alx;
@@ -266,10 +269,15 @@ TEST(gt_ascript_bc, AxpReleaseBcOnly) {
         ASSERT_TRUE(decompress_bc_inner(outer, out_pkg));
         EXPECT_EQ(out_pkg.main_mod.protos.size(), 2u);
 
-        // prtast falls back to bytecode disassembly when AST is omitted
-        std::string dumped = prtast(bytes_view(bin));
-        EXPECT_NE(dumped.find("LOADI"), std::string::npos);
-        EXPECT_NE(dumped.find("proto #1 add"), std::string::npos);
+        // prtast refuses bc-only binary; prtbc disassembles it
+        std::string ast_dump = prtast(bytes_view(bin));
+        EXPECT_EQ(ast_dump.rfind("Error:", 0), 0u) << ast_dump;
+
+        std::string bc_dump = prtbc(bytes_view(bin));
+        EXPECT_NE(bc_dump.find(";; etype: app"), std::string::npos);
+        EXPECT_NE(bc_dump.find(";; vtype: 3"), std::string::npos);
+        EXPECT_NE(bc_dump.find("LOADI"), std::string::npos);
+        EXPECT_NE(bc_dump.find("proto #1 add"), std::string::npos);
 
         // prtinf reports bc_size and bc_sha256
         std::string inf = prtinf(bytes_view(bin));
@@ -316,9 +324,14 @@ TEST(gt_ascript_bc, AxpDebugDualKeyBcAndAst) {
     ASSERT_TRUE(decompress_inner(outer, out_ast, out_mods));
     EXPECT_FALSE(out_ast.empty());
 
-    // prtast prefers AST when present; unpack exposes both
+    // prtast dumps AST, prtbc disassembles bytecode; unpack exposes both
     std::string dumped = prtast(bytes_view(bin));
     EXPECT_NE(dumped.find("(VAR"), std::string::npos);
+
+    std::string bc_dumped = prtbc(bytes_view(bin));
+    EXPECT_NE(bc_dumped.find(";; etype: dbg"), std::string::npos);
+    EXPECT_NE(bc_dumped.find("LOADI"), std::string::npos);
+    EXPECT_NE(bc_dumped.find("proto #1 add"), std::string::npos);
 
     varmap unpacked;
     ASSERT_TRUE(unpack(bytes_view(bin), unpacked));
@@ -333,4 +346,527 @@ TEST(gt_ascript_bc, AxpDebugDualKeyBcAndAst) {
     corrupt_ast["ast"] = variant(std::move(bad_ast));
     EXPECT_FALSE(decompress_inner(corrupt_ast, out_ast, out_mods));
     EXPECT_TRUE(decompress_bc_inner(corrupt_ast, out_pkg));
+}
+
+TEST(gt_ascript_bc, PrtBcSourceAndOpt) {
+    bytes src("var x = 1 + 2 * 3;\nx;");
+
+    std::string opt_bc = engine::prtbc(bytes_view(src), true);
+    EXPECT_EQ(opt_bc.rfind("Error:", 0), std::string::npos) << opt_bc;
+    EXPECT_NE(opt_bc.find("proto #0 <main>"), std::string::npos) << opt_bc;
+    EXPECT_NE(opt_bc.find("[L1:1]"), std::string::npos) << opt_bc;
+    EXPECT_EQ(opt_bc.find("MUL"), std::string::npos) << opt_bc;
+
+    std::string raw_bc = engine::prtbc(bytes_view(src), false);
+    EXPECT_EQ(raw_bc.rfind("Error:", 0), std::string::npos) << raw_bc;
+    EXPECT_NE(raw_bc.find("MUL"), std::string::npos) << raw_bc;
+    EXPECT_NE(raw_bc.find("ADD"), std::string::npos) << raw_bc;
+
+    bytes bad("var = ;");
+    std::string err = engine::prtbc(bytes_view(bad));
+    EXPECT_EQ(err.rfind("Error:", 0), 0u) << err;
+}
+
+TEST(gt_ascript_bc, CompileWithAstDecoupledFromDebug) {
+    bytes src("var a = 1;\nif (a) { a = 2; }\n");
+
+    // debug_enable=true, _with_ast=false: bc has line info, no AST stored in .axp
+    {
+        auto* eng = engine::create();
+        eng->set_debug_enable(true);
+        bytes axp = eng->compile(bytes_view(src), "");
+        delete eng;
+        ASSERT_FALSE(axp.empty());
+
+        varmap outer;
+        ASSERT_TRUE(varsolid::to_varmap(bytes_view(axp), outer));
+        EXPECT_TRUE(outer.contain("bc"));
+        EXPECT_FALSE(outer.contain("ast"));
+
+        EXPECT_EQ(engine::prtast(bytes_view(axp)).rfind("Error:", 0), 0u);
+        std::string bc = engine::prtbc(bytes_view(axp));
+        EXPECT_NE(bc.find("[L1:1]"), std::string::npos) << bc;
+    }
+
+    // debug_enable=false, target=both: both bc and AST stored, AST has no DEBUG markers
+    {
+        auto* eng = engine::create();
+        compile_options opt;
+        opt.target = compile_target::both;
+        bytes axp = eng->compile(bytes_view(src), "", opt);
+        delete eng;
+        ASSERT_FALSE(axp.empty());
+
+        varmap outer;
+        ASSERT_TRUE(varsolid::to_varmap(bytes_view(axp), outer));
+        EXPECT_TRUE(outer.contain("bc"));
+        EXPECT_TRUE(outer.contain("ast"));
+
+        std::string ast = engine::prtast(bytes_view(axp));
+        EXPECT_NE(ast.find("(VAR"), std::string::npos) << ast;
+        EXPECT_EQ(ast.find("DEBUG"), std::string::npos) << ast;
+
+        std::string bc = engine::prtbc(bytes_view(axp));
+        EXPECT_NE(bc.find("proto #0 <main>"), std::string::npos) << bc;
+    }
+}
+
+TEST(gt_ascript_bc, PrtBcLegacyAstOnlyAxp) {
+    varvec ast = parse_src("var x = 1 + 2 * 3; x;");
+    compile_result deps;
+    bytes bin = make_compile_binary("old.axc", ast, "legacy", 2, deps, false);
+    ASSERT_FALSE(bin.empty());
+
+    std::string bc_opt = engine::prtbc(bytes_view(bin), true);
+    EXPECT_NE(bc_opt.find(";; etype: legacy"), std::string::npos) << bc_opt;
+    EXPECT_NE(bc_opt.find(";; vtype: 2"), std::string::npos) << bc_opt;
+    EXPECT_EQ(bc_opt.find("MUL"), std::string::npos) << bc_opt;
+
+    std::string bc_raw = engine::prtbc(bytes_view(bin), false);
+    EXPECT_NE(bc_raw.find("MUL"), std::string::npos) << bc_raw;
+}
+
+namespace {
+
+    struct verify_hook_ctx {
+        std::map<std::string, std::string> keys;
+        bool allow_plain = true;
+        bool reject_all = false;
+        int verify_calls = 0;
+        std::string last_path;
+        std::string last_desc;
+        bool last_encrypted = false;
+    };
+
+    bool test_verify_hook(hook_info& _info) {
+        if (_info.type != hook_event::verify) return true;
+        auto* ctx = static_cast<verify_hook_ctx*>(_info.hkdt);
+        ctx->verify_calls++;
+        const varmap& m = _info.info.to<varmap>();
+        ctx->last_path = m.value("path").to<std::string>("");
+        ctx->last_encrypted = m.value("encrypted").to<bool>();
+        ctx->last_desc = m.value("desc").to<std::string>("");
+
+        if (ctx->reject_all) {
+            if (_info.desc) *_info.desc = "rejected by policy";
+            return false;
+        }
+        if (!ctx->last_encrypted) {
+            if (!ctx->allow_plain) {
+                if (_info.desc) *_info.desc = "plaintext axp forbidden";
+                return false;
+            }
+            return true;
+        }
+        auto it = ctx->keys.find(ctx->last_desc);
+        if (it != ctx->keys.end() && _info.key)
+            *_info.key = bytes(it->second.data(), it->second.size());
+        return true;
+    }
+
+}
+
+TEST(gt_ascript_bc, AxpEncryptRoundtripAndTamper) {
+    bytes src("var x = 20;\ndef add(a) { return a + x; }\nadd(22);");
+    const std::string secret = "super-secret-master-key";
+    const std::string desc = "prod-v1";
+
+    for (bool cmps : {false, true}) {
+        auto* ce = engine::create();
+        ce->set_etype("app");
+        ce->set_vtype(5);
+        compile_options opt;
+        opt.compress = cmps;
+        opt.target = compile_target::both;
+        opt.hint = bytes("host-hint");
+        opt.enc_key = bytes(secret.data(), secret.size());
+        opt.enc_desc = desc;
+        bytes bin1 = ce->compile(bytes_view(src), "", opt);
+        bytes bin2 = ce->compile(bytes_view(src), "", opt);
+        delete ce;
+        ASSERT_FALSE(bin1.empty());
+        ASSERT_FALSE(bin2.empty());
+        // random salt & nonce must make two compiles distinct
+        EXPECT_NE(bin1, bin2);
+
+        // prtinf exposes encrypted & enc_desc without needing a key, and never exposes salt
+        std::string inf = engine::prtinf(bytes_view(bin1));
+        EXPECT_NE(inf.find(";; encrypted: true"), std::string::npos) << inf;
+        EXPECT_NE(inf.find(";; enc_desc: prod-v1"), std::string::npos) << inf;
+        EXPECT_EQ(inf.find("salt"), std::string::npos) << inf;
+
+        // Static tools refuse without key, refuse with wrong key, succeed with right key
+        varmap out;
+        EXPECT_FALSE(engine::unpack(bytes_view(bin1), out));
+        EXPECT_EQ(engine::prtbc(bytes_view(bin1)).rfind("Error:", 0), 0u);
+        EXPECT_EQ(engine::prtast(bytes_view(bin1)).rfind("Error:", 0), 0u);
+
+        bytes wrong_key("wrong-key");
+        EXPECT_FALSE(engine::unpack(bytes_view(bin1), out, bytes_view(wrong_key)));
+        EXPECT_EQ(engine::prtbc(bytes_view(bin1), true, bytes_view(wrong_key)).rfind("Error:", 0),
+                  0u);
+        EXPECT_EQ(engine::prtast(bytes_view(bin1), bytes_view(wrong_key)).rfind("Error:", 0), 0u);
+
+        bytes right_key(secret.data(), secret.size());
+        ASSERT_TRUE(engine::unpack(bytes_view(bin1), out, bytes_view(right_key)));
+        EXPECT_TRUE(out.contain("bc"));
+        EXPECT_TRUE(out.contain("ast"));
+        EXPECT_EQ(out.value("hint").to<std::string>(), "host-hint");
+        EXPECT_NE(engine::prtbc(bytes_view(bin1), true, bytes_view(right_key)).find("proto #1 add"),
+                  std::string::npos);
+        EXPECT_NE(engine::prtast(bytes_view(bin1), bytes_view(right_key)).find("(VAR"),
+                  std::string::npos);
+
+        // Runtime: no hook -> ImportError (missing key)
+        {
+            auto* re = engine::create();
+            re->set_etype("app");
+            re->set_vtype(5);
+            auto r = re->exec(bytes_view(bin1), "");
+            EXPECT_EQ(r.error, error_type::ImportError);
+            delete re;
+        }
+
+        // Runtime: verify hook supplies right key by desc -> succeeds
+        {
+            verify_hook_ctx ctx;
+            ctx.keys[desc] = secret;
+            auto* re = engine::create();
+            re->set_etype("app");
+            re->set_vtype(5);
+            re->set_hook(test_verify_hook, &ctx, 0);
+            auto r = re->exec(bytes_view(bin1), "");
+            EXPECT_EQ(r.error, error_type::NoError) << r.value.to<std::string>("");
+            EXPECT_EQ(r.value.to<int_64>(), 42);
+            EXPECT_EQ(ctx.verify_calls, 1);
+            EXPECT_TRUE(ctx.last_encrypted);
+            EXPECT_EQ(ctx.last_desc, desc);
+            delete re;
+        }
+
+        // Runtime: verify hook supplies wrong key -> ImportError
+        {
+            verify_hook_ctx ctx;
+            ctx.keys[desc] = "wrong-secret";
+            auto* re = engine::create();
+            re->set_etype("app");
+            re->set_vtype(5);
+            re->set_hook(test_verify_hook, &ctx, 0);
+            auto r = re->exec(bytes_view(bin1), "");
+            EXPECT_EQ(r.error, error_type::ImportError);
+            delete re;
+        }
+
+        // Runtime: verify hook returns false -> InterruptedError
+        {
+            verify_hook_ctx ctx;
+            ctx.reject_all = true;
+            auto* re = engine::create();
+            re->set_etype("app");
+            re->set_vtype(5);
+            re->set_hook(test_verify_hook, &ctx, 0);
+            auto r = re->exec(bytes_view(bin1), "");
+            EXPECT_EQ(r.error, error_type::InterruptedError);
+            EXPECT_EQ(r.value.to<std::string>(), "rejected by policy");
+            delete re;
+        }
+
+        // Tampering ciphertext (even with recomputed bc_sha256!) must fail GCM tag check
+        {
+            varmap outer;
+            ASSERT_TRUE(varsolid::to_varmap(bytes_view(bin1), outer));
+            bytes bc = outer.value("bc").to<bytes>();
+            bc.detach();
+            bc[0] ^= 0x01;
+            outer["bc"] = variant(bc);
+            varmap info = outer.value("info").to<varmap>();
+            info["bc_sha256"] = variant(verify::exec(verify::SHA_256, bc));
+            outer["info"] = variant(std::move(info));
+            bytes tampered = varsolid::to_bytes(outer);
+
+            verify_hook_ctx ctx;
+            ctx.keys[desc] = secret;
+            auto* re = engine::create();
+            re->set_etype("app");
+            re->set_vtype(5);
+            re->set_hook(test_verify_hook, &ctx, 0);
+            auto r = re->exec(bytes_view(tampered), "");
+            EXPECT_EQ(r.error, error_type::ImportError);
+            delete re;
+        }
+
+        // Tampering AAD-bound field (enc.desc) must fail GCM tag check
+        {
+            varmap outer;
+            ASSERT_TRUE(varsolid::to_varmap(bytes_view(bin1), outer));
+            varmap enc = outer.value("enc").to<varmap>();
+            enc["desc"] = variant(std::string("other-desc"));
+            outer["enc"] = variant(std::move(enc));
+            bytes tampered = varsolid::to_bytes(outer);
+
+            verify_hook_ctx ctx;
+            ctx.keys["other-desc"] = secret;
+            auto* re = engine::create();
+            re->set_etype("app");
+            re->set_vtype(5);
+            re->set_hook(test_verify_hook, &ctx, 0);
+            auto r = re->exec(bytes_view(tampered), "");
+            EXPECT_EQ(r.error, error_type::ImportError);
+            delete re;
+        }
+    }
+}
+
+TEST(gt_ascript_bc, VerifyHookPlaintextPolicyAndImportCache) {
+    // 1. Plaintext .axp triggers verify with encrypted=false and can be rejected by hook
+    auto* ce = engine::create();
+    bytes plain_axp = ce->compile(bytes_view(bytes("1 + 2;")), "");
+    ASSERT_FALSE(plain_axp.empty());
+
+    {
+        verify_hook_ctx ctx;
+        ctx.allow_plain = false;
+        auto* re = engine::create();
+        re->set_hook(test_verify_hook, &ctx, 0);
+        auto r = re->exec(bytes_view(plain_axp), "");
+        EXPECT_EQ(r.error, error_type::InterruptedError);
+        EXPECT_EQ(ctx.verify_calls, 1);
+        EXPECT_FALSE(ctx.last_encrypted);
+
+        // Plaintext source still runs without firing verify
+        auto r2 = re->exec(bytes_view(bytes("1 + 2;")), "");
+        EXPECT_EQ(r2.error, error_type::NoError);
+        EXPECT_EQ(r2.value.to<int_64>(), 3);
+        EXPECT_EQ(ctx.verify_calls, 1);
+        delete re;
+    }
+
+    // 2. Encrypted imported module .axp: verify fires once on load, cached in res_mng thereafter
+    const std::string mod_path = "/tmp/alexis_enc_mod_test.axp";
+    {
+        compile_options opt;
+        opt.enc_key = bytes("mod-secret-key");
+        opt.enc_desc = "mod-k1";
+        bytes mod_bin = ce->compile(bytes_view(bytes("def mul(a, b) { return a * b; }")), "", opt);
+        ASSERT_FALSE(mod_bin.empty());
+        ASSERT_TRUE(file::write_all(mod_path, mod_bin, false));
+    }
+    delete ce;
+
+    verify_hook_ctx ctx1;
+    ctx1.keys["mod-k1"] = "mod-secret-key";
+    auto* e1 = engine::create();
+    e1->set_hook(test_verify_hook, &ctx1, 0);
+    auto r1 = e1->exec(bytes_view(bytes("import \"" + mod_path + "\" as m; m.mul(6, 7);")), "");
+    EXPECT_EQ(r1.error, error_type::NoError) << r1.value.to<std::string>("");
+    EXPECT_EQ(r1.value.to<int_64>(), 42);
+    EXPECT_EQ(ctx1.verify_calls, 1);
+    EXPECT_TRUE(ctx1.last_encrypted);
+    EXPECT_EQ(ctx1.last_desc, "mod-k1");
+    EXPECT_EQ(ctx1.last_path, mod_path);
+
+    // Second engine importing the same path while e1 holds it in res_mng hits the cache
+    verify_hook_ctx ctx2;
+    auto* e2 = engine::create();
+    e2->set_hook(test_verify_hook, &ctx2, 0);
+    auto r2 = e2->exec(bytes_view(bytes("import \"" + mod_path + "\" as m; m.mul(3, 9);")), "");
+    EXPECT_EQ(r2.error, error_type::NoError) << r2.value.to<std::string>("");
+    EXPECT_EQ(r2.value.to<int_64>(), 27);
+    EXPECT_EQ(ctx2.verify_calls, 0);
+
+    delete e2;
+    delete e1;
+    std::remove(mod_path.c_str());
+}
+
+TEST(gt_ascript_bc, EmbedEncryptedAxpDeferredVerify) {
+    const std::string sub_path = "/tmp/alexis_enc_embed_sub.axp";
+    const std::string main_path = "/tmp/alexis_enc_embed_main.axc";
+
+    auto* ce = engine::create();
+    // 1. Compile vendor module encrypted with key B
+    {
+        compile_options sub_opt;
+        sub_opt.enc_key = bytes("vendor-secret");
+        sub_opt.enc_desc = "vendor-key";
+        bytes sub_bin =
+            ce->compile(bytes_view(bytes("def triple(n) { return n * 3; }")), "", sub_opt);
+        ASSERT_FALSE(sub_bin.empty());
+        ASSERT_TRUE(file::write_all(sub_path, sub_bin, false));
+    }
+
+    // 2. Embed the encrypted vendor .axp into main .axp (both bc and ast targets) without vendor key
+    bytes main_src("import \"" + sub_path + "\" as v; v.triple(14);");
+    ASSERT_TRUE(file::write_all(main_path, main_src, false));
+    for (compile_target tgt : {compile_target::bc, compile_target::ast}) {
+        compile_options main_opt;
+        main_opt.embed = true;
+        main_opt.target = tgt;
+        main_opt.enc_key = bytes("app-secret");
+        main_opt.enc_desc = "app-key";
+        bytes main_bin = ce->compile(main_path, main_opt);
+        ASSERT_FALSE(main_bin.empty());
+
+        // 3. Execute with both keys available in verify hook: outer & embedded both verify and run
+        {
+            verify_hook_ctx ctx;
+            ctx.keys["app-key"] = "app-secret";
+            ctx.keys["vendor-key"] = "vendor-secret";
+            auto* re = engine::create();
+            re->set_hook(test_verify_hook, &ctx, 0);
+            auto r = re->exec(bytes_view(main_bin), "");
+            EXPECT_EQ(r.error, error_type::NoError) << r.value.to<std::string>("");
+            EXPECT_EQ(r.value.to<int_64>(), 42);
+            EXPECT_EQ(ctx.verify_calls, 2);
+            delete re;
+        }
+
+        // 4. Execute without vendor key: outer decrypts, embedded module fails loudly with ImportError
+        {
+            verify_hook_ctx ctx;
+            ctx.keys["app-key"] = "app-secret";
+            auto* re = engine::create();
+            re->set_hook(test_verify_hook, &ctx, 0);
+            auto r = re->exec(bytes_view(main_bin), "");
+            EXPECT_EQ(r.error, error_type::ImportError);
+            delete re;
+        }
+    }
+    delete ce;
+    std::remove(sub_path.c_str());
+    std::remove(main_path.c_str());
+}
+
+TEST(gt_ascript_bc, CompileTargetAstOnlyPlainAndEncrypted) {
+    bytes src("var x = 1 + 2 * 3;\ndef sq(n) { return n * n; }\nsq(x);");
+
+    for (bool cmps : {false, true}) {
+        // Plain AST-only product
+        {
+            auto* ce = engine::create();
+            ce->set_etype("astapp");
+            ce->set_vtype(2);
+            compile_options opt;
+            opt.compress = cmps;
+            opt.target = compile_target::ast;
+            opt.hint = bytes("ast-hint");
+            bytes bin = ce->compile(bytes_view(src), "", opt);
+            delete ce;
+            ASSERT_FALSE(bin.empty());
+
+            varmap outer;
+            ASSERT_TRUE(varsolid::to_varmap(bytes_view(bin), outer));
+            EXPECT_TRUE(outer.contain("ast"));
+            EXPECT_FALSE(outer.contain("bc"));
+
+            EXPECT_NE(engine::prtinf(bytes_view(bin)).find(";; encrypted: false"),
+                      std::string::npos);
+            EXPECT_NE(engine::prtast(bytes_view(bin)).find("(VAR"), std::string::npos);
+            std::string bc_opt = engine::prtbc(bytes_view(bin), true);
+            std::string bc_raw = engine::prtbc(bytes_view(bin), false);
+            EXPECT_NE(bc_opt.find("ADDI"), std::string::npos) << bc_opt;
+            EXPECT_NE(bc_raw.find("ADD "), std::string::npos) << bc_raw;
+            EXPECT_LT(bc_opt.size(), bc_raw.size());
+
+            varmap upk;
+            ASSERT_TRUE(engine::unpack(bytes_view(bin), upk));
+            EXPECT_TRUE(upk.contain("ast"));
+            EXPECT_FALSE(upk.contain("bc"));
+            EXPECT_EQ(upk.value("hint").to<std::string>(), "ast-hint");
+
+            auto* re = engine::create();
+            re->set_etype("astapp");
+            re->set_vtype(2);
+            auto r = re->exec(bytes_view(bin), "");
+            EXPECT_EQ(r.error, error_type::NoError) << r.value.to<std::string>("");
+            EXPECT_EQ(r.value.to<int_64>(), 49);
+            delete re;
+        }
+
+        // Encrypted AST-only product
+        {
+            auto* ce = engine::create();
+            ce->set_etype("astapp");
+            ce->set_vtype(2);
+            compile_options opt;
+            opt.compress = cmps;
+            opt.target = compile_target::ast;
+            opt.enc_key = bytes("ast-secret");
+            opt.enc_desc = "ast-k1";
+            bytes bin = ce->compile(bytes_view(src), "", opt);
+            delete ce;
+            ASSERT_FALSE(bin.empty());
+
+            varmap outer;
+            ASSERT_TRUE(varsolid::to_varmap(bytes_view(bin), outer));
+            EXPECT_TRUE(outer.contain("ast"));
+            EXPECT_FALSE(outer.contain("bc"));
+            EXPECT_TRUE(outer.contain("enc"));
+
+            std::string inf = engine::prtinf(bytes_view(bin));
+            EXPECT_NE(inf.find(";; encrypted: true"), std::string::npos);
+            EXPECT_NE(inf.find(";; enc_desc: ast-k1"), std::string::npos);
+
+            // Without key -> refused
+            EXPECT_EQ(engine::prtast(bytes_view(bin)).rfind("Error:", 0), 0u);
+            EXPECT_EQ(engine::prtbc(bytes_view(bin)).rfind("Error:", 0), 0u);
+            varmap upk;
+            EXPECT_FALSE(engine::unpack(bytes_view(bin), upk));
+
+            // With key -> works
+            bytes k("ast-secret");
+            EXPECT_NE(engine::prtast(bytes_view(bin), bytes_view(k)).find("(VAR"),
+                      std::string::npos);
+            EXPECT_NE(engine::prtbc(bytes_view(bin), false, bytes_view(k)).find("MUL"),
+                      std::string::npos);
+            ASSERT_TRUE(engine::unpack(bytes_view(bin), upk, bytes_view(k)));
+            EXPECT_TRUE(upk.contain("ast"));
+
+            // Runtime without hook -> ImportError
+            {
+                auto* re = engine::create();
+                re->set_etype("astapp");
+                re->set_vtype(2);
+                EXPECT_EQ(re->exec(bytes_view(bin), "").error, error_type::ImportError);
+                delete re;
+            }
+
+            // Runtime with verify hook -> succeeds
+            {
+                verify_hook_ctx ctx;
+                ctx.keys["ast-k1"] = "ast-secret";
+                auto* re = engine::create();
+                re->set_etype("astapp");
+                re->set_vtype(2);
+                re->set_hook(test_verify_hook, &ctx, 0);
+                auto r = re->exec(bytes_view(bin), "");
+                EXPECT_EQ(r.error, error_type::NoError) << r.value.to<std::string>("");
+                EXPECT_EQ(r.value.to<int_64>(), 49);
+                EXPECT_EQ(ctx.verify_calls, 1);
+                delete re;
+            }
+
+            // Tampering encrypted AST ciphertext (with recomputed sha256) -> ImportError
+            {
+                varmap tam = outer;
+                bytes ast_b = tam.value("ast").to<bytes>();
+                ast_b.detach();
+                ast_b[0] ^= 0x01;
+                tam["ast"] = variant(ast_b);
+                varmap info = tam.value("info").to<varmap>();
+                info["sha256"] = variant(verify::exec(verify::SHA_256, ast_b));
+                tam["info"] = variant(std::move(info));
+                bytes bad = varsolid::to_bytes(tam);
+
+                verify_hook_ctx ctx;
+                ctx.keys["ast-k1"] = "ast-secret";
+                auto* re = engine::create();
+                re->set_etype("astapp");
+                re->set_vtype(2);
+                re->set_hook(test_verify_hook, &ctx, 0);
+                EXPECT_EQ(re->exec(bytes_view(bad), "").error, error_type::ImportError);
+                delete re;
+            }
+        }
+    }
 }

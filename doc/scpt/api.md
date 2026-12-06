@@ -130,27 +130,48 @@ Queues a call to run at the script's next `yield()` (`lang.md` §9.4) — `call(
 ### 3.3 Compiling into a product
 
 ```cpp
+enum class compile_target : uint_8 {
+    bc = 0,    // default: bytecode only
+    ast = 1,   // AST only (skips emit; emitted on load)
+    both = 2,  // both bytecode and AST
+};
+
+struct compile_options {
+    bool compress = false;
+    bool embed = false;
+    compile_target target = compile_target::bc;
+    bytes hint;            // optional host payload (empty = omit)
+    bytes enc_key;         // secret/key for AES-256-GCM encryption of bc & ast (empty = unencrypted)
+    std::string enc_desc;  // encryption description / key id reported to hook_event::verify & prtinf
+};
+
 bytes compile(const bytes_view& _data, const std::string& _home_dir,
-              bool _cmps = false, bool _embed = false, const bytes_view& _hint = bytes_view()) const;
-bytes compile(const std::string& _path, bool _cmps = false, bool _embed = false,
-              const std::string& _hint = std::string()) const;
+              const compile_options& _opt = compile_options()) const;
+bytes compile(const std::string& _path,
+              const compile_options& _opt = compile_options()) const;
 ```
 
-- `_cmps`: compress the payload.
-- `_embed`: resolve and **inline** every `import` into one self-contained product; `link` and `env` are compile errors then, a relative import resolves against the importing module's own directory only, and an import that resolves to nothing is a compile error too. The key of an embedded module is `"@" + sha16(absolute path + content)`.
-- `_hint`: the host payload. The `compile(source, ...)` overload **stores it as given and never interprets it**; the `compile(path, ...)` overload reads it as a **file path**, so passing raw JSON yields an empty hint. An empty one leaves no `hint` key in the product (backward compatible).
-- The compiled product stores the `"bc"` bytecode payload (optimised when `opt_enable` is `true`, the default); when `debug_enable` is `true`, `"ast"` is stored alongside it.
+- `compress`: compress the payload with LZ4.
+- `embed`: resolve and **inline** every `import` into one self-contained product; `link` and `env` are compile errors then, a relative import resolves against the importing module's own directory only, and an import that resolves to nothing is a compile error too. The key of an embedded module is `"@" + sha16(absolute path + content)`. An encrypted imported `.axp` is validated on its cleartext header and embedded opaquely, deferring decryption to `hook_event::verify` on first runtime `import`.
+- `target`: `bc` (default, bytecode only), `ast` (AST only, skips emit and emits on load), or `both` (bytecode + AST); independent of `debug_enable`, which only controls line info and `hook_event::debug`.
+- `hint`: optional host payload stored as given (compressed when `compress` is set) and never interpreted by the engine. An empty one leaves no `hint` key in the product.
+- `enc_key` / `enc_desc`: when `enc_key` is non-empty, `bc` and/or `ast` are compressed-then-encrypted with AES-256-GCM using an internal random salt + HKDF-SHA256 key derivation and independent random 12-byte nonces per section, with outer header fields (`etype`, `vtype`, `enc_desc`, `salt`, `nonce`, section, `compressed`, `size`) bound as GCM AAD. `hint` and outer metadata stay cleartext.
 
 ### 3.4 Reading a product back
 
 ```cpp
-static bool unpack(const bytes_view& _axp, varmap& _out);   // key → dump
-static std::string prtast(const bytes_view& _data);         // AST text
-static bytes prtfmt(const bytes_view& _data);               // lexical-level reformat
-static std::string prtinf(const bytes_view& _data);         // metadata (everything but the bytecode/AST)
+static bool unpack(const bytes_view& _axp, varmap& _out,
+                   const bytes_view& _key = bytes_view());                // key → dump
+static std::string prtast(const bytes_view& _data,
+                          const bytes_view& _key = bytes_view());         // AST text (source or .axp with AST)
+static std::string prtbc(const bytes_view& _data, bool _opt = true,
+                         const bytes_view& _key = bytes_view());          // bytecode disassembly
+static bytes prtfmt(const bytes_view& _data);                             // lexical-level reformat
+static std::string prtinf(const bytes_view& _data);                       // metadata (includes encrypted / enc_desc)
 ```
 
-The keys `unpack` puts into `_out`: `"bc"` (bytecode disassembly, when present), `"ast"` (AST dump, when present), `"modules"` (module key → disassembly or AST dump), `"info"` (a subset of the metadata), `"hint"` (the host payload in clear).
+The keys `unpack` puts into `_out`: `"bc"` (bytecode disassembly, when present), `"ast"` (AST dump, when present), `"modules"` (module key → disassembly or AST dump), `"info"` (a subset of the metadata, including `"encrypted"` and `"enc_desc"`), `"hint"` (the host payload in clear).
+`prtast` refuses a bytecode-only `.axp` (returns `"Error: ..."`). `prtbc` disassembles `"bc"` from a product directly (ignoring `_opt`), or compiles source / AST-only `.axp` with `_opt` and disassembles the result. For an encrypted `.axp`, `prtinf` works without a key and reports `encrypted` and `enc_desc`; `unpack` / `prtast` / `prtbc` require `_key` and otherwise fail loudly.
 
 ### 3.5 Diagnostic signals
 
@@ -290,8 +311,10 @@ void set_hook(hook_fn _fn, void* _ud, uint_64 _interval);
 | `link` | a dynamic library load about to happen | the resolved path | an **uncatchable interrupt** |
 | `trap` | a script called `trap(...)` | `{here: posmap, args?}` | an interrupt |
 | `debug` | once per statement (needs `set_debug_enable(true)`) | empty — the position goes through `wkdt_pos()` | an interrupt |
+| `verify` | a compiled `.axp` is about to be decoded (`exec` or first `import` load) | `{path, encrypted, desc}` (`hook_info::key` non-null when `encrypted`) | an **uncatchable interrupt** |
 
-- `_interval` is the checkpoint interval; `0` means **no `exec` events at all**. A callback may rewrite the interval that follows through `hook_info::freq`. `import`/`link`/`trap`/`debug` are **not limited by the interval**.
+- `_interval` is the checkpoint interval; `0` means **no `exec` events at all**. A callback may rewrite the interval that follows through `hook_info::freq`. `import`/`link`/`trap`/`debug`/`verify` are **not limited by the interval**.
+- On `verify`, the hook may reject plaintext `.axp` binaries (`encrypted == false`) by returning `false`; when `encrypted == true`, the hook writes the secret/key into `*hook_info::key` and returns `true` (internal HKDF-SHA256 + AES-256-GCM decrypts and authenticates the payload; missing/wrong key or tampered data fails with `ImportError`). Without a hook installed, plaintext `.axp` binaries are allowed and encrypted ones fail with `ImportError`. Imported `.axp` modules are cached in `res_mng`, so `verify` fires once on first load.
 - The `debug` event arrives once per statement: a host that does not care should filter on `info.type` and return on the callback's first line. A hook installed with `debug_enable` on means one callback per statement (negligible in volume, but worth knowing).
 - `hook_info::desc` is a writable string the engine owns; **write it only when refusing** (one exec keeps the last explanation written).
 - `hook_info::hkdt` is the host data passed to `set_hook`, handed back unchanged on every event.

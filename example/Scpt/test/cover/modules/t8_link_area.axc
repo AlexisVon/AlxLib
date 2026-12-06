@@ -40,7 +40,7 @@ ts.set("data_x", 42);
 // delete ts.data_x → TypeError (link data shielded)
 {
     var hit, err_what; hit = false; err_what = "";
-    try { delete ts.data_x; }
+    try { remove ts.data_x; }
     catch (e) { hit = true; err_what = string(e.what); }
     assert_eq(err_what, "TypeError", "8.5a delete link data var (dot) → TypeError");
     assert_true(hit, "8.5a delete link data var (dot) throws");
@@ -75,7 +75,7 @@ assert_eq(ts.get("data_y"), 77, "8.5d ts.set/get still functional");
 b.fs.open("f1", "/tmp/test_t8_f1.txt", "w");
 {
     var hit; hit = false;
-    try { delete b.f1; hit = true; }
+    try { remove b.f1; hit = true; }
     catch (e) { assert_true(false, "8.8a delete area instance should not throw: " + string(e.info)); }
     assert_true(hit, "8.8a delete area instance succeeded");
 }
@@ -83,7 +83,7 @@ b.fs.open("f1", "/tmp/test_t8_f1.txt", "w");
 {
     var hit; hit = false;
     try { var _chk; _chk = b.f1; hit = true; }
-    catch (e) { /* expected: b.f1 gone after delete */ }
+    catch (e) { /* expected: b.f1 gone after remove */ }
     assert_true(!hit, "8.8b area instance no longer accessible");
 }
 
@@ -91,7 +91,7 @@ b.fs.open("f1", "/tmp/test_t8_f1.txt", "w");
 b.fs.open("f1", "/tmp/test_t8_f1_v2.txt", "w");
 {
     var hit; hit = false;
-    try { delete b.f1; hit = true; }
+    try { remove b.f1; hit = true; }
     catch (e) { assert_true(false, "8.8c delete area instance should not throw: " + string(e.info)); }
     assert_true(hit, "8.8c delete area instance succeeded");
 }
@@ -102,13 +102,13 @@ b.fs.open("a2", "/tmp/test_t8_a2.txt", "w");
 b.fs.info("a3", "/tmp");
 {
     var hit; hit = false;
-    try { delete b.a1; hit = true; }
+    try { remove b.a1; hit = true; }
     catch (e) { assert_true(false, "8.8d delete area instance should not throw: " + string(e.info)); }
     assert_true(hit, "8.8d delete area instance succeeded");
 }
 {
     var hit; hit = false;
-    try { delete b.a3; hit = true; }
+    try { remove b.a3; hit = true; }
     catch (e) { assert_true(false, "8.8e delete area instance should not throw: " + string(e.info)); }
     assert_true(hit, "8.8e delete area instance succeeded");
 }
@@ -121,7 +121,7 @@ assert_true(b.a2.is_open(), "8.8f a2 survives sibling delete");
 link "base.so" as b2;
 {
     var hit; hit = false;
-    try { delete b2.fs; hit = true; }
+    try { remove b2.fs; hit = true; }
     catch (e) { assert_true(false, "8.9a delete area namespace should not throw: " + string(e.info)); }
     assert_true(hit, "8.9a delete area namespace succeeded");
 }
@@ -129,7 +129,7 @@ link "base.so" as b2;
 {
     var hit; hit = false;
     try { b2.fs.mkdir("x2"); hit = true; }
-    catch (e) { /* expected: fs gone after delete */ }
+    catch (e) { /* expected: fs gone after remove */ }
     assert_true(!hit, "8.9b fs.mkdir no longer accessible");
 }
 // Other areas still work
@@ -143,7 +143,7 @@ ts.set("nav_x", 99);
 // delete .ts.nav_x → TypeError
 {
     var hit, err_what; hit = false; err_what = "";
-    try { delete .ts.nav_x; }
+    try { remove .ts.nav_x; }
     catch (e) { hit = true; err_what = string(e.what); }
     assert_eq(err_what, "TypeError", "8.10a delete nav link data → TypeError");
     assert_true(hit, "8.10a delete nav link data throws");
@@ -201,18 +201,19 @@ ts.set("at_x", 123);
 // ═══════════════════════════════════════════════════════════════════════
 // §8.13 @ reflection paths — delete
 // ═══════════════════════════════════════════════════════════════════════
-// @delete with simple name: works like normal delete
+// @remove with simple name → TypeError
 {
     var simple_var = 42;
     var hit, err_what; hit = false; err_what = "";
-    try { delete @("simple_var"); hit = true; }
-    catch (e) { assert_true(false, "8.13a @delete simple var: " + string(e.info)); }
-    assert_true(hit, "8.13a @delete simple var succeeded");
+    try { remove @("simple_var"); }
+    catch (e) { hit = true; err_what = string(e.what); }
+    assert_eq(err_what, "TypeError", "8.13a @remove simple var → TypeError");
+    assert_true(hit, "8.13a @remove simple var throws");
 }
 // @delete dot-path → link data shielded
 {
     var hit, err_what; hit = false; err_what = "";
-    try { delete @("ts.data_x"); }
+    try { remove @("ts.data_x"); }
     catch (e) { hit = true; err_what = string(e.what); }
     assert_eq(err_what, "TypeError", "8.13b @delete link data var → TypeError");
     assert_true(hit, "8.13b @delete link data var throws");
@@ -221,19 +222,25 @@ ts.set("at_x", 123);
 b.fs.open("at_f", "/tmp/test_at_f.txt", "w");
 {
     var hit; hit = false;
-    try { delete @("b.at_f"); hit = true; }
+    try { remove @("b.at_f"); hit = true; }
     catch (e) { assert_true(false, "8.13c @delete area instance should not throw: " + string(e.info)); }
     assert_true(hit, "8.13c @delete area instance succeeded");
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// §8.14 Self-delete: delete link alias, then re-link
+// §8.14 Scoped link: link alias released on block exit, then re-link
 // ═══════════════════════════════════════════════════════════════════════
-link "base.so" as b3;
-assert_eq(b3.mt.abs(-5), 5, "8.14a b3 before self-delete");
-delete b3;
-link "base.so" as b3;
-assert_eq(b3.mt.abs(-5), 5, "8.14b b3 after relink");
+def test_relink_b3() {
+    {
+        link "base.so" as b3;
+        assert_eq(b3.mt.abs(-5), 5, "8.14a b3 before scope exit");
+    }
+    {
+        link "base.so" as b3;
+        assert_eq(b3.mt.abs(-5), 5, "8.14b b3 after relink");
+    }
+}
+test_relink_b3();
 
 // ═══════════════════════════════════════════════════════════════════════
 // §8.15 Comprehensive: area instance lifecycle
@@ -249,7 +256,7 @@ assert_true(b4.inst2.is_exist(), "8.15b inst2 is_exist");
 // Delete inst1 → inst2 still works
 {
     var hit, err_what; hit = false; err_what = "";
-    try { delete b4.inst1; hit = true; }
+    try { remove b4.inst1; hit = true; }
     catch (e) { assert_true(false, "8.15c delete inst1: " + string(e.info)); }
     assert_true(hit, "8.15c delete inst1 succeeded");
 }
@@ -264,7 +271,7 @@ assert_true(b4.inst2.is_exist(), "8.15e inst2 survives");
 // Delete inst2 → clean
 {
     var hit; hit = false;
-    try { delete b4.inst2; hit = true; }
+    try { remove b4.inst2; hit = true; }
     catch (e) { assert_true(false, "8.15f delete area instance should not throw: " + string(e.info)); }
     assert_true(hit, "8.15f delete area instance succeeded");
 }
@@ -272,7 +279,7 @@ assert_true(b4.inst2.is_exist(), "8.15e inst2 survives");
 // Delete entire fs area with no instances remaining
 {
     var hit; hit = false;
-    try { delete b4.fs; hit = true; }
+    try { remove b4.fs; hit = true; }
     catch (e) { assert_true(false, "8.15g delete area namespace should not throw: " + string(e.info)); }
     assert_true(hit, "8.15g delete area namespace succeeded");
 }
@@ -282,21 +289,21 @@ assert_true(b4.inst2.is_exist(), "8.15e inst2 survives");
 // ═══════════════════════════════════════════════════════════════════════
 {
     var hit, err_what; hit = false; err_what = "";
-    try { delete ts.set; }
+    try { remove ts.set; }
     catch (e) { hit = true; err_what = string(e.what); }
     assert_eq(err_what, "TypeError", "8.xa delete link function → TypeError");
     assert_true(hit, "8.xa delete link function throws");
 }
 {
     var hit, err_what; hit = false; err_what = "";
-    try { delete b.mt.abs; }
+    try { remove b.mt.abs; }
     catch (e) { hit = true; err_what = string(e.what); }
     assert_eq(err_what, "TypeError", "8.xb delete area sub-function → TypeError");
     assert_true(hit, "8.xb delete area sub-function throws");
 }
 {
     var hit, err_what; hit = false; err_what = "";
-    try { delete ts.sub.echo; }
+    try { remove ts.sub.echo; }
     catch (e) { hit = true; err_what = string(e.what); }
     assert_eq(err_what, "TypeError", "8.xc delete area sub-function (dot) → TypeError");
     assert_true(hit, "8.xc delete area sub-function (dot) throws");

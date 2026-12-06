@@ -10,6 +10,7 @@
 
 #include "afile.h"
 #include "aplatform.h"
+#include <sys/stat.h>
 
 using namespace alx;
 
@@ -205,24 +206,44 @@ std::string alx::file_info::conver_std_path(const std::string& _path) {
 namespace file_impl {
     inline FILE* open(const char* _path, const char* _mode) { return fopen(_path, _mode); }
 
-    inline void set_ok(bool* _ok, bool _value) {
-        if (nullptr != _ok) *_ok = _value;
-    }
-
     inline bool is_seekable(FILE* _file) { return FSEEK64(_file, 0, SEEK_CUR) == 0; }
 
+    enum stream_kind : uint_8 { STREAM_OTHER = 0,
+                                STREAM_REGULAR,
+                                STREAM_DIRECTORY };
+
+    inline stream_kind kind_of(FILE* _file) {
+#ifdef _WIN32
+        struct _stat64 st;
+        if (0 != _fstat64(_fileno(_file), &st)) return STREAM_OTHER;
+        if (_S_IFDIR == (st.st_mode & _S_IFMT)) return STREAM_DIRECTORY;
+        return _S_IFREG == (st.st_mode & _S_IFMT) ? STREAM_REGULAR : STREAM_OTHER;
+#else
+        struct stat st;
+        if (0 != fstat(fileno(_file), &st)) return STREAM_OTHER;
+        if (S_ISDIR(st.st_mode)) return STREAM_DIRECTORY;
+        return S_ISREG(st.st_mode) ? STREAM_REGULAR : STREAM_OTHER;
+#endif
+    }
+
     // owns the stream: every path but the nullptr one ends in fclose
-    inline bytes read_all(FILE* _file, bool& _ok) {
-        _ok = false;
+    inline bytes read_all(FILE* _file, bool* _ok) {
+        safe_set(_ok, false);
         bytes data;
         if (nullptr == _file) return data;
 
+        const stream_kind kind = kind_of(_file);
+        if (STREAM_DIRECTORY == kind) {
+            fclose(_file);
+            return data;
+        }
+
         // the seek-to-end size is a growth hint only: procfs files report 0 while holding content
         uint_64 hint{0};
-        if (is_seekable(_file) && fseek(_file, 0, SEEK_END) == 0) {
+        if (STREAM_REGULAR == kind && FSEEK64(_file, 0, SEEK_END) == 0) {
             const int_64 end = (int_64) FTELL64(_file);
             if (end > 0) hint = (uint_64) end;
-            fseek(_file, 0, SEEK_SET);
+            FSEEK64(_file, 0, SEEK_SET);
         }
         if (hint > 0) data.resize(hint);
 
@@ -236,7 +257,7 @@ namespace file_impl {
             used += cnt;
             if (0 == cnt) break;
         }
-        _ok = 0 == ferror(_file);
+        safe_set(_ok, 0 == ferror(_file));
         data.resize(used);
         data.fitsize();
         fclose(_file);
@@ -262,16 +283,12 @@ namespace file_impl {
 }
 
 bytes alx::file::read_all(const file_info& _info, bool* _ok) {
-    if (_info.is_dir() || !_info.is_exist()) return file_impl::set_ok(_ok, false), bytes();
-    bool ok{false};
-    bytes data = file_impl::read_all(file_impl::open(_info.path().c_str(), "rb"), ok);
-    return file_impl::set_ok(_ok, ok), data;
+    if (_info.is_dir() || !_info.is_exist()) return safe_set(_ok, false), bytes();
+    return file_impl::read_all(file_impl::open(_info.path().c_str(), "rb"), _ok);
 }
 
 bytes alx::file::read_all(const std::string& _path, bool* _ok) {
-    bool ok{false};
-    bytes data = file_impl::read_all(file_impl::open(_path.c_str(), "rb"), ok);
-    return file_impl::set_ok(_ok, ok), data;
+    return file_impl::read_all(file_impl::open(_path.c_str(), "rb"), _ok);
 }
 
 bool alx::file::write_all(const file_info& _info, const void* _data, uint_64 _size, bool _append) {
@@ -303,15 +320,32 @@ bool alx::file::open(const file_info& _info, uint_8 _type) {
 }
 
 bytes alx::file::read(uint_64 _pos, uint_64 _size, bool* _ok) const {
-    if (!is_read_able() || !file_impl::is_seekable(m_file)) return file_impl::set_ok(_ok, false), bytes();
+    if (!is_read_able() || !file_impl::is_seekable(m_file)) return safe_set(_ok, false), bytes();
 
     // bounded by m_info, not by the stream: bytes appended after open() are out of reach
-    if (_pos >= m_info.size()) return file_impl::set_ok(_ok, true), bytes();
+    if (_pos >= m_info.size()) return safe_set(_ok, true), bytes();
     if (_size == uint_64_npos || _size + _pos > m_info.size()) _size = m_info.size() - _pos;
-    if (_pos != (uint_64) FTELL64(m_file) && FSEEK64(m_file, _pos, SEEK_SET) != 0) return file_impl::set_ok(_ok, false), bytes();
+    if (_pos != (uint_64) FTELL64(m_file) && FSEEK64(m_file, _pos, SEEK_SET) != 0) return safe_set(_ok, false), bytes();
     bytes data(_size);
     data.resize(fread(data.data(), 1, data.size(), m_file));
-    return file_impl::set_ok(_ok, 0 == ferror(m_file)), data;
+    return safe_set(_ok, 0 == ferror(m_file)), data;
+}
+
+bytes alx::file::read_some(uint_64 _size, bool* _eof) const {
+    safe_set(_eof, false);
+    if (!is_read_able() || 0 == _size) return bytes();
+
+    // feof is sticky: clearing per call is what lets a file that grew be read past the old end
+    clearerr(m_file);
+    bytes data(_size);
+    data.resize(fread(data.data(), 1, data.size(), m_file));
+    data.fitsize();
+    safe_set(_eof, 0 != feof(m_file));
+    return data;
+}
+
+bool alx::file::is_seekable() const {
+    return is_open() && file_impl::is_seekable(m_file);
 }
 
 bool alx::file::write(const void* _data, uint_64 _size, uint_64 _pos) {

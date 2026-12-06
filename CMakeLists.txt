@@ -54,9 +54,9 @@ set(CMAKE_INSTALL_RPATH "$ORIGIN")
 # One version for the whole library: every module carries it in its filename, and the
 # SONAME is major.minor -- so a release that changed any module refuses to load beside
 # an older one instead of failing somewhere at run time.
-set(ALXLIB_VERSION_MAJOR 1 CACHE STRING "Library major version")
-set(ALXLIB_VERSION_MINOR 7 CACHE STRING "Library minor version")
-set(ALXLIB_VERSION_PATCH 1 CACHE STRING "Library patch version")
+set(ALXLIB_VERSION_MAJOR 2 CACHE STRING "Library major version")
+set(ALXLIB_VERSION_MINOR 0 CACHE STRING "Library minor version")
+set(ALXLIB_VERSION_PATCH 0 CACHE STRING "Library patch version")
 
 set(ALXLIB_VERSION "${ALXLIB_VERSION_MAJOR}.${ALXLIB_VERSION_MINOR}.${ALXLIB_VERSION_PATCH}")
 set(ALXLIB_SOVERSION "${ALXLIB_VERSION_MAJOR}.${ALXLIB_VERSION_MINOR}")

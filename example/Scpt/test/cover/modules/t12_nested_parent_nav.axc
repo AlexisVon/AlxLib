@@ -33,7 +33,7 @@ assert_eq(root_tag, "ROOT2", ".... write lands in the root script");
 
 // ── cross-module create / delete stay rejected ──
 assert_eq(m1.try_create_in_mid(), "NameError", ".. create across modules → NameError");
-assert_eq(m1.try_delete_in_mid(), "NameError", ".. delete across modules → NameError");
+assert_eq(m1.try_delete_in_mid(), "TypeError", ".. remove across modules → TypeError");
 
 // ── a link child clones per instance and stays independent ──
 m1.ts_set("k", 1);

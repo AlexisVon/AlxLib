@@ -201,6 +201,16 @@ namespace alx {
     }
 
     /**
+     * \brief Assign _value through _ptr
+     *
+     * A null pointer is a no-op, so an optional out-parameter can be written unconditionally.
+     */
+    template <typename T, typename U>
+    inline void safe_set(T* _ptr, const U& _value) {
+        if (nullptr != _ptr) *_ptr = _value;
+    }
+
+    /**
      * \brief View raw memory as a T object, without copying it
      *
      * Nothing is checked: _ptr has to be aligned for T and hold a T's bytes. The reference aliases

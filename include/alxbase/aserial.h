@@ -376,7 +376,7 @@ namespace alx {
                 for (auto& it : content) {
                     tmp = it->read(ptr);
                     if (nullptr == tmp) {
-                        if (_err_obj != nullptr) *_err_obj = it;
+                        safe_set(_err_obj, it);
                         return bytes();
                     } else ptr = tmp;
                 }
@@ -407,7 +407,7 @@ namespace alx {
 
                 for (auto& it : content) {
                     if (!it->read(_stm)) {
-                        if (_err_obj != nullptr) *_err_obj = it;
+                        safe_set(_err_obj, it);
                         return false;
                     }
                 }

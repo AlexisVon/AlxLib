@@ -13,7 +13,9 @@
 #include "ascript_parse.h"
 #include "ascript_modmng.h"
 #include "ascript_resmng.h"
-#include "ascript_walk.h"
+#include "ascript_emit.h"
+#include "ascript_rt.h"
+#include "ascript_vm.h"
 #include <gtest/gtest.h>
 
 using namespace alx;
@@ -38,6 +40,16 @@ struct test_harness {
         w.mgr = &mod;
         w.reset();
         w.m_root_fly.m_path = ".";
+    }
+
+    variant exec_tree(const varvec& tree) {
+        return exec_forest(tree);
+    }
+
+    variant exec_forest(const varvec& forest) {
+        w.m_root_bcs.emplace_back();
+        emit_module(forest, w.m_root_bcs.back());
+        return vm_exec(w, w.m_root_bcs.back());
     }
 };
 
@@ -109,7 +121,7 @@ TEST(gt_ascript_context, Call_UserFunction) {
     ret_stmt.push_back(variant(std::move(add_expr)));
     body.push_back(variant(std::move(ret_stmt)));
     def_tree.push_back(variant(std::move(body)));
-    h.w.walk_tree(def_tree);
+    h.exec_tree(def_tree);
 
     variant ret_slot;
     fwrap_native fw(nullptr, 0, &ret_slot, &h.w.m_root.m_store, &h.w);
@@ -135,7 +147,7 @@ TEST(gt_ascript_context, Call_UserFunction_NoArgs) {
     ret_stmt.push_back(variant(std::move(ret_val)));
     body.push_back(variant(std::move(ret_stmt)));
     def_tree.push_back(variant(std::move(body)));
-    h.w.walk_tree(def_tree);
+    h.exec_tree(def_tree);
 
     variant ret_slot;
     fwrap_native fw(nullptr, 0, &ret_slot, &h.w.m_root.m_store, &h.w);
@@ -159,7 +171,7 @@ TEST(gt_ascript_context, Walk_Builtin_Add) {
     tree.push_back(variant(OPTYPE(O_ADD)));
     tree.push_back(variant(static_cast<int_64>(3)));
     tree.push_back(variant(static_cast<int_64>(4)));
-    variant result = h.w.walk_tree(tree);
+    variant result = h.exec_tree(tree);
     EXPECT_EQ(result.to<int_64>(), 7);
 }
 
@@ -168,7 +180,7 @@ TEST(gt_ascript_context, Call_ScriptDef) {
     h.w.state.push_frame();
 
     varvec ast = parse_src("def answer() { return 42; } answer();");
-    variant result = h.w.walk_forest(ast);
+    variant result = h.exec_forest(ast);
     EXPECT_EQ(result.to<int_64>(), 42);
 }
 
@@ -254,7 +266,7 @@ TEST(gt_ascript_context, Args_ReadBeforeCallback) {
     ret_stmt.push_back(variant(std::move(ret_val)));
     body.push_back(variant(std::move(ret_stmt)));
     def_tree.push_back(variant(std::move(body)));
-    h.w.walk_tree(def_tree);
+    h.exec_tree(def_tree);
 
     variant a1(static_cast<int_64>(7));
     std::vector<variant*> ptrs = {&a1};
@@ -274,7 +286,7 @@ TEST(gt_ascript_context, Args_EndValue_S1_LaterArgAssigns) {
         "var x; x = 1;\n"
         "def echo_first(a, b) { return a; }\n"
         "echo_first(x, x = 5);");
-    variant result = h.w.walk_forest(ast);
+    variant result = h.exec_forest(ast);
     EXPECT_EQ(result.to<int_64>(), 5);
 }
 
@@ -287,7 +299,7 @@ TEST(gt_ascript_context, Args_EndValue_S2_LaterArgMutates) {
         "def next_count() { count = count + 1; return count; }\n"
         "def echo_first(a, b) { return a; }\n"
         "echo_first(count, next_count());");
-    variant result = h.w.walk_forest(ast);
+    variant result = h.exec_forest(ast);
     EXPECT_EQ(result.to<int_64>(), 2);
 }
 
@@ -300,7 +312,7 @@ TEST(gt_ascript_context, Args_EndValue_S4_ErrorOrdering) {
         "def g() { ran = 1; return 0; }\n"
         "def echo_first(a, b) { return a; }\n"
         "echo_first(no_such_var, g());");
-    EXPECT_THROW(h.w.walk_forest(ast), script_exception);
+    EXPECT_THROW(h.exec_forest(ast), script_exception);
     variant* p = h.w.state.var_ptr("ran");
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(p->to<int_64>(), 0);

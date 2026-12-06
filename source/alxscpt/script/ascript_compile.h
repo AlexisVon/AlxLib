@@ -13,6 +13,7 @@
 #include "abytes.h"
 #include "ascript.h"
 #include "ascript_base.h"
+#include "ascript_bc.h"
 #include <list>
 #include <string>
 
@@ -39,6 +40,16 @@ namespace alx {
         // Re-verifies info.sha256 and caps info.size at 512MB before inflating anything
         bool decompress_inner(const varmap& _outer, varvec& _out_ast,
                               varmap& _out_modules);
+
+        // Bytecode .axp variant: writes outer["bc"]; when _debug_ast is non-null, also writes independent outer["ast"]
+        bytes make_bc_compile_binary(const std::string& _file, const bc_package& _pkg,
+                                     const std::string& _etype, uint_64 _vtype,
+                                     const compile_result& _result, bool _cmps,
+                                     const bytes_view& _hint = {},
+                                     const varvec* _debug_ast = nullptr);
+
+        // Verifies info.bc_sha256 and decodes outer["bc"] without touching outer["ast"]
+        bool decompress_bc_inner(const varmap& _outer, bc_package& _out_pkg);
 
         // Outer header only: the inner payload is never decompressed here
         bool get_dependencies(const bytes_view& _data, compile_result& _out);

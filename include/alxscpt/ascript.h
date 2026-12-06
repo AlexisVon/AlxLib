@@ -198,7 +198,7 @@ namespace alx {
          * engine::create() copies it, engine::config() shows the live copy back, and the engine's
          * set_*() methods write into it. The runtime knobs (max_stack, max_vecfill, yield_limit,
          * yield_nest, overflow_check, search_paths) are read as the script runs, the parse-time
-         * ones (parse_depth, debug_enable) apply to the next compile.
+         * ones (parse_depth, debug_enable, opt_enable) apply to the next compile.
          */
         struct engine_config {
 
@@ -211,6 +211,8 @@ namespace alx {
             bool overflow_check = false;
             /// Parse-time: insert position markers. Exec-time: record them and fire debug events
             bool debug_enable = false;
+            /// Compile-time: run the bytecode optimisation passes after emit
+            bool opt_enable = true;
             /// Live frames allowed; 0 = unlimited
             size_t max_stack = 1024;
             /// Elements one vec/lst fill may produce; 0 = unlimited
@@ -809,8 +811,9 @@ namespace alx {
              * the name while compiling and the walker looks the handler up again per call, so a
              * compiled product that used $name needs it registered in the engine that runs it.
              *
-             * \return false when _name is a language keyword, or a static definition already holds
-             *         it; true otherwise, the handler replacing whatever was there before
+             * \return false when _name is not an identifier, is a language keyword, or a static
+             *         definition already holds it; true otherwise, the handler replacing whatever
+             *         was there before
              */
             virtual bool set_extend(const std::string& _name, native_func _handler) = 0;
             /// Unregister $name; no-op when it was never registered
@@ -828,8 +831,8 @@ namespace alx {
              * the definition it was built with -- and a misspelling a compile error rather than a
              * silently empty read.
              *
-             * \return false when _name is a language keyword, or an extension function already
-             *         holds it
+             * \return false when _name is not an identifier, is a language keyword, or an
+             *         extension function already holds it
              */
             virtual bool set_define(const std::string& _name, const variant& _value) = 0;
             /// Unregister $name; no-op when it was never registered
@@ -848,6 +851,8 @@ namespace alx {
             virtual void set_vtype(uint_64 _ver) = 0;
             /// Track where a running script is, statement by statement
             virtual void set_debug_enable(bool _on) = 0;
+            /// Enable or disable bytecode optimisation passes for subsequent compiles
+            virtual void set_opt_enable(bool _on) = 0;
             /// Frames allowed before StackError; 0 = unlimited
             virtual void set_max_stack(size_t _n) = 0;
             /// Syntax nesting one parse may reach; 0 = unlimited

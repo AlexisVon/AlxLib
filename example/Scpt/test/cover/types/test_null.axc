@@ -72,15 +72,15 @@ try { _m[0]; } catch (_e) { _hit = true; }
 assert_true(_hit, "map[int] read throws TypeError");
 
 _hit = false;
-try { delete _m[null]; } catch (_e) { _hit = true; }
+try { remove _m[null]; } catch (_e) { _hit = true; }
 assert_true(_hit, "delete map[null] throws ConvError");
 
 _hit = false;
-try { delete _o.p[null]; } catch (_e) { _hit = true; }
+try { remove _o.p[null]; } catch (_e) { _hit = true; }
 assert_true(_hit, "delete dot chain map[null] throws ConvError");
 
 _hit = false;
-try { delete _o.s[null]; } catch (_e) { _hit = true; }
+try { remove _o.s[null]; } catch (_e) { _hit = true; }
 assert_true(_hit, "delete dot chain string[null] throws ConvError");
 
 // scalar parent: [null] is not a size query either

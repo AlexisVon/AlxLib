@@ -12,7 +12,9 @@
 #include "ascript_parse.h"
 #include "ascript_modmng.h"
 #include "ascript_resmng.h"
-#include "ascript_walk.h"
+#include "ascript_emit.h"
+#include "ascript_rt.h"
+#include "ascript_vm.h"
 #include <cstdio>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -39,13 +41,13 @@ static variant exec_src(const char* src) {
     w.reset();
     w.m_root_fly.m_path = ".";
 
-    static op_table bt{};
-
     static std::list<std::string> s_empty_paths;
     w.state.m_search_paths = &s_empty_paths;
     w.state.push_frame();
 
-    return w.walk_forest(ast);
+    bc_module bc;
+    emit_module(ast, bc);
+    return vm_exec(w, bc);
 }
 
 static ParentKind resolve_kind(const char* _setup, const varvec& _dot) {
@@ -65,12 +67,13 @@ static ParentKind resolve_kind(const char* _setup, const varvec& _dot) {
     w.reset();
     w.m_root_fly.m_path = ".";
 
-    static op_table bt{};
     static std::list<std::string> s_empty_paths;
     w.state.m_search_paths = &s_empty_paths;
     w.state.push_frame();
 
-    w.walk_forest(setup_ast);
+    bc_module bc;
+    emit_module(setup_ast, bc);
+    vm_exec(w, bc);
     return resolve_dot(_dot, w.state).parent_kind;
 }
 
@@ -107,11 +110,12 @@ static variant exec_src_no_frame(const char* src) {
     w.reset();
     w.m_root_fly.m_path = ".";
 
-    static op_table bt{};
     static std::list<std::string> s_empty_paths;
     w.state.m_search_paths = &s_empty_paths;
 
-    return w.walk_forest(ast);
+    bc_module bc;
+    emit_module(ast, bc);
+    return vm_exec(w, bc);
 }
 
 static std::pair<error_type, variant> exec_src_no_frame_catch(const char* src) {
@@ -556,14 +560,14 @@ TEST(gt_ascript_walk, Spread_NotLastPositionRefused) {
     EXPECT_TRUE(p.has_error());
 }
 
-TEST(gt_ascript_walk, EvalRefusesLink) {
+TEST(gt_ascript_walk, EvalAllowsLink) {
     auto [etype, eval] = exec_src_catch("eval(\"link \\\"nope.so\\\" as t;\");");
-    EXPECT_EQ(etype, error_type::ParseError);
+    EXPECT_EQ(etype, error_type::LinkError);
 }
 
-TEST(gt_ascript_walk, EvalRefusesImport) {
+TEST(gt_ascript_walk, EvalAllowsImport) {
     auto [etype, eval] = exec_src_catch("eval(\"import \\\"nope.axc\\\" as m;\");");
-    EXPECT_EQ(etype, error_type::ParseError);
+    EXPECT_EQ(etype, error_type::ImportError);
 }
 
 TEST(gt_ascript_walk, EvalRunsPlainStatements) {
@@ -1005,25 +1009,22 @@ TEST(gt_ascript_walk, InstanceCopyKeepsItsTree) {
         "a.via_read() + cm.via_read();");
     EXPECT_EQ(v.to<std::string>(), "COPYORIG");
 
-    // the copy outlives the original
+    // the copy outlives the original (scoped import dies on block exit)
     auto v2 = exec_src(
-        "import \"/tmp/alx_walk_mid2.axc\" as cm;"
         "def take(m) { return m; }"
-        "var a; a = take(cm);"
-        "delete cm;"
+        "var a; { import \"/tmp/alx_walk_mid2.axc\" as cm; a = take(cm); }"
         "a.tag = \"x\";"
         "a.via_read();");
     EXPECT_EQ(v2.to<std::string>(), "x");
 
-    // a copied child belongs to its holder: its `..` looks in the holder, and the original's deletion
+    // a copied child belongs to its holder: its `..` looks in the holder, and the original's release
     // does not touch it
     auto v3 = exec_src(
-        "import \"/tmp/alx_walk_mid2.axc\" as cm;"
-        "var x; x = cm.get_lf();"
-        "var e; e = \"no_error\";"
-        "try { x.read_tag(); } catch (err) { e = string(err.what); }"
-        "delete cm;"
-        "var e2; e2 = \"no_error\";"
+        "var x; var e = \"no_error\";"
+        "{ import \"/tmp/alx_walk_mid2.axc\" as cm;"
+        "  x = cm.get_lf();"
+        "  try { x.read_tag(); } catch (err) { e = string(err.what); } }"
+        "var e2 = \"no_error\";"
         "try { x.read_tag(); } catch (err) { e2 = string(err.what); }"
         "e + \"/\" + e2;");
     EXPECT_EQ(v3.to<std::string>(), "NameError/NameError");
@@ -1211,39 +1212,22 @@ TEST(gt_ascript_walk, PreIncReturnValue) {
     EXPECT_EQ(v.to<int_64>(), 1);
 }
 
-TEST(gt_ascript_walk, DeleteVar) {
-
-    auto [etype, eval] = exec_src_no_frame_catch("var x; x = 1; delete x; var y; y = x;");
-    EXPECT_EQ(etype, error_type::NameError);
-}
-
-TEST(gt_ascript_walk, DeleteDef) {
-
-    auto [etype, eval] = exec_src_no_frame_catch(
-        "def g() { return 1; }"
-        "delete g;"
-        "g();");
-    EXPECT_EQ(etype, error_type::NameError);
-}
-
-TEST(gt_ascript_walk, DeleteAs) {
-
-    std::string tmp = "/tmp/alx_del_as_test.axc";
-    {
-        std::ofstream ofs(tmp);
-        ofs << "var x; x = 99;" << std::endl;
-    }
-    std::string code = "import \"" + tmp + "\" as mod; delete mod; "
-                                           "var r; r = 0; try { var _; _ = mod.x; } catch (e) { r = 1; } r;";
-    auto v = exec_src_no_frame(code.c_str());
-    std::remove(tmp.c_str());
-    EXPECT_EQ(v.to<int_64>(), 1);
+TEST(gt_ascript_walk, RemoveRejectsVariables) {
+    auto [e1, v1] = exec_src_no_frame_catch("var x; x = 1; remove x;");
+    EXPECT_EQ(e1, error_type::TypeError);
+    auto [e2, v2] = exec_src_no_frame_catch("def g() { return 1; } remove g;");
+    EXPECT_EQ(e2, error_type::TypeError);
+    auto [e3, v3] = exec_src_no_frame_catch("remove nosuch;");
+    EXPECT_EQ(e3, error_type::TypeError);
+    (void) v1;
+    (void) v2;
+    (void) v3;
 }
 
 TEST(gt_ascript_walk, DeleteDotDict) {
     auto v = exec_src(
         "var d; d = {\"a\": 1, \"b\": 2};"
-        "delete d.a;"
+        "remove d.a;"
         "var r; r = 0;"
         "try { r = d.a; } catch (e) { }"
         "r;");
@@ -1253,7 +1237,7 @@ TEST(gt_ascript_walk, DeleteDotDict) {
 TEST(gt_ascript_walk, DeleteIndexVec) {
     auto v = exec_src(
         "var a; a = [10, 20, 30];"
-        "delete a[-1];"
+        "remove a[-1];"
         "a[-1];");
     EXPECT_EQ(v.to<int_64>(), 20);
 }
@@ -1318,231 +1302,6 @@ TEST(gt_ascript_walk, NameConflict_DefThenLink) {
     EXPECT_EQ(etype, error_type::NameError);
 }
 
-TEST(gt_ascript_walk, DeleteRecreate_Var) {
-    auto v = exec_src_no_frame("var x; x = 1; delete x; var x; x = 42; x;");
-    EXPECT_EQ(v.to<int_64>(), 42);
-}
-
-TEST(gt_ascript_walk, DeleteRecreate_Def) {
-    auto v = exec_src_no_frame("def h() { return 1; } delete h; def h() { return 99; } h();");
-    EXPECT_EQ(v.to<int_64>(), 99);
-}
-
-TEST(gt_ascript_walk, DeleteRecreate_VarToDef) {
-
-    auto v = exec_src_no_frame("var k; k = 1; delete k; def k() { return 77; } k();");
-    EXPECT_EQ(v.to<int_64>(), 77);
-}
-
-TEST(gt_ascript_walk, DeleteRecreate_DefToVar) {
-
-    auto v = exec_src_no_frame("def p() { return 1; } delete p; var p; p = 88; p;");
-    EXPECT_EQ(v.to<int_64>(), 88);
-}
-
-TEST(gt_ascript_walk, DeleteRecreate_Import) {
-    std::string tmp = "/tmp/alx_del_re_imp.axc";
-    {
-        std::ofstream ofs(tmp);
-        ofs << "var v; v = 55;" << std::endl;
-    }
-    std::string code = "import \"" + tmp + "\" as q; delete q; "
-                                           "import \"" +
-                       tmp + "\" as q; "
-                             "q.v;";
-    auto v = exec_src_no_frame(code.c_str());
-    std::remove(tmp.c_str());
-    EXPECT_EQ(v.to<int_64>(), 55);
-}
-
-TEST(gt_ascript_walk, DeleteExistingVar) {
-    auto [etype, eval] = exec_src_no_frame_catch("var x; x = 1; delete x; var y; y = x;");
-    EXPECT_EQ(etype, error_type::NameError);
-}
-
-TEST(gt_ascript_walk, DeleteNonExistingVar) {
-
-    auto v = exec_src_no_frame("delete nonexistent; 42;");
-    EXPECT_EQ(v.to<int_64>(), 42);
-}
-
-TEST(gt_ascript_walk, DeleteModuleVarFromFunction) {
-
-    auto v = exec_src_no_frame(
-        "var x; x = 1;"
-        "def f() { return delete x; }"
-        "[f(), x];");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<int_64>(), 1);
-}
-
-TEST(gt_ascript_walk, DeleteDefFromFunction) {
-
-    auto v = exec_src_no_frame(
-        "def g() { return 1; }"
-        "def f() { return delete g; }"
-        "[f(), g()];");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<int_64>(), 1);
-}
-
-TEST(gt_ascript_walk, DeleteFrameVarInFunction) {
-
-    auto v = exec_src_no_frame(
-        "def f() { var t; t = 1; return delete t; }"
-        "f();");
-    EXPECT_TRUE(v.to<bool>());
-}
-
-TEST(gt_ascript_walk, DeleteFrameVarThenRead) {
-
-    auto [etype, eval] = exec_src_no_frame_catch(
-        "def f() { var t; t = 1; delete t; return t; }"
-        "f();");
-    EXPECT_EQ(etype, error_type::NameError);
-}
-
-TEST(gt_ascript_walk, DeleteOuterFrameVar) {
-
-    auto v = exec_src_no_frame(
-        "def g() { var y; y = 5;"
-        "  def h() { return delete y; }"
-        "  return [h(), y];"
-        "}"
-        "g();");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<int_64>(), 5);
-}
-
-TEST(gt_ascript_walk, DeleteModuleVarFromBlock) {
-
-    auto v = exec_src_no_frame(
-        "var x; x = 1;"
-        "var r; r = true;"
-        "{ r = delete x; }"
-        "[r, x];");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<int_64>(), 1);
-}
-
-TEST(gt_ascript_walk, DeleteBlockVar) {
-
-    auto v = exec_src_no_frame(
-        "var r; r = false;"
-        "{ var b; b = 2; r = delete b; }"
-        "r;");
-    EXPECT_TRUE(v.to<bool>());
-}
-
-TEST(gt_ascript_walk, DeleteModuleVarFromEvalFrame) {
-
-    auto v = exec_src_no_frame(
-        "var x; x = 1;"
-        "eval(\"delete x;\");"
-        "x;");
-    EXPECT_EQ(v.to<int_64>(), 1);
-}
-
-TEST(gt_ascript_walk, DeleteEvalFrameVar) {
-
-    auto v = exec_src_no_frame("eval(\"var y; y = 2; delete y;\");");
-    EXPECT_TRUE(v.to<bool>());
-}
-
-TEST(gt_ascript_walk, DeleteModuleVarFromTryFrame) {
-
-    auto v = exec_src_no_frame(
-        "var x; x = 1;"
-        "var r; r = true;"
-        "try { r = delete x; } catch (e) {}"
-        "[r, x];");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<int_64>(), 1);
-}
-
-TEST(gt_ascript_walk, DeleteIndirectInFunction) {
-
-    auto v = exec_src_no_frame(
-        "def f() { var t; t = 3; return delete @(\"t\"); }"
-        "f();");
-    EXPECT_TRUE(v.to<bool>());
-}
-
-TEST(gt_ascript_walk, DeleteForHeadVarFromBody) {
-
-    auto v = exec_src_no_frame(
-        "def f() {"
-        "  var r = [false, 0, 0];"
-        "  for (var i = 0; i < 3; i++) {"
-        "    if (i == 0) r[0] = delete i;"
-        "    r[1] = i;"
-        "    var u = \"S\"; var w = 9;"
-        "    r[2] = r[2] + 1;"
-        "  }"
-        "  return r;"
-        "}"
-        "f();");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<int_64>(), 2);
-    EXPECT_EQ(vec[2].to<int_64>(), 3);
-}
-
-TEST(gt_ascript_walk, DeleteForeachIterVarFromBody) {
-
-    auto v = exec_src_no_frame(
-        "def f() {"
-        "  var d = true; var seen = \"\";"
-        "  for (var k : vec[1, 2]) { d = delete k; seen = seen + string(k); }"
-        "  return [d, seen];"
-        "}"
-        "f();");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<std::string>(), std::string("12"));
-}
-
-TEST(gt_ascript_walk, DeleteBodyVarInLoopStillWorks) {
-
-    auto v = exec_src_no_frame(
-        "var d = false;"
-        "for (var i = 0; i < 2; i++) { var u = 1; d = delete u; }"
-        "d;");
-    EXPECT_TRUE(v.to<bool>());
-}
-
-TEST(gt_ascript_walk, DeleteLoopHeadSlotNotResurrected) {
-
-    auto v = exec_src_no_frame(
-        "def f() {"
-        "  var j = 0; var d = false; var later = -1;"
-        "  for (var i = 0; j < 2; j++) {"
-        "    if (j == 0) d = delete i;"
-        "    var u = \"STR\"; var w = 5;"
-        "    if (j == 1) later = i;"
-        "  }"
-        "  return [d, later];"
-        "}"
-        "f();");
-    auto& vec = v.to<varvec>();
-    EXPECT_FALSE(vec[0].to<bool>());
-    EXPECT_EQ(vec[1].to<int_64>(), 0);
-}
-
-TEST(gt_ascript_walk, DeleteInNestedBlockOfLoopIsolated) {
-
-    auto v = exec_src_no_frame(
-        "var d = true;"
-        "for (var i = 0; i < 2; i++) { { d = delete i; } }"
-        "d;");
-    EXPECT_FALSE(v.to<bool>());
-}
-
 TEST(gt_ascript_walk, DeleteThroughFrameHeldImport) {
 
     std::string tmp = "/tmp/alx_del_frame_import.axc";
@@ -1553,7 +1312,7 @@ TEST(gt_ascript_walk, DeleteThroughFrameHeldImport) {
     std::string code =
         "import \"" + tmp + "\" as m;"
                             "def g() { var z = 111; var x = @(\"m\"); var hit = false;"
-                            "  try { delete x.z; } catch (e) { hit = true; }"
+                            "  try { remove x.z; } catch (e) { hit = true; }"
                             "  return [hit, z, m.z]; }"
                             "g();";
     auto v = exec_src_no_frame(code.c_str());
@@ -1564,221 +1323,85 @@ TEST(gt_ascript_walk, DeleteThroughFrameHeldImport) {
     EXPECT_EQ(vec[2].to<int_64>(), 7);
 }
 
-TEST(gt_ascript_walk, LoopUpdateSeesBodyVarWithDelete) {
-
-    auto v = exec_src_no_frame(
-        "def f() { var out = \"\";"
-        "  for (var i = 0; i < 4; i = i + u) { var u = 1; delete zzz; out = out + string(i); }"
-        "  return out;"
-        "}"
-        "f();");
-    EXPECT_EQ(v.to<std::string>(), std::string("0123"));
-}
-
-TEST(gt_ascript_walk, DeleteLoopHeadVarViaReflection) {
-
-    auto v = exec_src_no_frame(
-        "var d = true;"
-        "for (var i = 0; i < 2; i++) { d = delete @(\"i\"); }"
-        "d;");
-    EXPECT_FALSE(v.to<bool>());
-}
-
-TEST(gt_ascript_walk, DeleteTcoFrameVar) {
-
-    auto v = exec_src_no_frame(
-        "def f(n) { var t; t = n;"
-        "  if (n > 0) { return f(n - 1); }"
-        "  return delete t;"
-        "}"
-        "f(3);");
-    EXPECT_TRUE(v.to<bool>());
-}
-
-TEST(gt_ascript_walk, DeleteInImportedModuleLayers) {
-
-    std::string tmp = "/tmp/alx_del_import_layers.axc";
-    {
-        std::ofstream ofs(tmp);
-        ofs << "var z = 7;" << std::endl;
-        ofs << "var top = delete z;" << std::endl;
-        ofs << "def h() { var t; t = 1; return delete t; }" << std::endl;
-        ofs << "var z2 = 7;" << std::endl;
-        ofs << "def k() { return delete z2; }" << std::endl;
-    }
-    std::string code = "import \"" + tmp + "\" as m; [m.top, m.h(), m.k(), m.z2];";
-    auto v = exec_src_no_frame(code.c_str());
-    std::remove(tmp.c_str());
-    auto& vec = v.to<varvec>();
-    EXPECT_TRUE(vec[0].to<bool>());
-    EXPECT_TRUE(vec[1].to<bool>());
-    EXPECT_FALSE(vec[2].to<bool>());
-    EXPECT_EQ(vec[3].to<int_64>(), 7);
-}
-
-TEST(gt_ascript_walk, DeleteAcrossModuleBoundary) {
-
-    std::string tmp = "/tmp/alx_del_import_boundary.axc";
-    {
-        std::ofstream ofs(tmp);
-        ofs << "var z = 7;" << std::endl;
-    }
-    std::string code = "import \"" + tmp + "\" as m; delete m.z;";
-    auto [etype, eval] = exec_src_no_frame_catch(code.c_str());
-    std::remove(tmp.c_str());
-    EXPECT_EQ(etype, error_type::NameError);
-}
-
 TEST(gt_ascript_walk, DeleteVecFullRange) {
 
-    auto v = exec_src_no_frame("var vv; vv = [10,20,30]; delete vv[0]; vv;");
+    auto v = exec_src_no_frame("var vv; vv = [10,20,30]; remove vv[0]; vv;");
     auto& vec = v.to<varvec>();
     EXPECT_EQ(vec.size(), 2u);
     EXPECT_EQ(vec[0].to<int_64>(), 20);
     EXPECT_EQ(vec[1].to<int_64>(), 30);
 
-    v = exec_src_no_frame("var vv; vv = [10,20,30]; delete vv[1]; vv;");
+    v = exec_src_no_frame("var vv; vv = [10,20,30]; remove vv[1]; vv;");
     auto& vec2 = v.to<varvec>();
     EXPECT_EQ(vec2.size(), 2u);
     EXPECT_EQ(vec2[0].to<int_64>(), 10);
     EXPECT_EQ(vec2[1].to<int_64>(), 30);
 
-    v = exec_src_no_frame("var vv; vv = [10,20,30]; delete vv[-1]; vv;");
+    v = exec_src_no_frame("var vv; vv = [10,20,30]; remove vv[-1]; vv;");
     auto& vec3 = v.to<varvec>();
     EXPECT_EQ(vec3.size(), 2u);
     EXPECT_EQ(vec3[1].to<int_64>(), 20);
 
-    v = exec_src_no_frame("var vv; vv = []; delete vv[0];");
+    v = exec_src_no_frame("var vv; vv = []; remove vv[0];");
     EXPECT_TRUE(v.is<bool>());
     EXPECT_EQ(v.to<bool>(), false);
 }
 
 TEST(gt_ascript_walk, DeleteLstFullRange) {
 
-    auto v = exec_src_no_frame("var ll; ll = lst([10,20,30]); delete ll[0]; ll;");
+    auto v = exec_src_no_frame("var ll; ll = lst([10,20,30]); remove ll[0]; ll;");
     auto& lst = v.to<varlst>();
     EXPECT_EQ(lst.size(), 2u);
     EXPECT_EQ((*lst.begin()).to<int_64>(), 20);
 
-    v = exec_src_no_frame("var ll; ll = lst([10,20,30]); delete ll[1]; ll;");
+    v = exec_src_no_frame("var ll; ll = lst([10,20,30]); remove ll[1]; ll;");
     auto& lst2 = v.to<varlst>();
     EXPECT_EQ(lst2.size(), 2u);
     auto it2 = lst2.begin();
     ++it2;
     EXPECT_EQ((*it2).to<int_64>(), 30);
 
-    v = exec_src_no_frame("var ll; ll = lst([10,20,30]); delete ll[-1]; ll;");
+    v = exec_src_no_frame("var ll; ll = lst([10,20,30]); remove ll[-1]; ll;");
     auto& lst3 = v.to<varlst>();
     EXPECT_EQ(lst3.size(), 2u);
     auto it3 = lst3.begin();
     ++it3;
     EXPECT_EQ((*it3).to<int_64>(), 20);
 
-    v = exec_src_no_frame("var ll; ll = lst([10,20,30]); delete ll[9]; 42;");
+    v = exec_src_no_frame("var ll; ll = lst([10,20,30]); remove ll[9]; 42;");
     EXPECT_TRUE(v.is<int_64>());
     EXPECT_EQ(v.to<int_64>(), 42);
-}
-
-TEST(gt_ascript_walk, FrameFreeReuse) {
-
-    auto v = exec_src(
-        "{"
-        "  var a; a = 10;"
-        "  var b; b = 20;"
-        "  delete a;"
-        "  var c; c = 30;"
-        "  [b, c];"
-        "}");
-    auto& vec = v.to<varvec>();
-    EXPECT_EQ(vec[0].to<int_64>(), 20);
-    EXPECT_EQ(vec[1].to<int_64>(), 30);
-}
-
-TEST(gt_ascript_walk, FrameFreeIsolation) {
-
-    auto v = exec_src(
-        "var x; x = 1;"
-        "delete x;"
-        "var z; z = 2;"
-        "{ var y; y = 99; }"
-        "z;");
-    EXPECT_EQ(v.to<int_64>(), 2);
-}
-
-TEST(gt_ascript_walk, FrameFreeMultiReuse) {
-
-    auto v = exec_src(
-        "{"
-        "  var a; a = 1;"
-        "  var b; b = 2;"
-        "  var c; c = 3;"
-        "  delete a; delete b;"
-        "  var d; d = 10;"
-        "  var e; e = 20;"
-        "  [c, d, e];"
-        "}");
-    auto& vec = v.to<varvec>();
-    EXPECT_EQ(vec[0].to<int_64>(), 3);
-    EXPECT_EQ(vec[1].to<int_64>(), 10);
-    EXPECT_EQ(vec[2].to<int_64>(), 20);
-}
-
-TEST(gt_ascript_walk, FrameFreeNestedBlock) {
-
-    auto v = exec_src(
-        "{"
-        "  var a; a = 1;"
-        "  delete a;"
-        "  { var b; b = 2; }"
-        "  var c; c = 3;"
-        "  c;"
-        "}");
-    EXPECT_EQ(v.to<int_64>(), 3);
-}
-
-TEST(gt_ascript_walk, DeleteNonExistent) {
-
-    auto v = exec_src("delete nonexistent; 1;");
-    EXPECT_TRUE(v.is<int_64>());
-    EXPECT_EQ(v.to<int_64>(), 1);
 }
 
 TEST(gt_ascript_walk, DeleteDotFrameVar) {
 
     auto [etype, eval] = exec_src_catch(
-        "def f() { var x; x = 42; delete .x; return x; } f();");
-    EXPECT_EQ(etype, error_type::UnknownError);
+        "def f() { var x; x = 42; remove .x; return x; } f();");
+    EXPECT_EQ(etype, error_type::TypeError);
     (void) eval;
-}
-
-TEST(gt_ascript_walk, DeleteDotEntityPersistentVar) {
-
-    auto v = exec_src_no_frame("var p; p = 42; delete p; 1;");
-    EXPECT_TRUE(v.is<int_64>());
-    EXPECT_EQ(v.to<int_64>(), 1);
 }
 
 TEST(gt_ascript_walk, DeleteDotScalarFrame) {
 
     auto [etype, eval] = exec_src_catch(
-        "def f() { var a = 1; var d = 5; delete d.a; return a; } f();");
+        "def f() { var a = 1; var d = 5; remove d.a; return a; } f();");
     EXPECT_EQ(etype, error_type::TypeError);
     (void) eval;
 }
 
 TEST(gt_ascript_walk, DeleteDotScalarEntity) {
 
-    auto [etype, eval] = exec_src_no_frame_catch("var a = 1; var d = 5; delete d.a; a;");
+    auto [etype, eval] = exec_src_no_frame_catch("var a = 1; var d = 5; remove d.a; a;");
     EXPECT_EQ(etype, error_type::TypeError);
     (void) eval;
 }
 
 TEST(gt_ascript_walk, Delete_ScalarFieldViaDot) {
 
-    auto [etype, eval] = exec_src_catch("var d; d = 5; delete d.a;");
+    auto [etype, eval] = exec_src_catch("var d; d = 5; remove d.a;");
     EXPECT_EQ(etype, error_type::TypeError);
     ASSERT_TRUE(eval.is<std::string>());
-    EXPECT_NE(eval.to<std::string>().find("delete .a"), std::string::npos);
+    EXPECT_NE(eval.to<std::string>().find("remove .a"), std::string::npos);
 }
 
 TEST(gt_ascript_walk, ImportMultiAlias) {
@@ -2389,7 +2012,9 @@ static variant exec_ovf(bool _on, const char* _src) {
     static std::list<std::string> s_empty_paths;
     w.state.m_search_paths = &s_empty_paths;
     w.state.push_frame();
-    return w.walk_forest(ast);
+    bc_module bc;
+    emit_module(ast, bc);
+    return vm_exec(w, bc);
 }
 
 static std::pair<error_type, variant> exec_ovf_catch(bool _on, const char* _src) {
@@ -2714,36 +2339,36 @@ TEST(gt_ascript_walk, MapKey_NonStringThrows) {
     auto [e3, v3] = exec_src_catch("var m; m = map{\"a\": 1}; m[0] = 2;");
     EXPECT_EQ(e3, error_type::TypeError);
 
-    auto [e4, v4] = exec_src_catch("var m; m = map{\"a\": 1}; delete m[null];");
+    auto [e4, v4] = exec_src_catch("var m; m = map{\"a\": 1}; remove m[null];");
     EXPECT_EQ(e4, error_type::ConvError);
 }
 
 TEST(gt_ascript_walk, NullIndex_DeleteViaDotChainThrows) {
 
-    auto [e1, v1] = exec_src_catch("var o; o = map{\"p\": map{\"k\": 1}}; delete o.p[null];");
+    auto [e1, v1] = exec_src_catch("var o; o = map{\"p\": map{\"k\": 1}}; remove o.p[null];");
     EXPECT_EQ(e1, error_type::ConvError);
 
-    auto [e2, v2] = exec_src_catch("var o; o = map{\"s\": \"hi\"}; delete o.s[null];");
+    auto [e2, v2] = exec_src_catch("var o; o = map{\"s\": \"hi\"}; remove o.s[null];");
     EXPECT_EQ(e2, error_type::ConvError);
 
-    auto [e3, v3] = exec_src_catch("var o; o = map{\"v\": [1, 2]}; delete o.v[null];");
+    auto [e3, v3] = exec_src_catch("var o; o = map{\"v\": [1, 2]}; remove o.v[null];");
     EXPECT_EQ(e3, error_type::ConvError);
 }
 
 TEST(gt_ascript_walk, DeleteViaDotChainStillWorks) {
     EXPECT_TRUE(exec_src(
                     "var o; o = map{\"p\": map{\"k\": 1}};"
-                    "delete o.p[\"k\"];")
+                    "remove o.p[\"k\"];")
                     .to<bool>());
-    EXPECT_EQ(exec_src("var o; o = map{\"v\": [1, 2, 3]}; delete o.v[0]; o.v[null];").to<int_64>(), 2);
+    EXPECT_EQ(exec_src("var o; o = map{\"v\": [1, 2, 3]}; remove o.v[0]; o.v[null];").to<int_64>(), 2);
 }
 
 TEST(gt_ascript_walk, MapKey_DeleteByStringKey) {
-    EXPECT_TRUE(exec_src("var m; m = map{\"a\": 1, \"b\": 2}; delete m[\"a\"];").to<bool>());
-    EXPECT_EQ(exec_src("var m; m = map{\"a\": 1, \"b\": 2}; delete m[\"a\"]; m[null];").to<int_64>(), 1);
-    EXPECT_FALSE(exec_src("var m; m = map{\"a\": 1}; delete m[\"z\"];").to<bool>());
+    EXPECT_TRUE(exec_src("var m; m = map{\"a\": 1, \"b\": 2}; remove m[\"a\"];").to<bool>());
+    EXPECT_EQ(exec_src("var m; m = map{\"a\": 1, \"b\": 2}; remove m[\"a\"]; m[null];").to<int_64>(), 1);
+    EXPECT_FALSE(exec_src("var m; m = map{\"a\": 1}; remove m[\"z\"];").to<bool>());
 
-    auto [etype, eval] = exec_src_catch("var m; m = map{\"a\": 1}; delete m[0];");
+    auto [etype, eval] = exec_src_catch("var m; m = map{\"a\": 1}; remove m[0];");
     EXPECT_EQ(etype, error_type::TypeError);
 }
 
@@ -2797,29 +2422,29 @@ TEST(gt_ascript_walk, StringIndex_Write) {
 
 TEST(gt_ascript_walk, StringIndex_DeleteThrows) {
 
-    auto [e1, v1] = exec_src_catch("var o; o = map{\"s\": \"hello\"}; delete o.s[0];");
+    auto [e1, v1] = exec_src_catch("var o; o = map{\"s\": \"hello\"}; remove o.s[0];");
     EXPECT_EQ(e1, error_type::TypeError);
-    auto [e2, v2] = exec_src_catch("var o; o = map{\"n\": 5}; delete o.n[0];");
+    auto [e2, v2] = exec_src_catch("var o; o = map{\"n\": 5}; remove o.n[0];");
     EXPECT_EQ(e2, error_type::TypeError);
-    auto [e3, v3] = exec_src_catch("var o; o = map{\"m\": map{\"k\": 1}}; delete o.m[0];");
+    auto [e3, v3] = exec_src_catch("var o; o = map{\"m\": map{\"k\": 1}}; remove o.m[0];");
     EXPECT_EQ(e3, error_type::TypeError);
 }
 
 TEST(gt_ascript_walk, Delete_StaleParentKindThrows) {
 
-    auto [e1, v1] = exec_src_catch("var o; o = map{\"p\": map{\"k\": \"hi\"}}; delete o.p.k[0];");
+    auto [e1, v1] = exec_src_catch("var o; o = map{\"p\": map{\"k\": \"hi\"}}; remove o.p.k[0];");
     EXPECT_EQ(e1, error_type::TypeError);
 
-    auto [e2, v2] = exec_src_catch("var o; o = map{\"a\": [\"hi\"]}; delete o.a[0][0];");
+    auto [e2, v2] = exec_src_catch("var o; o = map{\"a\": [\"hi\"]}; remove o.a[0][0];");
     EXPECT_EQ(e2, error_type::TypeError);
 
-    auto [e3, v3] = exec_src_catch("var o; o = map{\"l\": lst[\"hi\"]}; delete o.l[0][0];");
+    auto [e3, v3] = exec_src_catch("var o; o = map{\"l\": lst[\"hi\"]}; remove o.l[0][0];");
     EXPECT_EQ(e3, error_type::TypeError);
 
-    auto [e4, v4] = exec_src_catch("var o; o = map{\"s\": \"hi\"}; delete o.s[0];");
+    auto [e4, v4] = exec_src_catch("var o; o = map{\"s\": \"hi\"}; remove o.s[0];");
     EXPECT_EQ(e4, error_type::TypeError);
 
-    auto [e5, v5] = exec_src_catch("var o; o = map{\"n\": 5}; delete o.n[0];");
+    auto [e5, v5] = exec_src_catch("var o; o = map{\"n\": 5}; remove o.n[0];");
     EXPECT_EQ(e5, error_type::TypeError);
 }
 
@@ -2840,9 +2465,9 @@ TEST(gt_ascript_walk, ParentKind_DescribesParentNotHolder) {
 }
 
 TEST(gt_ascript_walk, Delete_StillWorksAfterGuards) {
-    EXPECT_EQ(exec_src("var a; a = [1, 2, 3]; delete a[0]; a[null];").to<int_64>(), 2);
-    EXPECT_EQ(exec_src("var l; l = lst[1, 2, 3]; delete l[-1]; l[null];").to<int_64>(), 2);
-    EXPECT_TRUE(exec_src("var m; m = map{\"k\": 1}; delete m[\"k\"];").to<bool>());
+    EXPECT_EQ(exec_src("var a; a = [1, 2, 3]; remove a[0]; a[null];").to<int_64>(), 2);
+    EXPECT_EQ(exec_src("var l; l = lst[1, 2, 3]; remove l[-1]; l[null];").to<int_64>(), 2);
+    EXPECT_TRUE(exec_src("var m; m = map{\"k\": 1}; remove m[\"k\"];").to<bool>());
 }
 
 TEST(gt_ascript_walk, NullIndex_MidChainThrows) {
@@ -2890,6 +2515,21 @@ TEST(gt_ascript_walk, IndirectCallMessageNamesScriptType) {
     auto [etype, eval] = exec_src_catch("@5();");
     EXPECT_EQ(etype, error_type::NameError);
     EXPECT_EQ(eval.to<std::string>(), "Indirect call: expected function name string, got int");
+}
+
+TEST(gt_ascript_walk, ValueCalleeIsNeverAFunction) {
+    auto [t1, m1] = exec_src_catch("def se() { return 42; } se()(1);");
+    EXPECT_EQ(t1, error_type::NameError);
+    EXPECT_EQ(m1.to<std::string>(), "not a function: int");
+
+    auto [t2, m2] = exec_src_catch(
+        "def add(a, b) { return a + b; } def se() { return \"add\"; } se()(3, 4);");
+    EXPECT_EQ(t2, error_type::NameError);
+    EXPECT_EQ(m2.to<std::string>(), "not a function: string");
+
+    auto [t3, m3] = exec_src_catch("def add(a, b) { return a + b; } \"add\"(3, 4);");
+    EXPECT_EQ(t3, error_type::NameError);
+    EXPECT_EQ(m3.to<std::string>(), "not a function: string");
 }
 
 TEST(gt_ascript_walk, IndirectCallOneHopOnly) {
@@ -3108,12 +2748,13 @@ TEST(gt_ascript_walk, IndirectPostInc) {
 }
 
 TEST(gt_ascript_walk, IndirectDelete) {
-    auto v = exec_src_no_frame(
-        "var x; x = \"y\"; var y; y = 42; delete @x;"
-        "var result; result = false;"
-        "try { y; } catch (e) { result = true; }"
-        "result;");
-    EXPECT_EQ(v.to<bool>(), true);
+    // remove @x on a simple variable name is rejected; on a container path it removes the element
+    auto [etype, eval] = exec_src_no_frame_catch("var x = \"y\"; var y = 42; remove @x;");
+    EXPECT_EQ(etype, error_type::TypeError);
+    (void) eval;
+    auto v = exec_src_no_frame("var m = map{\"a\": 1, \"b\": 2}; var p = \"m.a\"; remove @p; m;");
+    EXPECT_FALSE(v.to<varmap>().contain("a"));
+    EXPECT_EQ(v.to<varmap>().value("b").to<int_64>(), 2);
 }
 
 TEST(gt_ascript_walk, IndirectVarDecl) {
@@ -3296,11 +2937,12 @@ static variant exec_in_child(const char* root_src, const char* child_src) {
     w.reset();
     w.m_root_fly.m_path = ".";
 
-    static op_table bt{};
     static std::list<std::string> s_empty_paths;
     w.state.m_search_paths = &s_empty_paths;
 
-    w.walk_forest(root_ast);
+    w.m_root_bcs.emplace_back();
+    emit_module(root_ast, w.m_root_bcs.back());
+    vm_exec(w, w.m_root_bcs.back());
 
     impl_import* child = new impl_import();
     child->m_parent = &w.m_root;
@@ -3321,7 +2963,9 @@ static variant exec_in_child(const char* root_src, const char* child_src) {
         ctl.tokenize(alx::bytes_view(cb));
         parser cp(ctl);
         varvec child_ast = cp.parse();
-        result = w.walk_forest(child_ast);
+        w.m_root_bcs.emplace_back();
+        emit_module(child_ast, w.m_root_bcs.back());
+        result = vm_exec(w, w.m_root_bcs.back());
     } catch (...) {
         w.state.pop_frame();
         w.state.current = saved;
@@ -3368,7 +3012,7 @@ TEST(gt_ascript_walk, ReverseNav_NavError) {
 
 TEST(gt_ascript_walk, ReverseNav_DeleteParentVarRejected) {
 
-    auto [type, val] = exec_src_catch_in_child("var p; p = 1;", "delete ..p;");
+    auto [type, val] = exec_src_catch_in_child("var p; p = 1;", "remove ..p;");
     (void) type;
     (void) val;
     SUCCEED();
@@ -3393,15 +3037,15 @@ TEST(gt_ascript_walk, ImportNav_BridgeAssign) {
 }
 
 TEST(gt_ascript_walk, ImportNav_BridgeDelete) {
-    auto [type, val] = exec_src_catch("var bd; bd = map {\"x\": 1, \"y\": 2}; delete .bd.(x); bd[\"x\"];");
+    auto [type, val] = exec_src_catch("var bd; bd = map {\"x\": 1, \"y\": 2}; remove .bd.(x); bd[\"x\"];");
     EXPECT_EQ(type, error_type::KeyError);
     (void) val;
 }
 
 TEST(gt_ascript_walk, ImportNav_DeleteVar) {
-
-    auto [type, val] = exec_src_no_frame_catch("var dv; dv = 42; delete .dv; dv;");
-    EXPECT_EQ(type, error_type::NameError);
+    auto [type, val] = exec_src_no_frame_catch("var dv; dv = 42; remove .dv;");
+    EXPECT_EQ(type, error_type::TypeError);
+    (void) val;
 }
 
 TEST(gt_ascript_walk, ImportNav_BridgeNonContainer) {
@@ -3544,9 +3188,9 @@ TEST(gt_ascript_walk, CompoundIndexOnce) {
 TEST(gt_ascript_walk, Compound_RhsBeforeTarget) {
     // the RHS runs first, then the target is resolved once: a function that modifies the target feeds the new value
     EXPECT_EQ(exec_src("var x = 1; def f() { x = 100; return 5; } x += f(); x;").to<int_64>(), 105);
-    // a delete in the RHS is caught by the re-resolve instead of writing a dead slot
-    auto r = exec_src_catch("var x = 1; x += (delete x) ? 1 : 0;");
-    EXPECT_EQ(r.first, error_type::NameError);
+    // removing a container element in the RHS is caught by the re-resolve instead of writing a dead slot
+    auto r = exec_src_catch("var m = map{\"a\": 1}; m[\"a\"] += (remove m.a) ? 1 : 0;");
+    EXPECT_EQ(r.first, error_type::KeyError);
 }
 
 TEST(gt_ascript_walk, Compound_RhsGrowsStore) {
@@ -3629,24 +3273,22 @@ TEST(gt_ascript_walk, RvalueTarget_Rejected) {
 }
 
 TEST(gt_ascript_walk, DeleteTarget_RejectedAtRunTime) {
-    const char* bad[] = {"delete 5;", "def f() { return 1; } delete f();"};
+    const char* bad[] = {"remove 5;", "def f() { return 1; } remove f();", "remove nosuch;"};
     for (const char* src : bad) {
         auto r = exec_src_catch(src);
         ASSERT_EQ(r.first, error_type::TypeError) << src;
         EXPECT_EQ(r.second.to<std::string>(),
-                  "delete target must be a variable, member access, or index expression")
+                  "remove target must be a container element or link area")
             << src;
     }
-    // a missing name still deletes silently (and the script actually ran); a normal path still deletes
-    EXPECT_EQ(exec_src("var r = delete nosuch; 1 + (r ? 100 : 0);").to<int_64>(), 1);
-    EXPECT_EQ(exec_src("var v = [1,2]; var r = delete v[0]; r;").to<bool>(), true);
+    EXPECT_EQ(exec_src("var v = [1,2]; var r = remove v[0]; r;").to<bool>(), true);
 }
 
 TEST(gt_ascript_walk, DeleteIndirectPath) {
     // `delete @("path")` resolves the path like a direct delete: dot and index both
-    EXPECT_EQ(exec_src("var v = [1,2,3]; delete @(\"v[0]\"); v[0];").to<int_64>(), 2);
-    EXPECT_EQ(exec_src("var m = map{\"a\": 1}; var r = delete @(\"m.a\"); r;").to<bool>(), true);
-    EXPECT_EQ(exec_src("var v = [1,2,3]; var r = delete @(\"v[9]\"); r;").to<bool>(), false);
+    EXPECT_EQ(exec_src("var v = [1,2,3]; remove @(\"v[0]\"); v[0];").to<int_64>(), 2);
+    EXPECT_EQ(exec_src("var m = map{\"a\": 1}; var r = remove @(\"m.a\"); r;").to<bool>(), true);
+    EXPECT_EQ(exec_src("var v = [1,2,3]; var r = remove @(\"v[9]\"); r;").to<bool>(), false);
 }
 
 TEST(gt_ascript_walk, Reflection_StringMustBeANameOrChain) {
@@ -3662,16 +3304,16 @@ TEST(gt_ascript_walk, Reflection_StringMustBeANameOrChain) {
 
 TEST(gt_ascript_walk, DeleteIndirect_RejectsNonTargetShapes) {
     // the shape rules of `delete @(x)` match the direct form — no silent false for a non-target
-    auto r = exec_src_catch("def f() { return 1; } delete @(\"f()\");");
+    auto r = exec_src_catch("def f() { return 1; } remove @(\"f()\");");
     EXPECT_EQ(r.first, error_type::NameError);
     EXPECT_EQ(r.second.to<std::string>(), "reflection is not a legal name or chain: f()");
 
-    auto r2 = exec_src_catch("var v = [1,2,3]; delete @(\"v[1,3]\");");
+    auto r2 = exec_src_catch("var v = [1,2,3]; remove @(\"v[1,3]\");");
     EXPECT_EQ(r2.first, error_type::NameError);
     EXPECT_EQ(r2.second.to<std::string>(), "reflection is not a legal name or chain: v[1,3]");
 
-    // a missing name is still the documented silent false
-    EXPECT_EQ(exec_src("var r = delete @(\"nosuch\"); 1 + (r ? 100 : 0);").to<int_64>(), 1);
+    auto r3 = exec_src_catch("remove @(\"nosuch\");");
+    EXPECT_EQ(r3.first, error_type::TypeError);
 }
 
 TEST(gt_ascript_walk, Reflection_SliceIsNotAnAddress) {
@@ -3682,7 +3324,7 @@ TEST(gt_ascript_walk, Reflection_SliceIsNotAnAddress) {
 }
 
 TEST(gt_ascript_walk, Slot_DeleteIndex_ContainerSlot) {
-    auto v = exec_src("def f() { var v = [0,1,2]; delete v[-1]; return v; } f();");
+    auto v = exec_src("def f() { var v = [0,1,2]; remove v[-1]; return v; } f();");
     EXPECT_TRUE(v.is<varvec>());
     EXPECT_EQ(v.to<varvec>().size(), 2u);
 }
@@ -3733,7 +3375,6 @@ static variant exec_src_with_mock_link(const char* src) {
     w.reset();
     w.m_root_fly.m_path = ".";
 
-    static op_table bt{};
     static std::list<std::string> s_empty_paths;
     w.state.m_search_paths = &s_empty_paths;
     w.state.push_frame();
@@ -3768,7 +3409,9 @@ static variant exec_src_with_mock_link(const char* src) {
 
     variant result;
     try {
-        result = w.walk_forest(ast);
+        bc_module bc;
+        emit_module(ast, bc);
+        result = vm_exec(w, bc);
     } catch (...) {
         w.m_root.m_store.m_map.erase("testlink");
 
@@ -3865,37 +3508,37 @@ TEST(gt_ascript_walk, Area_UndefinedFuncInArea) {
 TEST(gt_ascript_walk, Area_DeleteLinkFunc) {
 
     auto [etype, eval] = exec_src_with_mock_link_catch(
-        "delete root_func;");
-    EXPECT_EQ(etype, error_type::NoError);
+        "remove root_func;");
+    EXPECT_EQ(etype, error_type::TypeError);
 }
 
 TEST(gt_ascript_walk, Area_DeleteLinkFuncViaDot) {
 
     auto [etype, eval] = exec_src_with_mock_link_catch(
-        "delete testlink.root_func;");
+        "remove testlink.root_func;");
     EXPECT_EQ(etype, error_type::TypeError);
 }
 
 TEST(gt_ascript_walk, Area_DeleteAreaFuncViaDot) {
 
     auto [etype, eval] = exec_src_with_mock_link_catch(
-        "delete testlink.area1.fn_a;");
+        "remove testlink.area1.fn_a;");
     EXPECT_EQ(etype, error_type::TypeError);
 }
 
 TEST(gt_ascript_walk, Area_DeleteLinkDataVar) {
 
     auto [etype, eval] = exec_src_with_mock_link_catch(
-        "delete testlink.data_var;");
+        "remove testlink.data_var;");
     EXPECT_EQ(etype, error_type::TypeError);
 }
 
 TEST(gt_ascript_walk, Area_DeleteLinkDataHandle) {
     // only an area instance/namespace is the script's to destroy: a host object stored as data is data
     auto [etype, eval] = exec_src_with_mock_link_catch(
-        "delete testlink.host_obj;");
+        "remove testlink.host_obj;");
     EXPECT_EQ(etype, error_type::TypeError);
-    EXPECT_NE(eval.to<std::string>().find("cannot delete link data variable"), std::string::npos);
+    EXPECT_NE(eval.to<std::string>().find("cannot remove link data variable"), std::string::npos);
 }
 
 TEST(gt_ascript_walk, CallableByRef_LinkNative) {
@@ -4172,11 +3815,11 @@ TEST(gt_ascript_walk, ByteElement_CompoundRefused) {
 }
 
 TEST(gt_ascript_walk, ByteElement_DeleteRefused) {
-    auto [e1, v1] = exec_src_catch("var s; s = \"hello\"; delete s[0];");
+    auto [e1, v1] = exec_src_catch("var s; s = \"hello\"; remove s[0];");
     EXPECT_EQ(e1, error_type::TypeError);
-    auto [e2, v2] = exec_src_catch("var b = bytes(\"AB\"); delete b[0];");
+    auto [e2, v2] = exec_src_catch("var b = bytes(\"AB\"); remove b[0];");
     EXPECT_EQ(e2, error_type::TypeError);
-    auto [e3, v3] = exec_src_catch("var v; v = [1,2,3]; delete v[1,3];");
+    auto [e3, v3] = exec_src_catch("var v; v = [1,2,3]; remove v[1,3];");
     EXPECT_EQ(e3, error_type::TypeError);
 }
 
@@ -4394,10 +4037,11 @@ TEST(gt_ascript_walk, FrameBoundary_ShadowInCalleeNoLeak) {
 }
 
 TEST(gt_ascript_walk, FrameBoundary_DeleteCapturedIsFalse) {
-    // ownership is not visibility: a captured name is readable, never removable from the callee
-    EXPECT_EQ(exec_src("def outer() { var x = 1; def inner() { var r = delete x; return r ? 100 : x; } return inner(); } outer();")
-                  .to<int_64>(),
-              1);
+    // variables cannot be removed at all
+    auto [etype, eval] = exec_src_catch(
+        "def outer() { var x = 1; def inner() { remove x; } return inner(); } outer();");
+    EXPECT_EQ(etype, error_type::TypeError);
+    (void) eval;
 }
 
 TEST(gt_ascript_walk, FrameBoundary_AtFollowsStaticChain) {
@@ -4529,9 +4173,14 @@ TEST(gt_ascript_walk, ActAnchor_Call) {
 }
 
 TEST(gt_ascript_walk, ActAnchor_DeleteSlotAndElement) {
-    // a parent slot is not this frame's to delete; an element inside a parent container is content
-    EXPECT_EQ(exec_src("def o() { var x = 1; var m = map{\"a\": 1}; def i() { var r = delete ^x; var e = delete ^m.a; "
-                       "return (r ? 100 : x) + (e ? 1000 : 0); } return i(); } o();")
+    // a parent slot cannot be removed; an element inside a parent container is content
+    auto [etype, eval] = exec_src_catch(
+        "def o() { var x = 1; def i() { remove ^x; } i(); } o();");
+    EXPECT_EQ(etype, error_type::TypeError);
+    (void) eval;
+
+    EXPECT_EQ(exec_src("def o() { var x = 1; var m = map{\"a\": 1}; def i() { var e = remove ^m.a; "
+                       "return x + (e ? 1000 : 0); } return i(); } o();")
                   .to<int_64>(),
               1001);
 }
@@ -4663,4 +4312,131 @@ TEST(gt_ascript_walk, DotWrite_AreaNativeMissIsUndefined) {
     EXPECT_EQ(etype, error_type::NameError);
     ASSERT_TRUE(eval.is<std::string>());
     EXPECT_NE(eval.to<std::string>().find("Undefined: nosuch"), std::string::npos);
+}
+
+TEST(gt_ascript_walk, NestedIndexStore_NoIcAba) {
+    auto r1 = exec_src(
+        "def f() { return 0; } def g() { return 1; }"
+        "var a = [[10, 11], [20, 21]];"
+        "a[f()][g()] = 99;"
+        "a[0][0] * 1000 + a[0][1];");
+    EXPECT_EQ(r1.to<int_64>(), 10099);
+
+    auto r2 = exec_src(
+        "var i = 0; var j = 1; var a = [[10, 11, 12, 13]];"
+        "a[i + 0][j + 1] = 99;"
+        "a[0][1] * 1000 + a[0][2];");
+    EXPECT_EQ(r2.to<int_64>(), 11099);
+
+    auto r3 = exec_src(
+        "def f() { return 0; } def g() { return \"k\"; }"
+        "var a = [map{\"k\": 1}];"
+        "a[f()][g()] = 99;"
+        "a[0][\"k\"];");
+    EXPECT_EQ(r3.to<int_64>(), 99);
+}
+
+TEST(gt_ascript_walk, SliceStore_NoIcAba) {
+    auto r1 = exec_src(
+        "var a = 0; var b = 2; var v = [1, 2, 3];"
+        "v[a + 0, b + 0] = [8, 9];"
+        "v[0] * 100 + v[1] * 10 + v[2];");
+    EXPECT_EQ(r1.to<int_64>(), 893);
+
+    auto r2 = exec_src(
+        "var a = 0; var s = 1; var v = [1, 2, 3, 4];"
+        "v[a + 0, 3, s + 0] = [8, 9, 7];"
+        "v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3];");
+    EXPECT_EQ(r2.to<int_64>(), 8974);
+}
+
+TEST(gt_ascript_walk, ActAnchor_EvalAndTopBlocks) {
+    auto r1 = exec_src(
+        "def outer() {"
+        "  var x = 10;"
+        "  def inner() {"
+        "    var x = 20;"
+        "    return eval(\"def f() { var x = 30; return ^^x; } f();\");"
+        "  }"
+        "  return inner();"
+        "}"
+        "outer();");
+    EXPECT_EQ(r1.to<int_64>(), 10);
+
+    auto [e1, v1] = exec_src_catch("var x = 10; eval(\"def f() { var x = 20; return ^x; } f();\");");
+    EXPECT_EQ(e1, error_type::NavError);
+
+    auto [e2, v2] = exec_src_catch("{ var x = 20; def f() { var x = 30; return ^x; } f(); }");
+    EXPECT_EQ(e2, error_type::NavError);
+}
+
+TEST(gt_ascript_walk, CastArity_NoExtraEval) {
+    auto r1 = exec_src(
+        "var a = 0; def f() { a = 1; return \"hi\"; }"
+        "var err = \"\";"
+        "try { bytes(f(), \"utf8\", \"extra\"); } catch (e) { err = e.what; }"
+        "err + \":\" + string(a);");
+    EXPECT_EQ(r1.to<std::string>(), "ArgError:0");
+
+    auto r2 = exec_src(
+        "var a = 0; def bump() { a = 1; return \"z\"; }"
+        "var err = \"\";"
+        "try { env(\"a\", bump()); } catch (e) { err = e.what; }"
+        "err + \":\" + string(a);");
+    EXPECT_EQ(r2.to<std::string>(), "ArgError:0");
+
+    auto r3 = exec_src(
+        "var a = 0; def bump() { a = 1; return 3; }"
+        "var err = \"\";"
+        "try { string(1, 16, bump()); } catch (e) { err = e.what; }"
+        "err + \":\" + string(a);");
+    EXPECT_EQ(r3.to<std::string>(), "ArgError:0");
+}
+
+TEST(gt_ascript_walk, Reflection_RejectNestedIndirect) {
+    auto [e1, v1] = exec_src_catch("var x = \"y\"; var y = 42; @(\"@x\");");
+    EXPECT_EQ(e1, error_type::NameError);
+
+    auto [e2, v2] = exec_src_catch("var x = \"y\"; var y = 42; @(\"@x\") = 99;");
+    EXPECT_EQ(e2, error_type::NameError);
+
+    auto [e3, v3] = exec_src_catch("var x = \"m.k\"; var m = map{\"k\": 1}; remove @(\"@x\");");
+    EXPECT_EQ(e3, error_type::NameError);
+}
+
+TEST(gt_ascript_walk, Switch_NullNumericAndContainer) {
+    auto r1 = exec_src(
+        "var x = null; var out = 0;"
+        "switch (x) { case null: out = 1; default: out = 2; }"
+        "out;");
+    EXPECT_EQ(r1.to<int_64>(), 1);
+
+    auto r2 = exec_src(
+        "var out = 0;"
+        "switch (1) { case 1.0: out = 1; default: out = 2; }"
+        "out;");
+    EXPECT_EQ(r2.to<int_64>(), 1);
+
+    auto r3 = exec_src(
+        "var out = 0;"
+        "switch ([1, 2]) { case [1, 2]: out = 1; default: out = 2; }"
+        "out;");
+    EXPECT_EQ(r3.to<int_64>(), 1);
+}
+
+TEST(gt_ascript_walk, Remove_NestedIndexContainer) {
+    auto r1 = exec_src(
+        "var a = [[1, 2], [3, 4]];"
+        "var ok = remove a[0][1];"
+        "ok ? a[0][null] * 10 + a[0][0] : -1;");
+    EXPECT_EQ(r1.to<int_64>(), 11);
+
+    auto r2 = exec_src(
+        "var m = map{\"a\": [10, 20]};"
+        "var ok = remove m[\"a\"][0];"
+        "ok ? m[\"a\"][0] : -1;");
+    EXPECT_EQ(r2.to<int_64>(), 20);
+
+    auto [e1, v1] = exec_src_catch("def f() { return [1, 2]; } remove f()[0];");
+    EXPECT_EQ(e1, error_type::TypeError);
 }

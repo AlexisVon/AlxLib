@@ -358,3 +358,19 @@ Version ALXLIB 1.6.1 → 1.7.0.
 - **Migration notes**: pure patch release — the SONAME **stays `.so.1.7`**, no public vtable or struct layout changed, and link modules need no rebuild. No opcode or AST change, so **vtype is untouched** and `.axp` products need no recompilation. Standard `script_bench` weighted GEOMEAN improves from 170–173 (`1.7.0`) to ~79 (`1.7.1`, >2.1× faster).
 
 Version ALXLIB 1.7.0 → 1.7.1.
+
+**Migration log (2026-12-06, version 2.0.0: register bytecode VM, `delete` → `remove`, `opt_enable`, and `arpc` fix)**:
+
+- **Register bytecode VM (`alxscpt`)**: the tree-walking interpreter (`ascript_walk`) is replaced by a 64-bit fixed-width register bytecode VM (`ascript_bc`, `ascript_emit`, `ascript_opt`, `ascript_vm`, `ascript_rt_host`, `ascript_rt_ops`). Every `def` runs on single-track static register frames backed by a 4 KiB paged register stack (`vm_reg_stack`), with lexical upvals (`BC_GET/SET/ASS/INC_UPVAL`), 1024-slot inline caches (`vm_ic`, keyed by monotonic `bc_proto::uid` to eliminate pointer-reuse ABA), and a bytecode optimisation layer (`ascript_opt`: jump threading, DCE, peephole/constant folding, `BC_ADDI`/`BC_JMP_CMP`/`BC_JMP_CMPI` fusion).
+- **Breaking script change — `delete` → `remove` and stack-scope lifetimes**:
+  - The `delete` keyword is removed from the lexer and replaced by `remove`.
+  - Variables, `def` functions, and `import`/`link` aliases follow stack-scope lifetimes and cannot be removed: `remove x`, `remove func`, `remove alias`, `remove ^x`, and `remove @("x")` all raise `TypeError` (`remove target must be a container element or link area`).
+  - `remove` applies only to container elements (`map`/`vec`/`lst`, including nested index targets `remove a[0][1]`) and `link` area instances/namespaces (`remove lib.inst`, `remove lib.area`). Use block scoping (`{ ... }`) to bound local lifetimes or overwrite a variable (`x = null`) to release its value early.
+  - Non-root `import` and `link` declarations inside blocks, functions, and `eval` are now allowed and released deterministically on block exit.
+- **Dot member names & `$` registration**: dot member names and `$name` are restricted to identifiers (use bracket indexing `obj["key"]` for reserved-word keys, e.g. `lib.ex["remove"](x)`). `set_extend`/`set_define` reject non-identifier or reserved-word names.
+- **Engine API (`ascript.h`)**: `engine_config` adds `bool opt_enable = true` (immediately after `debug_enable`) and `engine` adds `virtual void set_opt_enable(bool _on) = 0` (immediately after `set_debug_enable`) to toggle the `ascript_opt` pass for subsequent compiles.
+- **`.axp` compiled product format**: compiled products store the `"bc"` bytecode payload (with `"ast"` stored alongside when `debug_enable` is `true`); `engine::unpack()` outputs `"bc"` disassembly text. Existing `.axp` products should be recompiled under 2.0.0 (old AST-only `.axp` files still auto-emit at load).
+- **RPC parameter unpacking (`include/alxcomm/arpc.h`)**: `service_pack::create` and `create_noerr` switch from evaluation-order-dependent `index++`/`index--` to `std::index_sequence_for<Args...>`, fixing reversed multi-argument unpacking under `clang-cl` and eliminating the MSVC 14.52 LTCG ICE.
+- **Migration notes**: SONAME moves `.so.1.7` → `.so.2.0` (`engine_config` layout and `engine` vtable changed); rebuild all hosts and link modules, migrate external scripts from `delete` to `remove`, and recompile `.axp` products. Standard `script_bench` (weights v3) weighted GEOMEAN improves from 74 (`1.7.1`) to **35** (`2.0.0`, >2.1× faster; >4.8× vs `1.7.0`); Windows 14600KF median GEOMEAN: MSVC **71**, clang-cl **41**.
+
+Version ALXLIB 1.7.1 → 2.0.0.

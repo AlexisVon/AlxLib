@@ -10,6 +10,7 @@
 
 #include "ajson.h"
 #include "astream.h"
+#include "autility.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -126,8 +127,16 @@ json_array alx::json_array::from_varlst(varlst&& _vlst) {
     return result;
 }
 
-#define CONVER(TYPE, _DF, _OK) \
-    ((nullptr == _OK ? is<TYPE>() : (*_OK = is<TYPE>())) ? to<TYPE>(_DF) : _DF)
+namespace {
+    template <typename T>
+    inline bool json_is(const alx::json_value& _value, bool* _ok) {
+        const bool ok = _value.is<T>();
+        alx::safe_set(_ok, ok);
+        return ok;
+    }
+} // namespace
+
+#define CONVER(TYPE, _DF, _OK) (json_is<TYPE>(*this, _OK) ? to<TYPE>(_DF) : _DF)
 
 long long& alx::json_value::to_intg(long long& _def, bool* _ok) { return CONVER(long long, _def, _ok); }
 bool& alx::json_value::to_bool(bool& _def, bool* _ok) { return CONVER(bool, _def, _ok); }
@@ -420,7 +429,6 @@ namespace alx {
                 template <typename NODE, typename _SINK> inline static bool array_incompact(NODE&& _array, int _level, _SINK& _out);
 
             private:
-
                 inline static const std::string& text_of(const json_value& _value) { return _value.to_string(); }
                 inline static std::string& text_of(json_value& _value) { return _value.as<std::string>(); }
                 inline static const json_object& object_of(const json_value& _value) { return _value.to<json_object>(); }
@@ -645,7 +653,7 @@ bool alx::json_doc::to_string(json_value&& _json, ostream& _out, bool _compact) 
 json_object alx::json_doc::from_json(const char* _data, size_t _size, bool* _ok) {
     json_object result;
     bool ok = syn_json(_data, _size, result);
-    if (_ok) *_ok = ok;
+    safe_set(_ok, ok);
     // A failed parse can leave the entries it already inserted; the promised return is an empty tree
     return ok ? result : (result.clear(), result);
 }
@@ -653,7 +661,7 @@ json_object alx::json_doc::from_json(const char* _data, size_t _size, bool* _ok)
 json_value alx::json_doc::from_value(const char* _data, size_t _size, bool* _ok) {
     json_value result;
     bool ok = syn_json_value(_data, _size, result);
-    if (_ok) *_ok = ok;
+    safe_set(_ok, ok);
     return ok ? result : json_value();
 }
 
@@ -910,7 +918,10 @@ inline json_value alx::json_doc::lex_json_number(const char* _data, size_t _size
                 long long val = strtoll(num_str.c_str(), &end, 10);
                 if (errno != ERANGE) return val;
                 double real{0};
-                if (!parse_json_real(num_str, real)) { _next = uint_64_npos; return json_value(); }
+                if (!parse_json_real(num_str, real)) {
+                    _next = uint_64_npos;
+                    return json_value();
+                }
                 return real;
             }
             case FRACT:

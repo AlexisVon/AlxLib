@@ -1,0 +1,13 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Distinct parse-failure shapes in one input: the parser must recover statement by statement
+// (the empty-node sentinel must not reach the AST passes). The unterminated string is last.
+var ok = 1;
+var =
+def f( { return 1; }
+if (true { ok = 2; }
+}
+var q = 1 + ;
+@;
+var s = "unterminated

@@ -520,7 +520,7 @@ namespace alx {
 using namespace alx::ser;
 
 bool alx::varsolid::to_bytes(const varmap& _vmap, bytes& _buff, variant** _err_obj) {
-#define RETURN_FALSE() return nullptr == _err_obj ? false : (*_err_obj = it.second, false)
+#define RETURN_FALSE() return safe_set(_err_obj, it.second), false
 
     BIT64 dsize{0}, tsize;
     for (const auto& it : _vmap) {
@@ -549,7 +549,7 @@ bool alx::varsolid::to_bytes(const varmap& _vmap, bytes& _buff, variant** _err_o
 }
 
 bool alx::varsolid::to_bytes(const varmap& _vmap, ostream& _ostm, variant** _err_obj) {
-#define RETURN_FALSE() return nullptr == _err_obj ? false : (*_err_obj = it.second, false)
+#define RETURN_FALSE() return safe_set(_err_obj, it.second), false
 
     BIT64 dsize{0}, tsize;
     const uint_64 bsize{_ostm.total()};

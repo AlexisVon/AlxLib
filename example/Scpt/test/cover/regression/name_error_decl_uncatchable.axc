@@ -13,7 +13,6 @@ try {
     caught = true;
     etype = e.what;
 }
-delete f;
 
 if (!caught) {
     throw "NOTE-11: f=2 (assign to def) should throw catchable NameError";

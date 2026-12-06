@@ -20,5 +20,3 @@ def demo_trap(a) {
     return b;
 }
 demo_trap(21);
-
-delete bs;

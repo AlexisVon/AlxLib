@@ -30,7 +30,7 @@ namespace alx {
             {"as", T_AS},
             {"try", T_TRY},
             {"catch", T_CATCH},
-            {"delete", T_DELETE},
+            {"remove", T_REMOVE},
             {"throw", T_THROW},
             {"switch", T_SWITCH},
             {"case", T_CASE},

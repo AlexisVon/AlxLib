@@ -185,17 +185,17 @@ decoder_base* decoder_base::create(istream* _istm, const std::string& _pswd, uin
 
     if (nullptr == impl) {
         delete _istm;
-        if (nullptr != _err) *_err = code;
+        safe_set(_err, code);
         return nullptr;
     }
 
     code = impl->open();
     if (decoder::success != code) {
         delete impl;
-        if (nullptr != _err) *_err = code;
+        safe_set(_err, code);
         return nullptr;
     }
-    if (nullptr != _err) *_err = decoder::success;
+    safe_set(_err, decoder::success);
     return impl;
 }
 

@@ -1,0 +1,30 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// The fwrap by-reference contract on a clean function's bare local: the 1-argument fast path,
+// the 9-argument spill path, and a spread call. A native write must land in the local slot.
+def one() {
+    var a = 1;
+    $fz_mut(a);
+    return a;
+}
+def nine() {
+    var a = 1;
+    var b = 2;
+    var c = 3;
+    var d = 4;
+    var e = 5;
+    var f = 6;
+    var g = 7;
+    var h = 8;
+    var i = 9;
+    $fz_mut(a, b, c, d, e, f, g, h, i);
+    return a + i;
+}
+def spread() {
+    var a = 1;
+    var xs = [2, 3, 4, 5, 6, 7, 8, 9];
+    $fz_mut(a, xs[]);
+    return a;
+}
+[one(), nine(), spread()];

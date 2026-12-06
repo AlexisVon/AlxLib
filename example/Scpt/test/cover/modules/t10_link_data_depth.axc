@@ -62,15 +62,15 @@ ts.set("m", map{"a": "XY", "inner": vec[7, 8, 9]});
     assert_eq(k, "TypeError", "10.9 nested element read → TypeError");
 }
 {
-    var k = ""; try { delete ts.m.a; } catch (e) { k = string(e.what); }
+    var k = ""; try { remove ts.m.a; } catch (e) { k = string(e.what); }
     assert_eq(k, "TypeError", "10.10 nested delete → TypeError");
 }
 {
-    var k = ""; try { delete ts.m.inner[0]; } catch (e) { k = string(e.what); }
+    var k = ""; try { remove ts.m.inner[0]; } catch (e) { k = string(e.what); }
     assert_eq(k, "TypeError", "10.10b nested element delete → TypeError");
 }
 {
-    var k = ""; try { delete @("ts.m.inner[1]"); } catch (e) { k = string(e.what); }
+    var k = ""; try { remove @("ts.m.inner[1]"); } catch (e) { k = string(e.what); }
     assert_eq(k, "TypeError", "10.10c @() nested element delete → TypeError");
 }
 
@@ -128,7 +128,7 @@ ts.set("v4", vec[1, 2, 3, 4]);
     assert_eq(k, "TypeError", "10.28 link slice compound → TypeError");
 }
 {
-    var k = ""; try { delete ts.v4[1, 3]; } catch (e) { k = string(e.what); }
+    var k = ""; try { remove ts.v4[1, 3]; } catch (e) { k = string(e.what); }
     assert_eq(k, "TypeError", "10.29 link slice delete → TypeError");
 }
 {

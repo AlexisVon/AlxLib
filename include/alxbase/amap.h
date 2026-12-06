@@ -22,14 +22,6 @@
 #include <unordered_map>
 #include <utility>
 
-#if defined(_MSC_VER)
-#    define ALX_AMAP_INL __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#    define ALX_AMAP_INL inline __attribute__((always_inline))
-#else
-#    define ALX_AMAP_INL inline
-#endif
-
 namespace alx {
 
     /*
@@ -295,9 +287,14 @@ namespace alx {
         /// 1 when _key is present, 0 otherwise
         size_type count(const Key& _key) const { return find(_key) == cend() ? 0 : 1; }
         /// The value stored under _key, or the shared default when it is absent; nothing is inserted
-        const Value& value(const Key& _key, const Value& _def = def_value()) const {
-            const_iterator it = find(_key);
-            return it == cend() ? _def : it->second;
+        const Value& value(const Key& _key) const {
+            const Value* v = peek(_key);
+            return v ? *v : def_value();
+        }
+        /// The value stored under _key, or _def when it is absent; nothing is inserted
+        const Value& value(const Key& _key, const Value& _def) const {
+            const Value* v = peek(_key);
+            return v ? *v : _def;
         }
         /// The shared default value() answers, so a reference kept from an absent key stays valid
         static const Value& def_value() {
@@ -305,13 +302,13 @@ namespace alx {
             return s_val;
         }
         /// The value stored under _key, or nullptr when it is absent
-        ALX_AMAP_INL const Value* peek(const Key& _key) const {
+        ALX_FCINL const Value* peek(const Key& _key) const {
             uint_16 idx = 0;
             const node* c = locate_node<const node>(m_root, _key, idx);
             return c ? &c->e[idx].second : nullptr;
         }
         /// The value stored under _key, or nullptr when it is absent
-        ALX_AMAP_INL Value* peek(const Key& _key) {
+        ALX_FCINL Value* peek(const Key& _key) {
             uint_16 idx = 0;
             node* c = locate_node<node>(m_root, _key, idx);
             return c ? &c->e[idx].second : nullptr;
@@ -330,14 +327,14 @@ namespace alx {
         iterator insert(const Key& _key, Value&& _val) {
             return insert_impl(
                        _key, [&](Value& _slot) { drop_value(_slot); _slot = std::move(_val); detach_value(_val); },
-                       [&](value_type& _slot) { _slot = value_type(_key, std::move(_val)); detach_value(_val); })
+                       [&](value_type& _slot) { _slot.first = _key; _slot.second = std::move(_val); detach_value(_val); })
                 .first;
         }
         /// Insert by moving key and value; the source value is left null
         iterator insert(Key&& _key, Value&& _val) {
             return insert_impl(
                        _key, [&](Value& _slot) { drop_value(_slot); _slot = std::move(_val); detach_value(_val); },
-                       [&](value_type& _slot) { _slot = value_type(std::move(_key), std::move(_val)); detach_value(_val); })
+                       [&](value_type& _slot) { _slot.first = std::move(_key); _slot.second = std::move(_val); detach_value(_val); })
                 .first;
         }
         /// Insert a copy of an entry; an owning map clones the pointee
@@ -370,20 +367,26 @@ namespace alx {
         std::pair<iterator, bool> try_emplace(const Key& _key, Args&&... _args) {
             return insert_impl(
                 _key, [](Value&) {},
-                [&](value_type& _slot) { _slot = value_type(_key, Value(std::forward<Args>(_args)...)); });
+                [&](value_type& _slot) {
+                    Value val(std::forward<Args>(_args)...);
+                    _slot.first = _key;
+                    _slot.second = std::move(val);
+                });
         }
         /// As try_emplace(), moving the key on the insert path only
         template <typename... Args>
         std::pair<iterator, bool> try_emplace(Key&& _key, Args&&... _args) {
             return insert_impl(
                 _key, [](Value&) {},
-                [&](value_type& _slot) { _slot = value_type(std::move(_key), Value(std::forward<Args>(_args)...)); });
+                [&](value_type& _slot) {
+                    Value val(std::forward<Args>(_args)...);
+                    _slot.first = std::move(_key);
+                    _slot.second = std::move(val);
+                });
         }
         /// The value stored under _key, default-constructing and inserting one when absent
         Value& operator[](const Key& _key) {
-            iterator it = find(_key);
-            if (it == end()) it = insert(_key, Value());
-            return it->second;
+            return try_emplace(_key).first->second;
         }
 
     public:
@@ -414,7 +417,7 @@ namespace alx {
         Value take(const Key& _key) {
             iterator it = find(_key);
             if (it == end()) return Value();
-            Value out = it->second;
+            Value out = std::move(it->second);
             detach_value(it->second);
             erase_at(it.m_node, it.m_idx);
             return out;
@@ -444,7 +447,7 @@ namespace alx {
         /// First position in _n whose key is not less than _key; the shared step of find() and insert()
         /// The node and index holding _key, or nullptr when it is absent
         template <typename Node>
-        ALX_AMAP_INL static Node* locate_node(Node* _root, const Key& _key, uint_16& _idx) {
+        ALX_FCINL static Node* locate_node(Node* _root, const Key& _key, uint_16& _idx) {
             Node* c = _root;
             while (c) {
                 const uint_16 i = node_lower_bound(c, _key);
@@ -458,11 +461,11 @@ namespace alx {
             return nullptr;
         }
 
-        static uint_16 node_lower_bound(const node* _n, const Key& _key) {
+        ALX_FCINL static uint_16 node_lower_bound(const node* _n, const Key& _key) {
             uint_16 i = 0;
             uint_16 j = _n->n;
             while (i < j) {
-                const uint_16 mid = (uint_16) ((i + j) / 2);
+                const uint_16 mid = (uint_16) ((i + j) >> 1);
                 if (_n->e[mid].first < _key) i = (uint_16) (mid + 1);
                 else j = mid;
             }
@@ -1188,16 +1191,22 @@ namespace alx {
                 if ((f0 & SLOT_USED) && (f0 & SLOT_FRAG) == frag(h)) return false;
                 if (!(f0 & SLOT_DEMOTED)) return true;
                 const size_t i1 = m_b.mod1((uint_32) (h >> 32));
-                return !((m_f1[i1] & SLOT_USED) || m_chain[i1]);
+                const uint_8 f1 = m_f1[i1];
+                return !(((f1 & SLOT_USED) && (f1 & SLOT_FRAG) == frag(h)) || m_chain[i1]);
             }
             }
         }
         /// 1 when _key is present, 0 otherwise
         size_type count(const Key& _key) const { return find(_key) == cend() ? 0 : 1; }
         /// The value stored under _key, or the shared default when it is absent; nothing is inserted
-        const Value& value(const Key& _key, const Value& _def = def_value()) const {
-            const_iterator it = find(_key);
-            return it == cend() ? _def : it->second;
+        const Value& value(const Key& _key) const {
+            const Value* v = peek(_key);
+            return v ? *v : def_value();
+        }
+        /// The value stored under _key, or _def when it is absent; nothing is inserted
+        const Value& value(const Key& _key, const Value& _def) const {
+            const Value* v = peek(_key);
+            return v ? *v : _def;
         }
         /// The shared default value() answers, so a reference kept from an absent key stays valid
         static const Value& def_value() {
@@ -1206,7 +1215,7 @@ namespace alx {
         }
 
         /// The value stored under _key, or nullptr when it is absent
-        ALX_AMAP_INL const Value* peek(const Key& _key) const {
+        ALX_FCINL const Value* peek(const Key& _key) const {
             uint_8 zone = ZONE_END;
             size_t idx = 0;
             block* blk = nullptr;
@@ -1215,7 +1224,7 @@ namespace alx {
             return &entry_at(zone, idx, blk, bidx).second;
         }
         /// The value stored under _key, or nullptr when it is absent
-        ALX_AMAP_INL Value* peek(const Key& _key) {
+        ALX_FCINL Value* peek(const Key& _key) {
             uint_8 zone = ZONE_END;
             size_t idx = 0;
             block* blk = nullptr;
@@ -1237,14 +1246,14 @@ namespace alx {
         iterator insert(const Key& _key, Value&& _val) {
             return insert_impl(
                        _key, [&](Value& _slot) { drop_value(_slot); _slot = std::move(_val); detach_value(_val); },
-                       [&](value_type& _slot) { _slot = value_type(_key, std::move(_val)); detach_value(_val); })
+                       [&](value_type& _slot) { _slot.first = _key; _slot.second = std::move(_val); detach_value(_val); })
                 .first;
         }
         /// Insert by moving key and value; the source value is left null
         iterator insert(Key&& _key, Value&& _val) {
             return insert_impl(
                        _key, [&](Value& _slot) { drop_value(_slot); _slot = std::move(_val); detach_value(_val); },
-                       [&](value_type& _slot) { _slot = value_type(std::move(_key), std::move(_val)); detach_value(_val); })
+                       [&](value_type& _slot) { _slot.first = std::move(_key); _slot.second = std::move(_val); detach_value(_val); })
                 .first;
         }
         /// Insert a copy of an entry; an owning map clones the pointee
@@ -1277,20 +1286,26 @@ namespace alx {
         std::pair<iterator, bool> try_emplace(const Key& _key, Args&&... _args) {
             return insert_impl(
                 _key, [](Value&) {},
-                [&](value_type& _slot) { _slot = value_type(_key, Value(std::forward<Args>(_args)...)); });
+                [&](value_type& _slot) {
+                    Value val(std::forward<Args>(_args)...);
+                    _slot.first = _key;
+                    _slot.second = std::move(val);
+                });
         }
         /// As try_emplace(), moving the key on the insert path only
         template <typename... Args>
         std::pair<iterator, bool> try_emplace(Key&& _key, Args&&... _args) {
             return insert_impl(
                 _key, [](Value&) {},
-                [&](value_type& _slot) { _slot = value_type(std::move(_key), Value(std::forward<Args>(_args)...)); });
+                [&](value_type& _slot) {
+                    Value val(std::forward<Args>(_args)...);
+                    _slot.first = std::move(_key);
+                    _slot.second = std::move(val);
+                });
         }
         /// The value stored under _key, default-constructing and inserting one when absent
         Value& operator[](const Key& _key) {
-            iterator it = find(_key);
-            if (it == end()) it = insert(_key, Value());
-            return it->second;
+            return try_emplace(_key).first->second;
         }
 
     public:
@@ -1365,7 +1380,7 @@ namespace alx {
         static uint_8 frag(uint_64 _h) { return (uint_8) ((_h >> 58) << 2); }
 
         /// The entry at a position, shared by the iterators and peek
-        ALX_AMAP_INL value_type& entry_at(uint_8 _zone, size_t _idx, block* _blk, uint_16 _bidx) const {
+        ALX_FCINL value_type& entry_at(uint_8 _zone, size_t _idx, block* _blk, uint_16 _bidx) const {
             if (ZONE_CHAIN == _zone) return _blk->e[_bidx];
             if (ZONE_LINE == _zone) return m_line[_idx];
             if (ZONE_BUCKET == _zone) return m_l0[_idx];
@@ -1373,7 +1388,7 @@ namespace alx {
         }
 
         /// Position of _key; false when absent. The demoted bit alone decides whether L1 and chains are reached
-        ALX_AMAP_INL bool locate(const Key& _key, uint_8& _zone, size_t& _idx, block*& _blk, uint_16& _bidx) const {
+        ALX_FCINL bool locate(const Key& _key, uint_8& _zone, size_t& _idx, block*& _blk, uint_16& _bidx) const {
             switch (mode()) {
             case MODE_LAZY:
                 return false;
@@ -1420,7 +1435,8 @@ namespace alx {
             }
             if (!(f0 & SLOT_DEMOTED)) return false;
             const size_t i1 = m_b.mod1((uint_32) (h >> 32));
-            if ((m_f1[i1] & SLOT_USED) && m_l1[i1].first == _key) {
+            const uint_8 f1 = m_f1[i1];
+            if ((f1 & SLOT_USED) && (f1 & SLOT_FRAG) == frag(h) && m_l1[i1].first == _key) {
                 _zone = ZONE_L1;
                 _idx = i1;
                 _blk = nullptr;
@@ -1653,7 +1669,8 @@ namespace alx {
                 size_t i1 = 0;
                 if (demoted) {
                     i1 = m_b.mod1(hi);
-                    if ((m_f1[i1] & SLOT_USED) && m_l1[i1].first == _key) {
+                    const uint_8 f1 = m_f1[i1];
+                    if ((f1 & SLOT_USED) && (f1 & SLOT_FRAG) == frag_h && m_l1[i1].first == _key) {
                         _assign(m_l1[i1].second);
                         return {iterator(this, ZONE_L1, i1, nullptr, 0), false};
                     }
@@ -1685,7 +1702,7 @@ namespace alx {
                 if (!demoted) i1 = m_b.mod1(hi);
                 if (!(m_f1[i1] & SLOT_USED)) {
                     _place(m_l1[i1]);
-                    m_f1[i1] |= SLOT_USED;
+                    m_f1[i1] = (uint_8) (SLOT_USED | frag_h);
                     m_f0[i0] |= SLOT_DEMOTED;
                     ++m_size;
                     return {iterator(this, ZONE_L1, i1, nullptr, 0), true};
@@ -1843,7 +1860,7 @@ namespace alx {
             const size_t i1 = m_b.mod1((uint_32) (h >> 32));
             if (!(m_f1[i1] & SLOT_USED)) {
                 m_l1[i1] = std::move(_v);
-                m_f1[i1] |= SLOT_USED;
+                m_f1[i1] = (uint_8) (SLOT_USED | frag(h));
                 ++m_size;
                 return true;
             }
@@ -2045,7 +2062,7 @@ namespace alx {
             for (size_t i = 0; i < m_q; ++i) {
                 if (_v.m_f1[i] & SLOT_USED) {
                     copy_entry(m_l1[i], _v.m_l1[i]);
-                    m_f1[i] = SLOT_USED;
+                    m_f1[i] = _v.m_f1[i];
                     ++m_size;
                 }
                 if (!_v.m_chain[i]) continue;
@@ -2383,6 +2400,14 @@ namespace alx {
         bool empty() const noexcept { return 0 == m_size; }
         /// Drop every entry and release the table
         void clear() { destroy(); }
+        /// Drop every entry while keeping the allocated slot array for reuse
+        void clear_keep() {
+            if (!m_cap || (0 == m_size && 0 == m_tomb)) return;
+            drop_all(std::integral_constant<bool, IsOwnPtr>());
+            std::memset(m_tag, 0, m_cap);
+            m_size = 0;
+            m_tomb = 0;
+        }
         /// Exchange the contents with _v
         void swap(map_read& _v) noexcept {
             std::swap(m_tag, _v.m_tag);
@@ -2428,7 +2453,12 @@ namespace alx {
         /// 1 when _key is present, 0 otherwise
         size_type count(const Key& _key) const { return nullptr != peek(_key) ? 1 : 0; }
         /// The value stored under _key, or the shared default when it is absent; nothing is inserted
-        const Value& value(const Key& _key, const Value& _def = def_value()) const {
+        const Value& value(const Key& _key) const {
+            const Value* v = peek(_key);
+            return v ? *v : def_value();
+        }
+        /// The value stored under _key, or _def when it is absent; nothing is inserted
+        const Value& value(const Key& _key, const Value& _def) const {
             const Value* v = peek(_key);
             return v ? *v : _def;
         }
@@ -2438,12 +2468,12 @@ namespace alx {
             return s_val;
         }
         /// The value stored under _key, or nullptr when it is absent
-        ALX_AMAP_INL const Value* peek(const Key& _key) const {
+        ALX_FCINL const Value* peek(const Key& _key) const {
             size_t idx = 0;
             return locate(_key, idx) ? &m_slot[idx].second : nullptr;
         }
         /// The value stored under _key, or nullptr when it is absent
-        ALX_AMAP_INL Value* peek(const Key& _key) {
+        ALX_FCINL Value* peek(const Key& _key) {
             size_t idx = 0;
             return locate(_key, idx) ? &m_slot[idx].second : nullptr;
         }
@@ -2461,14 +2491,14 @@ namespace alx {
         iterator insert(const Key& _key, Value&& _val) {
             return insert_impl(
                        _key, [&](Value& _slot) { drop_value(_slot); _slot = std::move(_val); detach_value(_val); },
-                       [&](value_type& _slot) { _slot = value_type(_key, std::move(_val)); detach_value(_val); })
+                       [&](value_type& _slot) { _slot.first = _key; _slot.second = std::move(_val); detach_value(_val); })
                 .first;
         }
         /// Insert by moving key and value; the source value is left null
         iterator insert(Key&& _key, Value&& _val) {
             return insert_impl(
                        _key, [&](Value& _slot) { drop_value(_slot); _slot = std::move(_val); detach_value(_val); },
-                       [&](value_type& _slot) { _slot = value_type(std::move(_key), std::move(_val)); detach_value(_val); })
+                       [&](value_type& _slot) { _slot.first = std::move(_key); _slot.second = std::move(_val); detach_value(_val); })
                 .first;
         }
         /// Insert a copy of an entry; an owning map clones the pointee
@@ -2501,20 +2531,26 @@ namespace alx {
         std::pair<iterator, bool> try_emplace(const Key& _key, Args&&... _args) {
             return insert_impl(
                 _key, [](Value&) {},
-                [&](value_type& _slot) { _slot = value_type(_key, Value(std::forward<Args>(_args)...)); });
+                [&](value_type& _slot) {
+                    Value val(std::forward<Args>(_args)...);
+                    _slot.first = _key;
+                    _slot.second = std::move(val);
+                });
         }
         /// As try_emplace(), moving the key on the insert path only
         template <typename... Args>
         std::pair<iterator, bool> try_emplace(Key&& _key, Args&&... _args) {
             return insert_impl(
                 _key, [](Value&) {},
-                [&](value_type& _slot) { _slot = value_type(std::move(_key), Value(std::forward<Args>(_args)...)); });
+                [&](value_type& _slot) {
+                    Value val(std::forward<Args>(_args)...);
+                    _slot.first = std::move(_key);
+                    _slot.second = std::move(val);
+                });
         }
         /// The value stored under _key, default-constructing and inserting one when absent
         Value& operator[](const Key& _key) {
-            iterator it = find(_key);
-            if (it == end()) it = insert(_key, Value());
-            return it->second;
+            return try_emplace(_key).first->second;
         }
 
     public:
@@ -2571,7 +2607,7 @@ namespace alx {
         static uint_8 tag_of(uint_64 _h) { return (uint_8) ((_h >> 57) + 1); }
 
         /// Position of _key; false when absent. Every probe step touches one tag byte only
-        ALX_AMAP_INL bool locate(const Key& _key, size_t& _idx) const {
+        ALX_FCINL bool locate(const Key& _key, size_t& _idx) const {
             if (!m_cap) return false;
             const uint_64 h = key_hash(_key);
             const uint_8 t = tag_of(h);
@@ -2731,11 +2767,17 @@ namespace alx {
             }
         }
 
-        /// Release every entry and the table
-        void destroy() {
+        /// Release every live owned pointee without freeing the table arrays
+        void drop_all(std::false_type) {}
+        void drop_all(std::true_type) {
             for (size_t i = 0; i < m_cap; ++i) {
                 if (live(m_tag[i])) drop_value(m_slot[i].second);
             }
+        }
+
+        /// Release every entry and the table
+        void destroy() {
+            drop_all(std::integral_constant<bool, IsOwnPtr>());
             delete[] m_tag;
             delete[] m_slot;
             reset();
@@ -2867,8 +2909,13 @@ namespace alx {
             const_iterator it = base_type::find(_key);
             return it == base_type::cend() ? nullptr : &it->second;
         }
+        /// The stored value of _key, or the shared default when it is absent; nothing is inserted
+        const Value& value(const Key& _key) const {
+            const Value* v = peek(_key);
+            return v ? *v : def_value();
+        }
         /// The stored value of _key, or _def when it is absent; nothing is inserted
-        const Value& value(const Key& _key, const Value& _def = def_value()) const {
+        const Value& value(const Key& _key, const Value& _def) const {
             const Value* v = peek(_key);
             return v ? *v : _def;
         }
@@ -3113,8 +3160,13 @@ namespace alx {
             const_iterator it = base_type::find(_key);
             return it == base_type::cend() ? nullptr : &it->second;
         }
+        /// The stored value of _key, or the shared default when it is absent; nothing is inserted
+        const Value& value(const Key& _key) const {
+            const Value* v = peek(_key);
+            return v ? *v : def_value();
+        }
         /// The stored value of _key, or _def when it is absent; nothing is inserted
-        const Value& value(const Key& _key, const Value& _def = def_value()) const {
+        const Value& value(const Key& _key, const Value& _def) const {
             const Value* v = peek(_key);
             return v ? *v : _def;
         }
@@ -3261,7 +3313,5 @@ namespace alx {
         }
     };
 }
-
-#undef ALX_AMAP_INL
 
 #endif

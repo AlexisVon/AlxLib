@@ -28,7 +28,7 @@ Unit tests: `cd gtest && ./test.sh`
 | 6. Exceptions | `cover/exceptions/` 31 files | — |
 | 7. Functions | `cover/functions/` 11 files | — |
 | 8. Reflection @ | `cover/reflection/` 10 files | `t09_excall.axc`: @("$xxx")() — the extension-function reflection fast path, plus the static definitions $PI/$vtype/$etype folding and reflecting; `t10_eval.axc`: eval string function (last value / return / params becoming named frame variables / definition-chain capture / nested eval recursive reflection / error catching / TCO inside) |
-| 9. Variables and scope | `cover/scope/` 36 files | `09a_definition_chain.axc`: name lookup follows the definition chain — a callee cannot read/write the caller's activation, a sibling block's shadow does not leak, and lexical capture / multi-level capture / `@()` / delete-on-own-frame / eval call-site scope still hold; `09b_activation_anchor.axc`: the `^` anchor — reads/writes/compound writes on the declaring activation, `^^`, `@("^x")`, `delete ^x` false vs `delete ^m.a`, cache isolation, and NavError past the top activation |
+| 9. Variables and scope | `cover/scope/` 36 files | `09a_definition_chain.axc`: name lookup follows the definition chain — a callee cannot read/write the caller's activation, a sibling block's shadow does not leak, and lexical capture / multi-level capture / `@()` / stack-scope lifetime / eval call-site scope still hold; `09b_activation_anchor.axc`: the `^` anchor — reads/writes/compound writes on the declaring activation, `^^`, `@("^x")`, `remove ^x` TypeError vs `remove ^m.a`, cache isolation, and NavError past the top activation |
 | 10. Modules and chained access | `cover/modules/` 17 files | `t10_link_data_depth.axc`: the link data shield below the slot (element / nested key / `@()` / nav), with area and function access as the controls; `t11_area_native_write.axc`: an area's registered natives are not writable slots; `t12_nested_parent_nav.axc`: `..`/`....` out of a module imported by an imported module (per-instance parents, a cloned link child); `t13_module_copy.axc`: a copied instance belongs to its holder, keeps its own tree, and outlives the original |
 | 11. Data types, combined | `cover/data/` 11 files | **new directory** |
 | 12. Control flow, combined | `cover/control/` 6 files | **new directory** |
@@ -105,12 +105,12 @@ Same as TESTMAP v1, no significant change. Regression tests live in `cover/regre
 | Functions: def/default arguments/return value/closure/TCO/argument expansion | `cover/control/functions.axc` |
 | Exceptions: try/catch/throw/error types/propagation | `cover/control/exceptions.axc` |
 | Reflection: @var read-write/@(expr)/indirect call/container path | `cover/control/reflection.axc` |
-| Modules: import/link/dot chain/scope/delete | `cover/control/modules.axc` |
+| Modules: import/link/dot chain/scope/remove | `cover/control/modules.axc` |
 | Call semantics: one last-moment read rule (S1/S2)/error ordering (S4)/writable view/IndexError | `cover/control/args_eval.axc` |
 
 ### 10. Modules and chained access
 
-Same as TESTMAP v1. `cover/modules/t8_link_area.axc` covers the link area / delete guard / @ reflection limits; `cover/modules/t10_link_data_depth.axc` covers the data shield below the slot (element / nested key / `@()` / nav), with the area and function paths as the must-not-break controls.
+Same as TESTMAP v1. `cover/modules/t8_link_area.axc` covers the link area / remove guard / @ reflection limits; `cover/modules/t10_link_data_depth.axc` covers the data shield below the slot (element / nested key / `@()` / nav), with the area and function paths as the must-not-break controls.
 
 ### 14. Extension functions ($xxx) **(new)**
 

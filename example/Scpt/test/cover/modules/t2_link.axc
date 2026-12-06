@@ -60,10 +60,18 @@ link "base.so" as b4;
 assert_eq(b4.mt.abs(-10), 10, "2.16 link multi-alias: math2.abs");
 assert_eq(b2.mt.abs(-10), 10, "2.17 link multi-alias: math1.abs (same)");
 
-// ── delete alias -> relink ──
-delete b4;
-link "base.so" as b5;
-assert_eq(b5.mt.abs(-5), 5, "2.18 delete link -> relink");
+// ── scoped link -> relink ──
+def test_relink_b4() {
+    {
+        link "base.so" as b4s;
+        assert_eq(b4s.mt.abs(-10), 10, "2.18a scoped link works");
+    }
+    {
+        link "base.so" as b4s;
+        assert_eq(b4s.mt.abs(-5), 5, "2.18b scoped link -> relink");
+    }
+}
+test_relink_b4();
 
 // ── dict.so read-only functions ──
 var d2 = map{"a": 1, "b": 2};

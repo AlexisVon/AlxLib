@@ -308,13 +308,9 @@ namespace alx {
         }
 
         varvec parser::parse_stmt() {
-            if (check(T_IMPORT) || check(T_LINK)) {
-                error("import/link can only appear at top level");
-                advance();
-                synchronize();
-                return varvec();
-            }
             switch (peek()) {
+            case T_IMPORT: return parse_import_stmt();
+            case T_LINK: return parse_link_stmt();
             case T_VAR: return parse_var_decl();
 
             case T_INT:
@@ -848,14 +844,32 @@ namespace alx {
             std::vector<std::string>* stack = m_embed_stack ? m_embed_stack : &local_stack;
 
             std::string full;
+            auto try_resolve = [&](const std::string& _cand) {
+                file_info f(_cand);
+                if (f.is_exist()) {
+                    full = f.path();
+                    return true;
+                }
+                if (f.suffix().empty()) {
+                    file_info f_axp(_cand + ".axp");
+                    if (f_axp.is_exist()) {
+                        full = f_axp.path();
+                        return true;
+                    }
+                    file_info f_axc(_cand + ".axc");
+                    if (f_axc.is_exist()) {
+                        full = f_axc.path();
+                        return true;
+                    }
+                }
+                return false;
+            };
             if (file_info::is_absolute(_rel)) {
-                file_info fi(_rel);
-                if (fi.is_exist()) full = fi.path();
+                try_resolve(_rel);
             } else if (!m_file_path.empty()) {
                 file_info fi(m_file_path);
                 std::string base = fi.is_dir() ? fi.path() : fi.get_parent().path();
-                file_info fj(base + "/" + _rel);
-                if (fj.is_exist()) full = fj.path();
+                try_resolve(base + "/" + _rel);
             }
             if (full.empty()) {
                 error("Cannot resolve import: " + _rel);
@@ -891,18 +905,49 @@ namespace alx {
             entry["path"] = variant(_rel);
             entry["resolved"] = variant(full);
             if (varsolid::is_valid(bytes_view(content))) {
+                if (file_info(_rel).suffix() == ".axc") {
+                    stack->pop_back();
+                    error("Cannot import compiled payload with .axc suffix: " + _rel);
+                    return _rel;
+                }
                 varmap vm;
                 bool ok = varsolid::to_varmap(bytes_view(content), vm) &&
                           check_embedded_axp(vm, _rel);
-                varmap inner_modules;
-                if (ok) ok = decompress_inner(vm, entry["ast"].as<varvec>(), inner_modules);
-                if (ok) {
-                    m_embed_out->modules[key] = variant(std::move(entry));
-                    for (auto it = inner_modules.cbegin(); it != inner_modules.cend(); ++it)
-                        if (m_embed_out->modules.find(it.key()) == m_embed_out->modules.end())
-                            m_embed_out->modules[it.key()] = it.value();
-                } else if (!entry["ast"].is<varvec>()) {
-                    error("Corrupt compiled module: " + _rel);
+                if (ok && vm.contain("bc")) {
+                    bc_package pkg;
+                    if (decompress_bc_inner(vm, pkg)) {
+                        bytes main_bc;
+                        if (bc_encode(pkg.main_mod, main_bc)) {
+                            entry["bc"] = variant(std::move(main_bc));
+                            m_embed_out->modules[key] = variant(std::move(entry));
+                            for (size_t i = 0; i < pkg.modules.size(); ++i) {
+                                if (m_embed_out->modules.find(pkg.modules[i].key) ==
+                                    m_embed_out->modules.end()) {
+                                    varmap sub_entry;
+                                    sub_entry["path"] = variant(pkg.modules[i].path);
+                                    sub_entry["resolved"] = variant(pkg.modules[i].resolved);
+                                    sub_entry["bc"] = variant(std::move(pkg.modules[i].bc_bytes));
+                                    m_embed_out->modules[pkg.modules[i].key] =
+                                        variant(std::move(sub_entry));
+                                }
+                            }
+                        } else {
+                            error("Corrupt compiled module: " + _rel);
+                        }
+                    } else {
+                        error("Corrupt compiled module: " + _rel);
+                    }
+                } else {
+                    varmap inner_modules;
+                    if (ok) ok = decompress_inner(vm, entry["ast"].as<varvec>(), inner_modules);
+                    if (ok) {
+                        m_embed_out->modules[key] = variant(std::move(entry));
+                        for (auto it = inner_modules.cbegin(); it != inner_modules.cend(); ++it)
+                            if (m_embed_out->modules.find(it.key()) == m_embed_out->modules.end())
+                                m_embed_out->modules[it.key()] = it.value();
+                    } else if (!entry["ast"].is<varvec>()) {
+                        error("Corrupt compiled module: " + _rel);
+                    }
                 }
             } else {
                 token_list tl;
@@ -1232,13 +1277,13 @@ namespace alx {
 
             bool indirect = match(T_AT);
 
-            if (check(T_DELETE)) {
+            if (check(T_REMOVE)) {
                 advance();
                 varvec target = parse_suffix();
                 if (target.size() >= 1 && target[0].is<OPTYPE>() &&
                     static_cast<op_enum>(target[0].to<OPTYPE>()) == O_LOAD)
-                    return make_node(O_DEL, {variant(target[1].to<std::string>())});
-                return make_node(O_DEL, {variant(std::move(target))});
+                    return make_node(O_REMOVE, {variant(target[1].to<std::string>())});
+                return make_node(O_REMOVE, {variant(std::move(target))});
             }
 
             varvec left = parse_primary();
@@ -1448,7 +1493,7 @@ namespace alx {
                     }
 
                     bytes_view member = text();
-                    consume(T_NAME, "member name");
+                    consume(T_NAME, "member name; reserved words use [\"key\"]");
                     std::string mem_str = member.to_string();
                     // flat chain [O_DOT, key0, key1, ...]: a leading O_LOAD is unwrapped to its name
                     if (left.size() >= 2 && left[0].is<OPTYPE>() &&
@@ -1905,8 +1950,8 @@ namespace alx {
 
                 advance();
                 tk_enum nt = peek();
-                if (nt != T_NAME && !(nt >= T_VAR && nt <= T_EVAL)) {
-                    error("extension function name after $");
+                if (nt != T_NAME) {
+                    error("extension function name after $; reserved words are not allowed");
                     synchronize();
                     return varvec();
                 }

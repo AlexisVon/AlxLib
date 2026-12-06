@@ -16,5 +16,3 @@ $print("sqrt(2) = %1\n", string(bs.mt.sqrt(2.0), -18));
 // import without ".axc" — engine appends .axp / .axc
 import "demo" as d;
 // (demo.axc exports nothing useful to print here — the point is the path resolves)
-
-delete bs;

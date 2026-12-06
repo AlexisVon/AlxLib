@@ -13,32 +13,41 @@
   <ItemGroup>
     <ClInclude Include="..\..\include\alxscpt\ascript.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_base.h" />
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_bc.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_compile.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_dot.h" />
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_emit.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_enum.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_fwrap.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_lex.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_map.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_modmng.h" />
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_opt.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_parse.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_resmng.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_trace.h" />
     <ClInclude Include="..\..\source\alxscpt\script\ascript_utils.h" />
-    <ClInclude Include="..\..\source\alxscpt\script\ascript_walk.h" />
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_vm.h" />
+    <ClInclude Include="..\..\source\alxscpt\script\ascript_rt.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\source\alxscpt\ascript.cpp" />
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_bc.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_compile.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_dot.cpp" />
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_emit.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_fwrap.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_lex.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_modmng.cpp" />
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_opt.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_parse.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_resmng.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_trace.cpp" />
     <ClCompile Include="..\..\source\alxscpt\script\ascript_utils.cpp" />
-    <ClCompile Include="..\..\source\alxscpt\script\ascript_walk.cpp" />
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_vm.cpp" />
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_rt_host.cpp" />
+    <ClCompile Include="..\..\source\alxscpt\script\ascript_rt_ops.cpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>18.0</VCProjectVersion>

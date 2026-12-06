@@ -1,0 +1,25 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// throw/catch, runtime failures, and trap with no host hook (a no-op).
+var caught = 0;
+try {
+    throw "boom";
+} catch (e) {
+    caught += 1;
+}
+try {
+    var v = [1, 2];
+    var bad = v[9];
+} catch (e) {
+    caught += 2;
+}
+try {
+    $fz_raise("native");
+} catch (e) {
+    caught += 4;
+}
+trap();
+trap(caught);
+trap(caught > 0, caught);
+caught;

@@ -15,12 +15,15 @@
 #include "afile.h"
 #include "astring.h"
 #include "avarsolid.h"
+#include "script/ascript_bc.h"
 #include "script/ascript_compile.h"
+#include "script/ascript_emit.h"
 #include "script/ascript_lex.h"
 #include "script/ascript_parse.h"
 #include "script/ascript_modmng.h"
 #include "script/ascript_utils.h"
-#include "script/ascript_walk.h"
+#include "script/ascript_rt.h"
+#include "script/ascript_vm.h"
 #include <chrono>
 
 namespace alx {
@@ -94,6 +97,9 @@ namespace alx {
                 m_w.reset();
                 m_w.state.m_engine = this;
                 m_w.m_extends = &m_extend;
+                m_w.m_defines = &m_define;
+                m_w.m_ext_ver = &m_ext_ver;
+                m_w.m_def_ver = &m_def_ver;
                 m_w.state.m_search_paths = &m_cfg.search_paths;
                 m_w.state.on_cerr = &on_cerr;
             }
@@ -139,7 +145,7 @@ namespace alx {
                 walker::call_ctx cw;
                 cw.ca = ca;
                 cw.name = _name;
-                cw.tree = walker::make_call_tree(_name, std::move(_args));
+                cw.args = std::move(_args);
                 return m_w.run_entry(t0, &walker::entry_call, &cw);
             }
 
@@ -177,7 +183,7 @@ namespace alx {
                 m_w.m_interrupted = false;
                 m_w.m_interrupt_desc.clear();
 
-                varvec ast;
+                bc_module bc_mod;
                 if (varsolid::is_valid(_data)) {
                     varmap vm;
                     varsolid::to_varmap(_data, vm);
@@ -189,26 +195,59 @@ namespace alx {
                         on_cerr(verr);
                         return res;
                     }
-                    varmap inner_modules;
-                    if (!decompress_inner(vm, ast, inner_modules)) {
-
-                        const char* msg = "corrupt or tampered binary";
-                        res.error = error_type::ImportError;
-                        res.value = variant(msg);
-                        on_cerr(msg);
-                        return res;
+                    if (vm.contain("bc")) {
+                        bc_package pkg;
+                        if (!decompress_bc_inner(vm, pkg)) {
+                            const char* msg = "corrupt or tampered binary";
+                            res.error = error_type::ImportError;
+                            res.value = variant(msg);
+                            on_cerr(msg);
+                            return res;
+                        }
+                        bc_mod = std::move(pkg.main_mod);
+                        if (!pkg.modules.empty()) {
+                            varmap mods;
+                            for (size_t i = 0; i < pkg.modules.size(); ++i)
+                                mods[pkg.modules[i].key] =
+                                    variant(std::move(pkg.modules[i].bc_bytes));
+                            vm["modules"] = variant(std::move(mods));
+                        }
+                    } else {
+                        varvec ast;
+                        varmap inner_modules;
+                        if (!decompress_inner(vm, ast, inner_modules)) {
+                            const char* msg = "corrupt or tampered binary";
+                            res.error = error_type::ImportError;
+                            res.value = variant(msg);
+                            on_cerr(msg);
+                            return res;
+                        }
+                        if (!inner_modules.empty())
+                            vm["modules"] = variant(inner_modules);
+                        emit_error eerr;
+                        if (!emit_module(ast, bc_mod, &eerr, m_cfg.opt_enable)) {
+                            res.error = error_type::RuntimeError;
+                            res.value = variant(eerr.message);
+                            on_cerr(eerr.message);
+                            return res;
+                        }
                     }
-                    if (!inner_modules.empty())
-                        vm["modules"] = variant(inner_modules);
                     // a member on purpose: state.compiled_modules points into it for the whole run
                     m_compiled_vm = std::move(vm);
                     m_w.state.compiled_modules = m_compiled_vm.contain("modules")
                                                      ? &m_compiled_vm.value("modules").to<varmap>()
                                                      : nullptr;
                 } else {
-                    ast = do_parse(_data, _home_dir);
+                    varvec ast = do_parse(_data, _home_dir);
                     if (ast.empty()) {
                         res.error = error_type::ParseError;
+                        return res;
+                    }
+                    emit_error eerr;
+                    if (!emit_module(ast, bc_mod, &eerr, m_cfg.opt_enable)) {
+                        res.error = error_type::RuntimeError;
+                        res.value = variant(eerr.message);
+                        on_cerr(eerr.message);
                         return res;
                     }
                 }
@@ -219,10 +258,10 @@ namespace alx {
                 if (!m_w.m_root_fly.m_path.empty())
                     m_w.m_root.m_env_paths.push_back(m_w.m_root_fly.m_path);
 
-                // a list, so nodes stay put: a registered def keeps a pointer into this AST
-                m_w.m_root_asts.push_back(std::move(ast));
+                // a list, so protos stay put: a registered def keeps a pointer into this bc_module
+                m_w.m_root_bcs.push_back(std::move(bc_mod));
                 m_w.state.root = &m_w.m_root;
-                res = m_w.run_entry(t0, &walker::entry_forest, nullptr);
+                res = m_w.run_entry(t0, &walker::entry_vm, nullptr);
                 if (res.error == error_type::NoError) {
                     if (const variant* bad = find_anyptr(res.value)) {
                         std::string msg = "exec result: " +
@@ -247,9 +286,35 @@ namespace alx {
                 // embed mode already filled result, and its AST holds module keys, not paths
                 if (!_embed) collect_deps(ast, result);
 
+                bc_package pkg;
+                if (!emit_module(ast, pkg.main_mod, nullptr, m_cfg.opt_enable)) return bytes();
+                for (auto& kv : result.modules) {
+                    bc_embedded_mod em;
+                    em.key = kv.first;
+                    if (kv.second.is<varmap>()) {
+                        const varmap& m = kv.second.to<varmap>();
+                        em.path = m.value("path").to<std::string>();
+                        em.resolved = m.value("resolved").to<std::string>();
+                        if (m.contain("bc") && m.value("bc").is<bytes>()) {
+                            em.bc_bytes = m.value("bc").to<bytes>();
+                        } else if (m.contain("ast") && m.value("ast").is_vec()) {
+                            bc_module sub;
+                            if (!emit_module(m.value("ast").to<varvec>(), sub, nullptr, m_cfg.opt_enable) ||
+                                !bc_encode(sub, em.bc_bytes))
+                                return bytes();
+                        }
+                    } else if (kv.second.is_vec()) {
+                        bc_module sub;
+                        if (!emit_module(kv.second.to<varvec>(), sub, nullptr, m_cfg.opt_enable) ||
+                            !bc_encode(sub, em.bc_bytes))
+                            return bytes();
+                    }
+                    if (!em.bc_bytes.empty()) pkg.modules.push_back(std::move(em));
+                }
+
                 const std::string& main_file = m_src_file.empty() ? _home_dir : m_src_file;
-                return make_compile_binary(main_file, ast, m_cfg.etype, m_cfg.vtype, result, _cmps,
-                                           _hint);
+                return make_bc_compile_binary(main_file, pkg, m_cfg.etype, m_cfg.vtype, result,
+                                              _cmps, _hint, m_cfg.debug_enable ? &ast : nullptr);
             }
 
             std::string type(const variant& _v) const override {
@@ -269,13 +334,16 @@ namespace alx {
             }
 
             bool set_extend(const std::string& _name, native_func _handler) override {
+                if (!walker::is_bare_ext_name(_name)) return false;
                 if (alx::script::is_reserved_name(_name)) return false;
                 if (m_define.peek(_name)) return false;
                 m_extend[_name] = _handler;
+                ++m_ext_ver;
                 return true;
             }
             void del_extend(const std::string& _name) override {
                 m_extend.erase(_name);
+                ++m_ext_ver;
             }
             native_func get_extend(const std::string& _name) const override {
                 const native_func* handler = m_extend.peek(_name);
@@ -286,13 +354,16 @@ namespace alx {
             }
 
             bool set_define(const std::string& _name, const variant& _value) override {
+                if (!walker::is_bare_ext_name(_name)) return false;
                 if (alx::script::is_reserved_name(_name)) return false;
                 if (m_extend.peek(_name)) return false;
                 m_define[_name] = _value;
+                ++m_def_ver;
                 return true;
             }
             void del_define(const std::string& _name) override {
                 m_define.erase(_name);
+                ++m_def_ver;
             }
             variant get_define(const std::string& _name) const override {
                 const variant* value = m_define.peek(_name);
@@ -306,6 +377,7 @@ namespace alx {
             void set_etype(const std::string& _type) override { m_cfg.etype = _type; }
             void set_vtype(uint_64 _ver) override { m_cfg.vtype = _ver; }
             void set_debug_enable(bool _on) override { m_cfg.debug_enable = _on; }
+            void set_opt_enable(bool _on) override { m_cfg.opt_enable = _on; }
             void set_max_stack(size_t _n) override { m_cfg.max_stack = _n; }
             void set_parse_depth(size_t _n) override { m_cfg.parse_depth = _n; }
             void set_overflow_check(bool _on) override { m_cfg.overflow_check = _on; }
@@ -387,6 +459,8 @@ namespace alx {
             // must precede m_w: m_w.m_extends points into m_extend
             script_map_readmore<std::string, native_func> m_extend;
             script_map_readmore<std::string, variant> m_define;
+            uint_64 m_ext_ver = 1;
+            uint_64 m_def_ver = 1;
             walker m_w;
             varmap m_compiled_vm;
 
@@ -458,22 +532,87 @@ namespace alx {
         const engine_config& hook_info::wkconfig() const {
             return static_cast<const walker*>(wkdt)->m_cfg;
         }
+        static void resolve_hook_frame(const walker& _w, uint_64 _idx, const scope_frame*& _sf,
+                                       const vm_frame*& _vf) {
+            _sf = nullptr;
+            _vf = nullptr;
+            const auto& sfs = *_w.state.frames;
+            const size_t n_sf = sfs.size();
+            const vm_state* vm = _w.m_active_vm ? _w.m_active_vm : _w.m_vm;
+            if (!vm || vm->frames.empty()) {
+                if (_idx < n_sf) _sf = &sfs[_idx];
+                return;
+            }
+            const auto& vfs = vm->frames;
+            size_t si = 0, vi = 0;
+            uint_64 cur = 0;
+            while (si < n_sf || vi < vfs.size()) {
+                while (vi < vfs.size() && !vfs[vi].is_clean) ++vi;
+                if (vi < vfs.size() && vfs[vi].scope_depth <= si) {
+                    if (cur == _idx) {
+                        _vf = &vfs[vi];
+                        return;
+                    }
+                    ++vi;
+                    ++cur;
+                } else if (si < n_sf) {
+                    if (cur == _idx) {
+                        _sf = &sfs[si];
+                        return;
+                    }
+                    ++si;
+                    ++cur;
+                }
+            }
+        }
+
         uint_64 hook_info::wkfm_size() const {
-            return static_cast<const walker*>(wkdt)->state.frames->size();
+            const auto& w = *static_cast<const walker*>(wkdt);
+            uint_64 n = w.state.frames->size();
+            const vm_state* vm = w.m_active_vm ? w.m_active_vm : w.m_vm;
+            if (vm) {
+                for (const auto& vf : vm->frames)
+                    if (vf.is_clean) ++n;
+            }
+            return n;
         }
 
         std::string hook_info::wkfm_func(uint_64 _i) const {
-            const auto& f = (*static_cast<const walker*>(wkdt)->state.frames)[_i];
-            if (!f.def) return std::string(f.flags & FF_RET ? "eval" : "?");
-            return walker::find_func_name(f.ent, f.def->m_def);
+            const auto& w = *static_cast<const walker*>(wkdt);
+            const scope_frame* sf = nullptr;
+            const vm_frame* vf = nullptr;
+            resolve_hook_frame(w, _i, sf, vf);
+            if (vf) return vf->proto ? vf->proto->name : std::string("?");
+            if (!sf || !sf->def) return std::string(sf && (sf->flags & FF_RET) ? "eval" : "?");
+            return sf->def->m_proto ? sf->def->m_proto->name : std::string("?");
         }
 
         const void* hook_info::wkfm_eptr(uint_64 _i) const {
-            return (*static_cast<const walker*>(wkdt)->state.frames)[_i].ent;
+            const auto& w = *static_cast<const walker*>(wkdt);
+            const scope_frame* sf = nullptr;
+            const vm_frame* vf = nullptr;
+            resolve_hook_frame(w, _i, sf, vf);
+            if (vf) return vf->ent;
+            return sf ? sf->ent : nullptr;
         }
 
         std::vector<std::string> hook_info::wkfm_data_keys(uint_64 _i) {
-            const auto& f = (*static_cast<const walker*>(wkdt)->state.frames)[_i];
+            const auto& w = *static_cast<const walker*>(wkdt);
+            const scope_frame* sf = nullptr;
+            const vm_frame* vf = nullptr;
+            resolve_hook_frame(w, _i, sf, vf);
+            if (vf) {
+                std::vector<std::string> keys;
+                if (vf->proto) {
+                    const uint_32 cur_pc = vf->pc;
+                    for (const auto& l : vf->proto->locals) {
+                        if (cur_pc >= l.start_pc && cur_pc < l.end_pc) keys.push_back(l.name);
+                    }
+                }
+                return keys;
+            }
+            if (!sf) return {};
+            const auto& f = *sf;
             std::vector<std::string> keys;
             // promoted: the slot array is released and the map holds the live names
             if (f.var_map.is_promoted()) {
@@ -492,10 +631,20 @@ namespace alx {
         }
 
         const variant* hook_info::wkfm_data_cptr(uint_64 _i, const char* _key) const {
-            const auto& f = (*static_cast<const walker*>(wkdt)->state.frames)[_i];
-            uint_64 idx = f.var_map.get(_key);
+            const auto& w = *static_cast<const walker*>(wkdt);
+            const scope_frame* sf = nullptr;
+            const vm_frame* vf = nullptr;
+            resolve_hook_frame(w, _i, sf, vf);
+            if (vf && vf->proto && vf->regs) {
+                int_32 slot = vf->proto->find_local_at(_key, vf->pc);
+                if (slot >= 0 && static_cast<uint_16>(slot) < vf->reg_count)
+                    return &vf->regs[slot];
+                return nullptr;
+            }
+            if (!sf) return nullptr;
+            uint_64 idx = sf->var_map.get(_key);
             if (idx == uint_64_npos || scope_frame::is_root_tag(idx)) return nullptr;
-            return &f.ent->m_store.m_data[idx];
+            return &sf->ent->m_store.m_data[idx];
         }
 
         const void* hook_info::wken_of(const variant* _v) const {
@@ -631,18 +780,42 @@ namespace alx {
                    anyptr_ex<link_area>::as(_v->to<anyptr>()) != nullptr;
         }
 
+        static std::string clean_frame_file(const vm_frame& _vf, impl_import* _root) {
+            if (!_vf.ent || !_vf.ent->m_fly || _vf.ent == _root) return std::string();
+            const std::string& p = _vf.ent->m_fly->m_path;
+            auto pos = p.find_last_of("/\\");
+            return (pos != std::string::npos && pos + 1 < p.size()) ? p.substr(pos + 1) : p;
+        }
+
+        static const vm_frame* top_clean_frame(const walker& _w) {
+            const vm_state* vm = _w.m_active_vm ? _w.m_active_vm : _w.m_vm;
+            if (!vm || vm->frames.empty()) return nullptr;
+            const vm_frame& top = vm->frames.back();
+            return top.is_clean ? &top : nullptr;
+        }
+
         uint_32 hook_info::wkdt_row() const {
             auto& w = *static_cast<const walker*>(wkdt);
+            if (const vm_frame* vf = top_clean_frame(w)) return vf->pos.row;
             return w.state.pos_slot().row;
         }
 
         uint_32 hook_info::wkdt_col() const {
             auto& w = *static_cast<const walker*>(wkdt);
+            if (const vm_frame* vf = top_clean_frame(w)) return vf->pos.col;
             return w.state.pos_slot().col;
         }
 
         varmap hook_info::wkdt_pos() const {
             auto& w = *static_cast<const walker*>(wkdt);
+            if (const vm_frame* vf = top_clean_frame(w)) {
+                varmap m;
+                m["row"] = variant(static_cast<int_64>(vf->pos.row));
+                m["col"] = variant(static_cast<int_64>(vf->pos.col));
+                m["ofst"] = variant(static_cast<int_64>(vf->pos.ofst));
+                m["file"] = variant(clean_frame_file(*vf, w.state.root_entity));
+                return m;
+            }
             const scope_frame* f = w.state.frames->empty() ? nullptr : &w.state.frames->back();
             return walker::pos_map(f, w.state, w.state.root_entity);
         }
@@ -651,12 +824,34 @@ namespace alx {
             auto& w = *static_cast<const walker*>(wkdt);
             std::list<varmap> out;
 
-            for (auto it = w.state.frames->crbegin(); it != w.state.frames->crend(); ++it) {
-                // a position-less frame is dropped, an eval frame kept: the error trace's own rule
-                if (!(it->flags & FF_RET) && !it->pos.row) continue;
-                varmap m = walker::pos_map(&*it, w.state, w.state.root_entity);
-                m["func"] = variant(walker::pos_func(&*it));
-                out.push_back(std::move(m));
+            const auto& sfs = *w.state.frames;
+            const vm_state* vm = w.m_active_vm ? w.m_active_vm : w.m_vm;
+            int_64 si = static_cast<int_64>(sfs.size()) - 1;
+            int_64 vi = (vm && !vm->frames.empty())
+                            ? static_cast<int_64>(vm->frames.size()) - 1
+                            : -1;
+            while (si >= 0 || vi >= 0) {
+                while (vi >= 0 && !vm->frames[static_cast<size_t>(vi)].is_clean) --vi;
+                if (vi >= 0 &&
+                    static_cast<int_64>(vm->frames[static_cast<size_t>(vi)].scope_depth) > si) {
+                    const vm_frame& vf = vm->frames[static_cast<size_t>(vi)];
+                    varmap m;
+                    m["row"] = variant(static_cast<int_64>(vf.pos.row));
+                    m["col"] = variant(static_cast<int_64>(vf.pos.col));
+                    m["ofst"] = variant(static_cast<int_64>(vf.pos.ofst));
+                    m["file"] = variant(clean_frame_file(vf, w.state.root_entity));
+                    m["func"] = variant(vf.proto ? vf.proto->name : std::string("?"));
+                    out.push_back(std::move(m));
+                    --vi;
+                } else if (si >= 0) {
+                    const scope_frame& sf = sfs[static_cast<size_t>(si)];
+                    if ((sf.flags & FF_RET) || sf.pos.row) {
+                        varmap m = walker::pos_map(&sf, w.state, w.state.root_entity);
+                        m["func"] = variant(walker::pos_func(&sf));
+                        out.push_back(std::move(m));
+                    }
+                    --si;
+                }
             }
             varmap top = walker::pos_map(nullptr, w.state, w.state.root_entity);
             top["func"] = variant(std::string());

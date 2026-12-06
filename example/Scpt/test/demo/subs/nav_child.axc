@@ -27,7 +27,7 @@ def try_create_in_parent() {
 def try_delete_parent_var() {
     var ok, etype; ok = false; etype = "";
     try {
-        delete ..parent_to_delete;
+        remove ..parent_to_delete;
     } catch (e) {
         ok = true; etype = e.what;
     }

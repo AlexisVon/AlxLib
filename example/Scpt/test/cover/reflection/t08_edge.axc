@@ -1,28 +1,22 @@
 // T08: edge cases
 // delete + @ combined, @ read/write on a deep namespace path, changing the @ target name inside a loop
 
-// ===== 1. delete + @ combined =====
-// read @x again after delete @x
+// ===== 1. remove + @ combined =====
+// remove @var throws TypeError; variable remains intact
 var x = 42;
 var name = "x";
-delete @name;
 var got_error = false;
 try {
-    var val = @name;
-    $print("ERROR: @name should fail after delete");
+    remove @name;
+    $print("ERROR: remove @name should throw TypeError");
 } catch (e) {
-    got_error = true;
-    $print("T08.1 read after delete caught: ", e);
+    got_error = (e.what == "TypeError");
 }
 if (!got_error) { $print("FAIL T08.1"); throw("assert"); }
 $print("OK");
 
-// re-declare, then read and write again
-var x = 100;
-name = "x";
 var val = @name;
-$print("T08.1b re-declare + @ read:", val);
-if (val != 100) { $print("FAIL T08.1b"); throw("assert"); }
+if (val != 42) { $print("FAIL T08.1b"); throw("assert"); }
 $print("OK");
 
 // ===== 2. @ read and write on a deep namespace path =====

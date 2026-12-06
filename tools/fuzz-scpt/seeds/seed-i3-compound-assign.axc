@@ -1,0 +1,3 @@
+// Historical crasher: a missing operand after -= used to null-deref the parser (AlxRun 40b244a,
+// AlxLib issue I-3). It must stay a plain ParseError; the file pins the input in the corpus.
+s-=

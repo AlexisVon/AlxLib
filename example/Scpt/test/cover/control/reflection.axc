@@ -20,18 +20,16 @@ if (target != 151) { $print("FAIL: @inc\n"); }
 ++@name;
 if (target != 152) { $print("FAIL: @preinc\n"); }
 
-// === @var delete ===
+// === @var remove → TypeError ===
 var to_del = 99;
 var del_name = "to_del";
-delete @del_name;
-// After delete, @del_name should cause NameError
 var del_ok = false;
 try {
-    var tmp = @del_name;
+    remove @del_name;
 } catch (e) {
-    del_ok = true;
+    del_ok = (e.what == "TypeError");
 }
-if (!del_ok) { $print("FAIL: @delete\n"); }
+if (!del_ok) { $print("FAIL: @remove\n"); }
 
 // === @(expr) ===
 var expr_target = "hello";

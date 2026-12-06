@@ -1,0 +1,9 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Module load, a def call and a data read through the alias; fuzz_init.axc is written by
+// run.sh into the scratch home that ALX_FUZZ_HOME points at.
+import "fuzz_init.axc" as fi;
+var v = fi.fuzz_ping(41);
+var w = fi.fuzz_seed;
+[v, w];

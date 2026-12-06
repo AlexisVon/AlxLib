@@ -10,6 +10,7 @@
 
 #include "acsv.h"
 #include "astring.h"
+#include "autility.h"
 
 using namespace alx;
 
@@ -212,7 +213,7 @@ varvec csv::from_bytes(const char* _data, uint_64 _size, char _delim, bool _stri
     }
 
     if (!ok) result.clear();
-    if (_ok) *_ok = ok;
+    safe_set(_ok, ok);
     return result;
 }
 

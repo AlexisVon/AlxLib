@@ -104,13 +104,13 @@ assert_eq(cl[-1], 25, "lst[-1] compound -= 5");
 
 // ========== §6.6 Nested delete (dot chain) ==========
 var nd; nd = map{"a": map{"b": 42, "c": 99}};
-delete nd.a.b;
+remove nd.a.b;
 assert_eq(nd.a.b, null, "nested delete a.b: b removed → null");
 assert_eq(nd.a.c, 99, "nested delete a.b: sibling c still 99");
 
 // ========== §6.6 Delete dict member by index ==========
 var dd; dd = map{"x": 1, "y": 2};
-delete dd["x"];
+remove dd["x"];
 var key_hit; key_hit = false;
 try { tmp = dd["x"]; }
 catch (e) { key_hit = true; assert_eq(e.what, "KeyError", "delete dict[\"x\"]: read → KeyError"); }

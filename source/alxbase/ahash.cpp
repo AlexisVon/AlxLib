@@ -26,13 +26,6 @@
 #    include <wmmintrin.h>
 #endif
 
-// Merged into ah_64::hash so the single exported call is the only boundary left
-#if defined(_MSC_VER)
-#    define ALX_AHASH_INL __forceinline
-#else
-#    define ALX_AHASH_INL inline __attribute__((always_inline))
-#endif
-
 namespace alx {
     namespace hash {
         namespace ah_64_impl {
@@ -41,9 +34,9 @@ namespace alx {
             constexpr uint_64 K3 = 0x165667B19E3779F9ULL;
             constexpr uint_64 SEED = 0x243F6A8885A308D3ULL;
 
-            ALX_AHASH_INL uint_64 rotl(uint_64 _x, int _r) noexcept { return (_x << _r) | (_x >> (64 - _r)); }
+            ALX_FCINL uint_64 rotl(uint_64 _x, int _r) noexcept { return (_x << _r) | (_x >> (64 - _r)); }
 
-            ALX_AHASH_INL uint_64 avalanche(uint_64 _h) noexcept {
+            ALX_FCINL uint_64 avalanche(uint_64 _h) noexcept {
                 _h ^= _h >> 33;
                 _h *= K2;
                 _h ^= _h >> 29;
@@ -52,7 +45,7 @@ namespace alx {
                 return _h;
             }
 
-            ALX_AHASH_INL uint_64 hash_soft(const void* _data, size_t _size) noexcept {
+            ALX_FCINL uint_64 hash_soft(const void* _data, size_t _size) noexcept {
                 const uint_8* p = static_cast<const uint_8*>(_data);
                 uint_64 h = SEED ^ ((uint_64) _size * K1);
                 if (_size >= 8) {
@@ -79,9 +72,9 @@ namespace alx {
                 return avalanche(h);
             }
 
-            ALX_AHASH_INL uint_64 hash_int(uint_64 _x) noexcept { return avalanche(_x * K1 + K2); }
+            ALX_FCINL uint_64 hash_int(uint_64 _x) noexcept { return avalanche(_x * K1 + K2); }
 
-            ALX_AHASH_INL bool cpu_has_aes() noexcept {
+            ALX_FCINL bool cpu_has_aes() noexcept {
 #if ALX_AHASH_HW
                 static const bool s_hard = []() {
 #    if defined(_MSC_VER)
@@ -101,7 +94,7 @@ namespace alx {
             }
 
 #if ALX_AHASH_HW
-            ALX_AHASH_INL uint_64 hash_hard(const void* _data, size_t _size) noexcept {
+            ALX_FCINL uint_64 hash_hard(const void* _data, size_t _size) noexcept {
                 const uint_8* p = static_cast<const uint_8*>(_data);
                 const __m128i c1 = _mm_set_epi64x((long long) K2, (long long) K3);
                 const __m128i c2 = _mm_set_epi64x((long long) SEED, (long long) K1);
@@ -146,10 +139,10 @@ namespace alx {
             }
 #else
             /// No AES path compiled in: have_hard() answers false and the branch folds away
-            ALX_AHASH_INL uint_64 hash_hard(const void* _data, size_t _size) noexcept { return hash_soft(_data, _size); }
+            ALX_FCINL uint_64 hash_hard(const void* _data, size_t _size) noexcept { return hash_soft(_data, _size); }
 #endif
 
-            ALX_AHASH_INL bool have_hard() noexcept { return cpu_has_aes(); }
+            ALX_FCINL bool have_hard() noexcept { return cpu_has_aes(); }
         }
 
         uint_64 ah_64::hash(const void* _data, size_t _size) noexcept {

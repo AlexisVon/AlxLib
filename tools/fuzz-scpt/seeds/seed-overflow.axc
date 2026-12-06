@@ -1,0 +1,24 @@
+// Copyright (c) 2026 AlexisVon
+// SPDX-License-Identifier: MIT
+
+// Integer wrap boundary (the harness runs with overflow_check off) and the throwing arithmetic
+// paths: division/modulo by zero and out-of-range conversions.
+var max = 9223372036854775807;
+var min = max + 1;
+[max, min, max + 1, min - 1, max * 2, 1 << 63, 1 << 64];
+try {
+    1 / 0;
+} catch (e) {
+    e.what;
+}
+try {
+    1 % 0;
+} catch (e) {
+    e.what;
+}
+try {
+    int("99999999999999999999");
+} catch (e) {
+    e.what;
+}
+[int("0x7fffffffffffffff"), int("0b101"), int("0o777"), float(max), string(min, 16)];

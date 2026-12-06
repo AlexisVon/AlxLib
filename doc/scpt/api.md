@@ -44,6 +44,8 @@ cfg.vtype       = 0;           // extension counter stamped into every product, 
 cfg.max_stack   = 1024;        // live frames allowed, 0 = unlimited
 cfg.max_vecfill = 0;           // elements one vec/lst fill may produce, 0 = unlimited
 cfg.parse_depth = 1024;        // syntax nesting depth of one parse, 0 = unlimited
+cfg.debug_enable   = false;    // statement-by-statement position markers and debug events
+cfg.opt_enable     = true;     // bytecode optimisation passes after emit
 cfg.overflow_check = false;    // integer overflow check
 cfg.yield_limit   = 256;         // deliveries the yield queue may hold, 0 = unlimited
 cfg.yield_nest    = 64;          // yield() nesting levels allowed, outermost counted as one; 0 = unlimited
@@ -54,6 +56,7 @@ eng->config();                 // read the configuration back
 
 // runtime adjustment (affects later compiles and execs only — set_yield_limit is the exception:
 // deliveries admitted from then on see the new capacity immediately)
+eng->set_debug_enable(...);  eng->set_opt_enable(...);
 eng->set_max_stack(...);  eng->set_parse_depth(...);  eng->set_max_vecfill(...);
 eng->set_yield_limit(...);  eng->set_yield_nest(...);  eng->set_yield_rsvprio(...);
 eng->set_overflow_check(...);
@@ -61,7 +64,7 @@ eng->set_search_paths({"mods", "lib"});
 eng->reset();                  // drop the intermediate state of a run: the root store is rebuilt and loaded modules are released with it (an import re-reads its file on the next import; a link's image stays mapped until the process's last engine goes)
 ```
 
-`reset()` is also the only reaper: a run that fails during execution leaves root variables, defs and loaded modules standing — and with them the parsed ASTs behind the defs — so a long-lived engine holds that memory until an explicit `reset()`.
+`reset()` is also the only reaper: a run that fails during execution leaves root variables, defs and loaded modules standing — and with them the compiled bytecode modules (`bc_module`) behind the defs — so a long-lived engine holds that memory until an explicit `reset()`.
 
 `engine` is **single-threaded and not reentrant**: one instance runs on one thread at a time. Nothing may be entered from two threads at once unless it says so; the only methods meant to cross threads are `is_running()`, `set_interrupt()` and `clr_yield()` (§10) and `yield()` (§3.2b).
 
@@ -135,7 +138,8 @@ bytes compile(const std::string& _path, bool _cmps = false, bool _embed = false,
 
 - `_cmps`: compress the payload.
 - `_embed`: resolve and **inline** every `import` into one self-contained product; `link` and `env` are compile errors then, a relative import resolves against the importing module's own directory only, and an import that resolves to nothing is a compile error too. The key of an embedded module is `"@" + sha16(absolute path + content)`.
-- `_hint`: the host payload. The `compile(source, ...)` overload **stores it as given and never interprets it**; the `compile(path, ...)` overload reads it as a **file path** (`source/alxscpt/ascript.cpp:425`), so passing raw JSON yields an empty hint. An empty one leaves no `hint` key in the product (backward compatible).
+- `_hint`: the host payload. The `compile(source, ...)` overload **stores it as given and never interprets it**; the `compile(path, ...)` overload reads it as a **file path**, so passing raw JSON yields an empty hint. An empty one leaves no `hint` key in the product (backward compatible).
+- The compiled product stores the `"bc"` bytecode payload (optimised when `opt_enable` is `true`, the default); when `debug_enable` is `true`, `"ast"` is stored alongside it.
 
 ### 3.4 Reading a product back
 
@@ -143,10 +147,10 @@ bytes compile(const std::string& _path, bool _cmps = false, bool _embed = false,
 static bool unpack(const bytes_view& _axp, varmap& _out);   // key → dump
 static std::string prtast(const bytes_view& _data);         // AST text
 static bytes prtfmt(const bytes_view& _data);               // lexical-level reformat
-static std::string prtinf(const bytes_view& _data);         // metadata (everything but the AST)
+static std::string prtinf(const bytes_view& _data);         // metadata (everything but the bytecode/AST)
 ```
 
-The keys `unpack` puts into `_out`: `"ast"` (AST dump), `"modules"` (module key → dump), `"info"` (a subset of the metadata), `"hint"` (the host payload in clear).
+The keys `unpack` puts into `_out`: `"bc"` (bytecode disassembly, when present), `"ast"` (AST dump, when present), `"modules"` (module key → disassembly or AST dump), `"info"` (a subset of the metadata), `"hint"` (the host payload in clear).
 
 ### 3.5 Diagnostic signals
 
@@ -221,7 +225,7 @@ eng->set_extend("print", [](alx::script::fwrap& _fw) {
 });
 ```
 
-- Name conflict: when the name is a script keyword or reserved word, `set_extend` returns `false` (the registration is refused).
+- Name conflict: when the name is not an identifier (`[A-Za-z_][A-Za-z0-9_]*`), is a script keyword or reserved word, or a static definition already holds it, `set_extend` returns `false` (the registration is refused). The source `$name` syntax and `@("$name")` reflection both require an identifier, so any other name could never be reached.
 - The `$` prefix is **lexical-level hard isolation** — a script author cannot define `$xxx` (an identifier carries no `$`), so no name the host registers can collide with a script user function.
 - **Argument passing**: only a bare variable name travels by reference (it points at the variable's slot); an index, a member, a literal or an expression is evaluated into a copy first. A native that modifies in place (`$vec_push` and its kind) therefore gets a copy when handed `m["a"]`, and the change never lands back in the container — to modify in place, use a path assignment: `m["a"][null] = 7`.
 - **Thread safety**: an extension function can be entered concurrently, so it has to be thread-safe by itself (no shared state, or the host's own lock).
@@ -253,7 +257,7 @@ alx::variant get_define(const std::string& _name) const;
 bool fid_define(const std::string& _name) const;
 ```
 
-A host constant read as `$name` (**no parentheses**). It shares the `$` namespace with the extension functions (the two are mutually exclusive by name; a conflicting registration returns `false`). The value is **folded into a literal while compiling**, which leaves the product self-contained with no run-time lookup; a misspelling is a compile error rather than a run-time empty read.
+A host constant read as `$name` (**no parentheses**). It shares the `$` namespace with the extension functions (the two are mutually exclusive by name; a conflicting registration returns `false`). The name must be identifier-shaped and must not be a reserved word — the same rule as `set_extend`. The value is **folded into a literal while compiling**, which leaves the product self-contained with no run-time lookup; a misspelling is a compile error rather than a run-time empty read.
 
 ---
 
@@ -335,7 +339,7 @@ The last three mirror `engine::type` / `desc` / `view` (§4.2), so a callback ne
 ### 8.2 Row-level position `set_debug_enable`
 
 ```cpp
-void set_debug_enable(bool _on);      // false by default; after set_interrupt in the vtable
+void set_debug_enable(bool _on);      // false by default
 ```
 
 - **One switch, two effects**: at parse time it decides whether position markers go in, at exec time whether positions are recorded and `debug` events fire. The semantics match `-g`: turning it off **suppresses**, it is not an error.

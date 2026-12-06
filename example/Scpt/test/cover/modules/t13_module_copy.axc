@@ -46,15 +46,23 @@ ts_copy.set("direct", 7);
 assert_eq(ts_copy.get("direct"), 7, "a module's link alias reads as a usable copy");
 assert_eq(cm.ts_get("direct"), false, "…and is independent of the original");
 
-// ── the copy survives the original's deletion ──
-delete cm;
-copy1.set_tag("ALIVE");
-assert_eq(copy1.read_tag_via_leaf(), "ALIVE", "the copy keeps working after the original is deleted");
-assert_eq(copy1.ts_get("k"), 1, "the copy's link survived too");
+// ── the copy survives the original's scope exit ──
+def test_copy_survives() {
+    var copied = null;
+    {
+        import "modules/modules/nav_mid.axc" as cm_scoped;
+        cm_scoped.ts_set("k", 1);
+        copied = cm_scoped;
+    }
+    copied.set_tag("ALIVE");
+    assert_eq(copied.read_tag_via_leaf(), "ALIVE", "the copy keeps working after the original leaves scope");
+    assert_eq(copied.ts_get("k"), 1, "the copy's link survived too");
+}
+test_copy_survives();
 
 var xerr2; xerr2 = "no_error";
 try { x.read_tag(); } catch (e) { xerr2 = string(e.what); }
-assert_eq(xerr2, "NameError", "the copied child is unaffected by the original's deletion");
+assert_eq(xerr2, "NameError", "the copied child is unaffected");
 
 if (failed > 0) {
     $print("FAIL " + string(failed) + "/" + string(passed + failed) + " t13_module_copy");

@@ -4440,3 +4440,130 @@ TEST(gt_ascript_walk, Remove_NestedIndexContainer) {
     auto [e1, v1] = exec_src_catch("def f() { return [1, 2]; } remove f()[0];");
     EXPECT_EQ(e1, error_type::TypeError);
 }
+
+TEST(gt_ascript_walk, TopLevelScopeLifting) {
+    // Shadowing + self-init referencing outer root var + outer var preserved
+    auto r1 = exec_src(
+        "var x = 100; var sum = 0;"
+        "for (var i = 0; i < 4; ++i) {"
+        "    var x = x + i;"
+        "    var u;"
+        "    if (u == null) { sum += x; }"
+        "    u = 999;"
+        "}"
+        "sum * 1000 + x;");
+    EXPECT_EQ(r1.to<int_64>(), 406100);
+
+    // Foreach with break/continue + nested loop
+    auto r2 = exec_src(
+        "var arr = [10, 20, 30, 40, 50]; var s = 0;"
+        "for (var v : arr) {"
+        "    if (v == 20) { continue; }"
+        "    if (v == 40) { break; }"
+        "    s += v;"
+        "}"
+        "s;");
+    EXPECT_EQ(r2.to<int_64>(), 40);
+
+    // Try around foreach/for throwing must not leak iterator or corrupt scope
+    auto r3 = exec_src(
+        "var arr = [1, 2, 3]; var caught = 0; var after = 0;"
+        "try {"
+        "    for (var v : arr) {"
+        "        if (v == 2) { throw \"boom\"; }"
+        "    }"
+        "} catch (e) { caught = 1; }"
+        "for (var v : arr) { after += v; }"
+        "caught * 100 + after;");
+    EXPECT_EQ(r3.to<int_64>(), 106);
+
+    // Escape fallbacks: eval, remove local, remove vec[local], local dot-store, inner def
+    auto r4 = exec_src(
+        "var s = 0;"
+        "for (var i = 1; i <= 3; ++i) { s += eval(\"i;\"); }"
+        "var v = [10, 20, 30];"
+        "for (var i = 0; i < 1; ++i) { remove v[i]; }"
+        "var d = 0;"
+        "for (var i = 0; i < 2; ++i) { var m = map{\"a\": i}; m.a = i + 5; d += m.a; }"
+        "var fsum = 0;"
+        "for (var i = 1; i <= 2; ++i) { def g() { return i * 10; } fsum += g(); }"
+        "s * 10000 + v[0] * 100 + d + fsum;");
+    EXPECT_EQ(r4.to<int_64>(), 62041);
+
+    // Same-block redeclaration must still throw NameError
+    auto [e1, v1] = exec_src_catch("for (var i = 0; i < 1; ++i) { var a = 1; var a = 2; }");
+    EXPECT_EQ(e1, error_type::NameError);
+
+    // .fn(local) ncall with lifted locals and side-effect arg ordering
+    {
+        engine* eng = engine::create();
+        auto res = eng->exec(alx::bytes_view(alx::bytes(
+                                 "def add2(a, b) { return a * 10 + b; }"
+                                 "var out = 0;"
+                                 "for (var i = 1; i <= 3; ++i) {"
+                                 "    var t = i;"
+                                 "    out += .add2(t, t = t + 1);"
+                                 "}"
+                                 "out;")),
+                             "");
+        EXPECT_EQ(res.error, error_type::NoError);
+        // t=2,3,4 -> 22 + 33 + 44 = 99
+        EXPECT_EQ(res.value.to<int_64>(), 99);
+        delete eng;
+    }
+}
+
+TEST(gt_ascript_walk, AuditOptBatch5To7) {
+    // 1. Complex LHS / nested index with lifted loop local (m["a"][i])
+    {
+        engine* eng = engine::create();
+        auto res = eng->exec(
+            alx::bytes_view(alx::bytes("var m = map{\"a\": [10, 20]}; var s = 0;"
+                                       "for (var i = 0; i < 2; ++i) {"
+                                       "    m[\"a\"][i] = m[\"a\"][i] + 1;"
+                                       "    s += m[\"a\"][i];"
+                                       "}"
+                                       "s;")),
+            "");
+        EXPECT_EQ(res.error, error_type::NoError);
+        EXPECT_EQ(res.value.to<int_64>(), 32);
+        delete eng;
+    }
+
+    // 2. Impure switch case label must not mutate snapshotted test_r
+    auto r2 = exec_src(
+        "def f() {"
+        "    var x = 2;"
+        "    switch (x) {"
+        "        case (++x): return \"wrong\";"
+        "        case 2: return \"right\";"
+        "    }"
+        "    return \"none\";"
+        "}"
+        "f();");
+    EXPECT_EQ(r2.to<std::string>(), "right");
+
+    // 3. Statement before break/continue must keep its result when switch/loop value is used
+    auto r3 = exec_src(
+        "def f() {"
+        "    var a = 1;"
+        "    switch (1) {"
+        "        case 1:"
+        "            a += 1;"
+        "            break;"
+        "    }"
+        "}"
+        "f();");
+    EXPECT_EQ(r3.to<int_64>(), 2);
+
+    auto r4 = exec_src(
+        "def g() {"
+        "    var a = 10;"
+        "    while (true) {"
+        "        a += 5;"
+        "        break;"
+        "    }"
+        "}"
+        "g();");
+    EXPECT_EQ(r4.to<int_64>(), 15);
+}

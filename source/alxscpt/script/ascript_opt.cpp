@@ -318,10 +318,11 @@ namespace alx {
 
                     if (t != orig_t) {
                         int_64 diff = t - (static_cast<int_64>(pc) + 1);
-                        if (diff >= std::numeric_limits<int_32>::min() &&
-                            diff <= std::numeric_limits<int_32>::max()) {
-                            code[pc] = bc_enc_asbx(op, bc_get_a(ins), static_cast<int_32>(diff),
-                                                   bc_get_f(ins));
+                        const bool short_jmp = (op == BC_JMP_CMP || op == BC_JMP_CMPI);
+                        if (short_jmp ? (diff >= -32768 && diff <= 32767)
+                                      : (diff >= std::numeric_limits<int_32>::min() &&
+                                         diff <= std::numeric_limits<int_32>::max())) {
+                            code[pc] = retarget_jump(ins, diff);
                         }
                     }
                 }
@@ -351,6 +352,16 @@ namespace alx {
                 }
             }
 
+            bool is_local_reg_at(const bc_proto& _p, uint_16 _num_locals, size_t _pc,
+                                 uint_16 _reg) {
+                if ((_p.flags & BCF_CLEAN) != 0) return _reg < _num_locals;
+                if (_reg >= _num_locals) return false;
+                for (const auto& loc : _p.locals) {
+                    if (loc.reg == _reg && _pc + 2 >= loc.start_pc && _pc < loc.end_pc) return true;
+                }
+                return false;
+            }
+
             void pass_peephole(bc_proto& _p) {
                 auto& code = _p.code;
                 const size_t n = code.size();
@@ -373,7 +384,7 @@ namespace alx {
                         if (bc_get_op(next) == BC_MOV) {
                             uint_16 tmp = bc_get_a(ins);
                             uint_16 dst = bc_get_a(next);
-                            if (bc_get_b(next) == tmp && tmp >= num_locals &&
+                            if (bc_get_b(next) == tmp && !is_local_reg_at(_p, num_locals, pc, tmp) &&
                                 !ins_may_read_reg(ins, dst) &&
                                 reg_dead_in_block(code, barrier, pc + 2, tmp)) {
                                 // Rewrite ins to write directly to dst and drop the redundant MOV
@@ -400,7 +411,7 @@ namespace alx {
                     bc_inst ins0 = code[pc];
                     if (bc_get_op(ins0) != BC_LOADI) continue;
                     uint_16 r1 = bc_get_a(ins0);
-                    if (r1 < num_locals || barrier[pc + 1]) continue;
+                    if (is_local_reg_at(_p, num_locals, pc, r1) || barrier[pc + 1]) continue;
                     int_64 v1 = static_cast<int_64>(bc_get_sbx(ins0));
 
                     bc_inst ins1 = code[pc + 1];
@@ -433,7 +444,7 @@ namespace alx {
                     // Binary constant fold: LOADI r1, v1 + LOADI r2, v2 + BINOP dst, r1, r2
                     if (op1 == BC_LOADI && pc + 2 < n && !barrier[pc + 2]) {
                         uint_16 r2 = bc_get_a(ins1);
-                        if (r2 < num_locals || r2 == r1) continue;
+                        if (is_local_reg_at(_p, num_locals, pc + 1, r2) || r2 == r1) continue;
                         int_64 v2 = static_cast<int_64>(bc_get_sbx(ins1));
                         bc_inst ins2 = code[pc + 2];
                         uint_8 op2 = bc_get_op(ins2);
@@ -531,8 +542,8 @@ namespace alx {
                     int_32 imm = bc_get_sbx(ins0);
                     uint_16 lhs = bc_get_a(ins1);
                     uint_16 rhs = bc_get_b(ins1);
-                    if (tmp < num_locals || rhs != tmp || lhs == tmp || imm < -32768 ||
-                        imm > 32767)
+                    if (is_local_reg_at(_p, num_locals, pc, tmp) || rhs != tmp || lhs == tmp ||
+                        imm < -32768 || imm > 32767)
                         continue;
                     int_64 old_t = jump_target(static_cast<uint_32>(pc + 1), ins1);
                     int_64 new_diff = old_t - (static_cast<int_64>(pc) + 1);
@@ -574,8 +585,8 @@ namespace alx {
                         uint_16 dst = bc_get_a(ins1);
                         uint_16 lhs = bc_get_b(ins1);
                         uint_16 rhs = bc_get_c(ins1);
-                        if (tmp >= num_locals && rhs == tmp && lhs != tmp && imm >= -32767 &&
-                            imm <= 32767 &&
+                        if (!is_local_reg_at(_p, num_locals, pc, tmp) && rhs == tmp && lhs != tmp &&
+                            imm >= -32767 && imm <= 32767 &&
                             (dst == tmp || reg_dead_in_block(code, barrier, pc + 2, tmp))) {
                             int_16 eff_imm = static_cast<int_16>(op1 == BC_ADD ? imm : -imm);
                             uint_8 f = op1 == BC_ADD ? 0u : 1u;
@@ -592,7 +603,7 @@ namespace alx {
                         (op0 == BC_EQ || op0 == BC_NE || op0 == BC_LT || op0 == BC_GT ||
                          op0 == BC_LE || op0 == BC_GE)) {
                         uint_16 tmp = bc_get_a(ins0);
-                        if (tmp >= num_locals && bc_get_a(ins1) == tmp) {
+                        if (!is_local_reg_at(_p, num_locals, pc, tmp) && bc_get_a(ins1) == tmp) {
                             int_64 old_t = jump_target(static_cast<uint_32>(pc + 1), ins1);
                             int_64 new_diff = old_t - (static_cast<int_64>(pc) + 1);
                             if (new_diff >= -32768 && new_diff <= 32767 && old_t >= 0 &&

@@ -391,3 +391,16 @@ Version ALXLIB 1.7.1 → 2.0.0.
 - **Migration notes**: SONAME moves `.so.2.0` → `.so.2.1` (`engine::compile` signature, `hook_info` layout, and static helper signatures changed); rebuild hosts and update `engine::compile(...)` call sites to pass `compile_options`.
 
 Version ALXLIB 2.0.0 → 2.1.0.
+
+**Migration log (2026-12-07, version 2.1.1: `alxscpt` VM/compiler/yield optimisation batch)**:
+
+- **Top-level non-escaping local lifting (`ascript_emit.cpp`, `ascript_opt.cpp`)**: non-escaping top-level `for`/`while`/`foreach`/`block` scopes are statically lifted onto register slots (`top_scope_lifter`, `m_lift_depth`), eliminating per-iteration `BC_PUSH_SCOPE`/`BC_PROT_SCOPE`/`BC_RESET_SCOPE`/`BC_POP_SCOPE` and `scope_ver` churn; `opt_proto` now classifies local registers per active `[start_pc, end_pc)` range so adjacent lifted loops keep full `BC_ADDI`/`BC_JMP_CMPI` fusion. `BC_NCALL` and `vm_call_def` gain `call_arg::V_REF` support for direct register argument passing.
+- **VM & emitter fast paths (`ascript_vm.cpp`, `ascript_emit.cpp`, `ascript_fwrap.{h,cpp}`, `ascript_utils.cpp`, `ascript_rt_ops.cpp`)**:
+  - Inline-cache fast paths for `ex_ref` bare-name arguments, `BC_NCALL` `.fn()` dispatch, `BC_DOT_GET`, `BC_STORE_TARGET`, and `remove vec[const_int]`, plus same-TU handlers for `bytes[i]`, `[null]` size, and `vec[null] = x`.
+  - `scope_frame::dirty` avoids bumping `scope_ver` on clean frame exits; `discard` propagation across loops/branches eliminates redundant copy-back on trailing compound assignments (fixing `string +=` O(N²) copies) while preserving values before `break`/`continue`.
+  - `fwrap_native` defers nulling `R[a]` until return when `freturn()` was not called, with in-place scalar writes; `cov_string(int_64)` uses `std::to_chars` (C++17) and radix conversion uses a stack buffer.
+  - Audit fixes: dot self-alias copy safety (`m = m.a`, `m.a = m`), `scope_frame` move/rebind `dirty` preservation, `ncall` pc/reg unwind, `-INT64_MIN` overflow guard, `O_MAP` eval scan, impure `switch` case snapshot, and `pass_thread_jumps` short-jump retargeting.
+- **`yield_queue` O(1) priority buckets (`ascript_rt.h`, `ascript_rt_host.cpp`)**: replaced `std::list` O(N) `pop_max()` scan with `std::map<uint_32, std::deque<yield_request*>>` + separate delayed vector (`seq`-ordered `clear()`), skipping `steady_clock::now()` when no expiry/delay is set and skipping `notify_one()` when no waiter is sleeping. `yield_burst` improves from 109 k/s to **2.77 M/s** (0.36 us/event).
+- **Verification & compatibility**: no `.axp` `vtype` change, no public API or ABI break (SONAME stays `.so.2.1`, patch bump only). `script_bench` (weights v4, `g++ -O3 -march=native`) weighted GEOMEAN improves from `61.8 / 83.5 / 45.8` (`2.1.0`) to **`32.6 / 37.4 / 28.4`** (`2.1.1`, -47.2% total); `alxscpt_test` 1255/1255 PASS; ASan/UBSan libFuzzer 4×2h (13.94M execs, 0 crash) + 9,960-file differential check against `063b4ae` (0 regressions).
+
+Version ALXLIB 2.1.0 → 2.1.1.

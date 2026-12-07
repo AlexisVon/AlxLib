@@ -188,9 +188,9 @@ namespace alx {
         /**
          * \brief What fired a hook callback; hook_info::info carries the payload
          *
-         * Every event but exec is delivered regardless of the checkpoint interval. A callback
-         * that returns false interrupts the run -- for import and link the statement simply does
-         * not happen and the script gets no chance to catch that, it only stops.
+         * Every event except exec is delivered regardless of the checkpoint interval. Returning
+         * false on any event raises an uncatchable InterruptedError and stops the run; for
+         * import, link and verify the pending load or decode does not proceed.
          */
         enum class hook_event {
             /// Instruction checkpoint every hook_interval instructions; info = checkpoints so far

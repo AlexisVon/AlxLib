@@ -837,7 +837,7 @@ try {
 | `VersionError` | the .axp version tag does not match the engine |
 | `NativeError` | a wrapped C++ native exception (resource errors are not in this class, see above) |
 | `NavError` | reverse navigation past the entity tree depth |
-| `InterruptedError` | the host hook forced an interrupt (uncatchable, a script's try/catch cannot swallow it; see engine interface semantics · execution interrupt hook) |
+| `InterruptedError` | the host stopped the run (`set_interrupt()` or any hook returning `false`; uncatchable by script `try/catch`) |
 | `YieldError` | the yield service (§9.4): a `yield()` during module init, or one past `engine_config::yield_nest` (both thrown into the script, catchable; the latter reads `nested yield`), or a delivery refused or ended by the service (`no main fiber` / `yield full` / `expired` / `cleared` / `not executed` / `nested yield` uncaught) — those travel inside the delivery's own future, not into the script |
 
 <div style="page-break-after: always;"></div>
@@ -1886,26 +1886,29 @@ delete eng;
 The host attaches one callback through `set_hook`: resource control (interrupting exec on a checkpoint budget, gating import/link loads) + breakpoint debugging (`trap()`) + run-time data inspection (the `wkdt` read-only execution view). **Inside the callback no engine method may be touched** (exec/compile/reset/set_hook and so on) — once one is called, hkdt and every query result are no longer guaranteed; the queries are pure reads with no re-entry.
 
 ```cpp
-enum class hook_event { exec, import, link, trap, debug };
-// exec:        instruction checkpoint (info = checkpoints so far; false → interrupt, InterruptedError is uncatchable)
-// import/link: a load request (info = the resolved absolute path; a module embedded by -c --embed reports its internal `@<key>` name instead; false → refuse)
-// trap:        a script breakpoint (info = {here: position map, args?}; false → interrupt)
-// debug:       a statement boundary for position tracking (info empty; read wkdt_pos(); needs debug_enable)
+enum class hook_event { exec, import, link, trap, debug, verify };
+// exec:        instruction checkpoint (info = checkpoints so far)
+// import/link: a load request (info = resolved absolute path, or `@<key>` for an embedded module)
+// trap:        a script breakpoint (info = {here: position map, args?})
+// debug:       a statement boundary (info empty; read wkdt_pos(); needs debug_enable)
+// verify:      a compiled .axp is about to be decoded (info = {path, encrypted, desc}; write key to *key when encrypted)
+// Any event returning false (or throwing) raises an uncatchable InterruptedError and aborts the run.
 
 struct hook_info {
     hook_event type;
     variant info;           // event payload (see above)
     std::string* desc;      // reason for a refusal/interrupt: write *desc, the engine reads the last write
+    bytes* key;             // verify key output slot (non-null only on verify when encrypted is true)
     void* hkdt;             // host data handed to set_hook, forwarded on every event; the engine never dereferences it — its lifetime is the host's (valid while installed)
     const void* wkdt;       // read-only execution view (valid during the callback only)
     uint_64 freq;           // checkpoint frequency: the engine fills in the current interval, the callback may change it (the only back channel)
 };
 using hook_fn = bool (*)(hook_info& _info);
 
-eng->set_hook(fn, ud, interval);  // interval=0 → no exec events (trap/gating still apply); fn=nullptr → off
+eng->set_hook(fn, ud, interval);  // interval=0 → no exec events (other events still fire); fn=nullptr → off
 ```
 
-**trap breakpoints**: a script's `trap()` / `trap(x)` is explicit instrumentation, and every call fires the trap event (not limited by the interval); `info = {here: posmap, args?}` — `here` is always present ({row, col, ofst, file}), `args` only when an argument was given; **with no hook no argument is evaluated at all** (the same no-op semantics as §9.3b, zero side effects). No hook attached → no-op. A callback returning false → an uncatchable interrupt; **a callback throwing a C++ exception → likewise an interrupt** (desc gets "hook callback threw exception").
+**trap breakpoints**: a script's `trap()` / `trap(x)` fires `hook_event::trap` regardless of `interval`; `info = {here: posmap, args?}` (`args` present only when given). With no hook attached, it is a no-op and the argument is not evaluated. Returning `false` (or throwing a C++ exception, which sets `desc` to `"hook callback threw exception"`) raises an uncatchable `InterruptedError`.
 
 **The freq back channel (single-stepping)**: writing `freq` inside the callback changes the checkpoint frequency (m_insn has been zeroed, counting restarts from zero after the return) — `freq = 1` is single-step (the next instruction fires an exec checkpoint), `freq = 0` turns exec events off (trap is unaffected). freq is a **persistent setting the engine does not restore** (it survives a script exception until the host writes it again). Step/step-out actions are implemented on the host side: step out = `freq = 1` plus observing `wkfm_size()` grow shallower at each checkpoint (deciding on function-frame boundaries with `wkfm_func() != "?"`). **The engine provides no instruction position information** — an exec checkpoint has only a sequence number, and positions come from trap anchors.
 
@@ -2126,8 +2129,8 @@ eng->set_hook(my_hook, &host_state, 1000);  // one exec event per ~1000 checkpoi
 ```
 
 - **Deterministic timeout pattern**: the `info` of an exec event is the checkpoint sequence number (one per interval); comparing it against a budget and returning false when over → exec short-circuits at once and returns `InterruptedError` (`result.error`) — the same budget gives the same result, with no wall-clock jitter and no watchdog thread needed
-- **Load gating (a hard firewall)**: import/link fires an event for every load request (`info` = the resolved absolute path — for an embedded module its internal `@<key>` name; embedded modules pass through the gate as well). **The hook is a firewall: any event returning false is an interrupt** — a gate refusal and a timeout interrupt are both `InterruptedError` (`result.value = "execution interrupted — <desc>"`) and uncatchable; a script has no way whatsoever around the firewall (there is no "catchable refusal")
-- **An exec interrupt is uncatchable**: a script's `try/catch` cannot swallow an interrupt (the flag short-circuits, and the catch body short-circuits the same way); when the interrupt lands mid-expression, a throw from the in-flight op is likewise caught by the exit path and reported as InterruptedError
+- **Load and verify gating (a hard firewall)**: `import`/`link` fires on every load request (`info` = resolved absolute path, or `@<key>` for an embedded module); `verify` fires before decoding a compiled `.axp`. **Any event returning `false` raises an uncatchable `InterruptedError`** (`result.value = "execution interrupted — <desc>"`) and aborts the pending load/decode — there is no catchable refusal.
+- **All engine interrupts are uncatchable**: whether raised by `set_interrupt()` or by any hook event returning `false`, script `try/catch` cannot swallow it, and any exception thrown by an in-flight op is superseded by `InterruptedError` at the exit.
 - **The source is indistinguishable**: an interrupt may occur anywhere in this exec, or the host may have interrupted one module's init so that a later import fails with InterruptedError as well (a host retry can recover) — the script sees it identically either way, and there is no need or ability to tell them apart
 - **Callback constraints**: no engine API may be called inside the hook (the same red line as the event callbacks: read-only observation + return a bool); the `_ud` lifetime is the host's responsibility (it must be valid while installed)
 - each engine is independent; the budget resets per exec. The script side has no way to sense or trigger any of this — a script that wants to stop by itself just uses a top-level `return`
@@ -2212,7 +2215,7 @@ eng->get_csys().connect([](uint_64 tid, const std::string& s) {
 
 | Method | Description |
 |------|------|
-| `set_hook(fn, ud, interval)` | the unified resource control hook (a hard firewall): one exec event per interval checkpoints; an import/link event per load request. **Any event returning false is an interrupt** (InterruptedError, uncatchable). fn=null → off; no engine API may be called inside the hook |
+| `set_hook(fn, ud, interval)` | unified control hook: `exec` every `interval` checkpoints, plus `import`/`link`/`verify`/`trap`/`debug`. **Any event returning `false` raises an uncatchable `InterruptedError`**. `fn=null` → off; no engine API may be called inside the hook |
 | `set_pipe(in, out, in_ud, out_ud)` | set the IO pipes (the engine never calls them, it only stores the handles for the user to keep and redirect with); null = host default (stdio) |
 | `is_running()` | cross-thread query: true while an entry is running — `exec()` or `call()` (an atomic load) |
 | `set_interrupt()` | cross-thread interrupt: sets the interrupt flag, honoured at the next checkpoint (an atomic store) |

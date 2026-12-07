@@ -304,15 +304,16 @@ void set_hook(hook_fn _fn, void* _ud, uint_64 _interval);
 // hook_fn = bool (*)(hook_info&); returning false = interrupt the run
 ```
 
-| `hook_event` | Fires on | `info` holds | Effect of returning `false` |
-|---|---|---|---|
-| `exec` | an instruction checkpoint | checkpoints fired so far | an interrupt (`InterruptedError`) |
-| `import` | a module load about to happen | the resolved path | an **uncatchable interrupt** |
-| `link` | a dynamic library load about to happen | the resolved path | an **uncatchable interrupt** |
-| `trap` | a script called `trap(...)` | `{here: posmap, args?}` | an interrupt |
-| `debug` | once per statement (needs `set_debug_enable(true)`) | empty — the position goes through `wkdt_pos()` | an interrupt |
-| `verify` | a compiled `.axp` is about to be decoded (`exec` or first `import` load) | `{path, encrypted, desc}` (`hook_info::key` non-null when `encrypted`) | an **uncatchable interrupt** |
+| `hook_event` | Fires on | `info` holds |
+|---|---|---|
+| `exec` | an instruction checkpoint | checkpoints fired so far |
+| `import` | a module load about to happen | the resolved path |
+| `link` | a dynamic library load about to happen | the resolved path |
+| `trap` | a script called `trap(...)` | `{here: posmap, args?}` |
+| `debug` | once per statement (needs `set_debug_enable(true)`) | empty — the position goes through `wkdt_pos()` |
+| `verify` | a compiled `.axp` is about to be decoded (`exec` or first `import` load) | `{path, encrypted, desc}` (`hook_info::key` non-null when `encrypted`) |
 
+- Returning `false` on **any** event (or throwing a C++ exception from the callback) raises an **uncatchable interrupt** (`InterruptedError`) immediately and aborts the run; for `import`, `link` and `verify`, the pending load or decode does not proceed.
 - `_interval` is the checkpoint interval; `0` means **no `exec` events at all**. A callback may rewrite the interval that follows through `hook_info::freq`. `import`/`link`/`trap`/`debug`/`verify` are **not limited by the interval**.
 - On `verify`, the hook may reject plaintext `.axp` binaries (`encrypted == false`) by returning `false`; when `encrypted == true`, the hook writes the secret/key into `*hook_info::key` and returns `true` (internal HKDF-SHA256 + AES-256-GCM decrypts and authenticates the payload; missing/wrong key or tampered data fails with `ImportError`). Without a hook installed, plaintext `.axp` binaries are allowed and encrypted ones fail with `ImportError`. Imported `.axp` modules are cached in `res_mng`, so `verify` fires once on first load.
 - The `debug` event arrives once per statement: a host that does not care should filter on `info.type` and return on the callback's first line. A hook installed with `debug_enable` on means one callback per statement (negligible in volume, but worth knowing).

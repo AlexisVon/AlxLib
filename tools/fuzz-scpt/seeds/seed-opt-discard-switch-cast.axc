@@ -1,0 +1,30 @@
+var str = "";
+for (var i = 0; i < 12; ++i) {
+    str += "a";
+    str += string(i % 10);
+}
+
+var b1 = string(0, 16) + string(-42, 16) + string(255, 2) + string(63, 8);
+
+def sw_val(n) {
+    var a = n;
+    switch (a) {
+        case (++a): a += 100; break;
+        case 2: a += 5; break;
+        default: a += 1;
+    }
+}
+
+def loop_val() {
+    var a = 1;
+    while (true) {
+        a += 2;
+        break;
+    }
+}
+
+var dm = map{"a": map{"b": 1}};
+dm.a = dm;
+dm = dm.a;
+
+sw_val(2) + loop_val() + str[null] + b1[null];

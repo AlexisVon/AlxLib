@@ -81,29 +81,45 @@ namespace alx {
             std::promise<result> pro;
             std::future<result> fut = pro.get_future();
             bool accepted = false;
-            bool ready = false;
+            bool should_wake = false;
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
                 size_t max = m_limit.load(std::memory_order_relaxed);
-                if (!max || m_queue.size() < max) {
-                    auto now = std::chrono::steady_clock::now();
+                if (!max || m_total < max) {
                     std::chrono::steady_clock::time_point ttd{};
-                    if (_expiry_ms) ttd = now + std::chrono::milliseconds(_expiry_ms);
                     std::chrono::steady_clock::time_point nbf{};
-                    if (_delay_ms) nbf = now + std::chrono::milliseconds(_delay_ms);
-                    ready = !_delay_ms;
-                    // the list node first, the request second: whichever allocation fails leaves the
-                    // args untouched (new allocates before it initializes; the moves are noexcept)
-                    m_queue.push_back(nullptr);
-                    try {
-                        m_queue.back() = new yield_request{std::move(_name), std::move(_args), ttd, nbf,
-                                                           std::move(pro), _pri};
-                    } catch (...) {
-                        auto it = m_queue.end();
-                        --it;
-                        m_queue.erase(it);
-                        throw;
+                    if (_expiry_ms || _delay_ms) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (_expiry_ms) ttd = now + std::chrono::milliseconds(_expiry_ms);
+                        if (_delay_ms) nbf = now + std::chrono::milliseconds(_delay_ms);
                     }
+                    uint_64 seq = ++m_next_seq;
+                    // Reserve container slot first so allocation failure leaves _args untouched
+                    if (_delay_ms) {
+                        m_delayed.push_back(nullptr);
+                        try {
+                            m_delayed.back() = new yield_request{
+                                std::move(_name), std::move(_args), ttd, nbf, std::move(pro), _pri,
+                                seq};
+                        } catch (...) {
+                            m_delayed.pop_back();
+                            throw;
+                        }
+                    } else {
+                        auto& dq = m_ready[_pri];
+                        dq.push_back(nullptr);
+                        try {
+                            dq.back() = new yield_request{std::move(_name), std::move(_args), ttd,
+                                                          nbf, std::move(pro), _pri, seq};
+                        } catch (...) {
+                            dq.pop_back();
+                            if (dq.empty()) m_ready.erase(_pri);
+                            throw;
+                        }
+                        should_wake = (m_waiters > 0);
+                    }
+                    ++m_total;
+                    if (_expiry_ms) ++m_expiring;
                     accepted = true;
                 }
             }
@@ -111,68 +127,147 @@ namespace alx {
                 pro.set_value(result{variant(std::string("yield full")), 0, error_type::YieldError});
                 return fut;
             }
-            if (ready) m_cv.notify_one();
+            if (should_wake) m_cv.notify_one();
             return fut;
         }
 
         yield_request* yield_queue::pop_max() {
             std::lock_guard<std::mutex> lk(m_mtx);
-            auto best = m_queue.end();
-            for (auto it = m_queue.begin(); it != m_queue.end(); ++it) {
-                // a waiting entry is not a candidate; the heartbeat makes it eligible
-                if ((*it)->nbf != std::chrono::steady_clock::time_point{}) continue;
-                if (best == m_queue.end() || (*it)->pri > (*best)->pri) {
-                    best = it;
-                    // nothing can outrank it, so the earliest maximum is already in hand
-                    if ((*it)->pri == std::numeric_limits<uint_32>::max()) break;
-                }
-            }
-            if (best == m_queue.end()) return nullptr;
-            yield_request* req = *best;
-            m_queue.erase(best);
+            if (m_ready.empty()) return nullptr;
+            auto it = std::prev(m_ready.end());
+            auto& dq = it->second;
+            yield_request* req = dq.front();
+            dq.pop_front();
+            if (dq.empty()) m_ready.erase(it);
+            --m_total;
+            if (req->ttd != std::chrono::steady_clock::time_point{}) --m_expiring;
             return req;
         }
 
         void yield_queue::tick(std::chrono::steady_clock::time_point _now) {
-            std::list<yield_request*> dead;
-            bool ready = false;
+            std::vector<yield_request*> dead;
+            bool should_wake = false;
             {
                 std::unique_lock<std::mutex> lk(m_mtx, std::try_to_lock);
-                // a locked queue is skipped; the next pass catches up
                 if (!lk.owns_lock()) return;
-                for (auto it = m_queue.begin(); it != m_queue.end();) {
-                    // expiry wins over eligibility when both land in the same pass
-                    if (expired(**it, _now)) {
-                        dead.push_back(*it);
-                        it = m_queue.erase(it);
+                if (m_expiring == 0 && m_delayed.empty()) return;
+
+                if (m_expiring > 0) {
+                    for (auto mit = m_ready.begin(); mit != m_ready.end();) {
+                        auto& dq = mit->second;
+                        for (auto it = dq.begin(); it != dq.end();) {
+                            if (expired(**it, _now)) {
+                                dead.push_back(*it);
+                                it = dq.erase(it);
+                                --m_total;
+                                --m_expiring;
+                            } else {
+                                ++it;
+                            }
+                        }
+                        if (dq.empty()) mit = m_ready.erase(mit);
+                        else ++mit;
+                    }
+                }
+
+                bool any_ready = false;
+                for (size_t i = 0; i < m_delayed.size();) {
+                    yield_request* req = m_delayed[i];
+                    // Expiry wins over eligibility when both land in the same pass
+                    if (expired(*req, _now)) {
+                        dead.push_back(req);
+                        m_delayed[i] = m_delayed.back();
+                        m_delayed.pop_back();
+                        --m_total;
+                        --m_expiring;
                         continue;
                     }
-                    if ((*it)->nbf != std::chrono::steady_clock::time_point{} && (*it)->nbf <= _now) {
-                        (*it)->nbf = std::chrono::steady_clock::time_point{};
-                        ready = true;
+                    if (req->nbf <= _now) {
+                        req->nbf = std::chrono::steady_clock::time_point{};
+                        m_delayed[i] = m_delayed.back();
+                        m_delayed.pop_back();
+                        auto& dq = m_ready[req->pri];
+                        auto pos = std::lower_bound(
+                            dq.begin(), dq.end(), req->seq,
+                            [](const yield_request* _a, uint_64 _seq) { return _a->seq < _seq; });
+                        dq.insert(pos, req);
+                        any_ready = true;
+                        continue;
                     }
-                    ++it;
+                    ++i;
                 }
+                if (any_ready && m_waiters > 0) should_wake = true;
             }
             for (yield_request* req : dead) {
                 req->ret.set_value(result{variant(std::string("expired")), 0, error_type::YieldError});
                 delete req;
             }
-            if (ready) m_cv.notify_all();
+            if (should_wake) m_cv.notify_all();
         }
 
         uint_64 yield_queue::clear(uint_32 _priority, uint_64 _maxcnt) {
-            std::list<yield_request*> gone;
+            std::vector<yield_request*> gone;
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
-                for (auto it = m_queue.begin(); it != m_queue.end();) {
-                    if ((*it)->pri > _priority) {
-                        ++it;
-                        continue;
+                if (_maxcnt == 0) {
+                    for (auto mit = m_ready.begin(); mit != m_ready.end() && mit->first <= _priority;) {
+                        for (yield_request* req : mit->second) {
+                            gone.push_back(req);
+                            --m_total;
+                            if (req->ttd != std::chrono::steady_clock::time_point{}) --m_expiring;
+                        }
+                        mit = m_ready.erase(mit);
                     }
-                    gone.push_back(*it);
-                    it = m_queue.erase(it);
-                    if (_maxcnt && static_cast<uint_64>(gone.size()) >= _maxcnt) break;
+                    for (size_t i = 0; i < m_delayed.size();) {
+                        if (m_delayed[i]->pri <= _priority) {
+                            yield_request* req = m_delayed[i];
+                            gone.push_back(req);
+                            m_delayed[i] = m_delayed.back();
+                            m_delayed.pop_back();
+                            --m_total;
+                            if (req->ttd != std::chrono::steady_clock::time_point{}) --m_expiring;
+                        } else {
+                            ++i;
+                        }
+                    }
+                } else {
+                    while (static_cast<uint_64>(gone.size()) < _maxcnt) {
+                        uint_64 best_seq = std::numeric_limits<uint_64>::max();
+                        auto best_ready = m_ready.end();
+                        size_t best_delayed = m_delayed.size();
+
+                        for (auto mit = m_ready.begin();
+                             mit != m_ready.end() && mit->first <= _priority; ++mit) {
+                            if (!mit->second.empty() && mit->second.front()->seq < best_seq) {
+                                best_seq = mit->second.front()->seq;
+                                best_ready = mit;
+                            }
+                        }
+                        for (size_t i = 0; i < m_delayed.size(); ++i) {
+                            if (m_delayed[i]->pri <= _priority && m_delayed[i]->seq < best_seq) {
+                                best_seq = m_delayed[i]->seq;
+                                best_ready = m_ready.end();
+                                best_delayed = i;
+                            }
+                        }
+                        if (best_ready != m_ready.end()) {
+                            yield_request* req = best_ready->second.front();
+                            best_ready->second.pop_front();
+                            if (best_ready->second.empty()) m_ready.erase(best_ready);
+                            gone.push_back(req);
+                            --m_total;
+                            if (req->ttd != std::chrono::steady_clock::time_point{}) --m_expiring;
+                        } else if (best_delayed < m_delayed.size()) {
+                            yield_request* req = m_delayed[best_delayed];
+                            m_delayed[best_delayed] = m_delayed.back();
+                            m_delayed.pop_back();
+                            gone.push_back(req);
+                            --m_total;
+                            if (req->ttd != std::chrono::steady_clock::time_point{}) --m_expiring;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
             for (yield_request* req : gone) {
@@ -183,10 +278,18 @@ namespace alx {
         }
 
         void yield_queue::drain(error_type _type, const std::string& _msg) {
-            std::list<yield_request*> all;
+            std::vector<yield_request*> all;
             {
                 std::lock_guard<std::mutex> lk(m_mtx);
-                all.swap(m_queue);
+                all.reserve(m_total);
+                for (auto& kv : m_ready) {
+                    for (yield_request* req : kv.second) all.push_back(req);
+                }
+                m_ready.clear();
+                for (yield_request* req : m_delayed) all.push_back(req);
+                m_delayed.clear();
+                m_total = 0;
+                m_expiring = 0;
             }
             for (yield_request* req : all) {
                 req->ret.set_value(result{variant(_msg), 0, _type});
@@ -197,11 +300,13 @@ namespace alx {
         void yield_queue::wait_for_item(std::chrono::steady_clock::time_point _deadline,
                                         const std::atomic<bool>& _stop) {
             std::unique_lock<std::mutex> lk(m_mtx);
+            ++m_waiters;
+            struct waiter_guard {
+                uint_32& w;
+                ~waiter_guard() { --w; }
+            } wg{m_waiters};
             m_cv.wait_until(lk, _deadline, [&] {
-                if (_stop.load(std::memory_order_relaxed)) return true;
-                for (const yield_request* req : m_queue)
-                    if (req->nbf == std::chrono::steady_clock::time_point{}) return true;
-                return false;
+                return _stop.load(std::memory_order_relaxed) || !m_ready.empty();
             });
         }
 
@@ -378,7 +483,9 @@ namespace alx {
                     throw script_exception{error_type::ArgError,
                                            std::string("yield: maxcnt must not be negative")};
             }
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(time_ms);
+            std::chrono::steady_clock::time_point deadline{};
+            if (time_ms > 0)
+                deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(time_ms);
 
             context_guard pose(_w);
 
@@ -397,8 +504,13 @@ namespace alx {
                     hard_stop(nullptr);
                     return variant();
                 }
-                auto now = std::chrono::steady_clock::now();
-                if (time_ms > 0 && now >= deadline) break;
+                std::chrono::steady_clock::time_point now{};
+                bool has_now = false;
+                if (time_ms > 0) {
+                    now = std::chrono::steady_clock::now();
+                    has_now = true;
+                    if (now >= deadline) break;
+                }
                 if (max_cnt > 0 && served >= static_cast<size_t>(max_cnt)) break;
                 yield_request* req = _w.m_yq.pop_max();
                 if (!req) {
@@ -406,10 +518,17 @@ namespace alx {
                     _w.m_yq.wait_for_item(deadline, _w.m_interrupted);
                     continue;
                 }
-                if (yield_queue::expired(*req, now)) {
-                    req->ret.set_value(result{variant(std::string("expired")), 0, error_type::YieldError});
-                    delete req;
-                    continue;
+                if (req->ttd != std::chrono::steady_clock::time_point{}) {
+                    if (!has_now) {
+                        now = std::chrono::steady_clock::now();
+                        has_now = true;
+                    }
+                    if (req->ttd <= now) {
+                        req->ret.set_value(
+                            result{variant(std::string("expired")), 0, error_type::YieldError});
+                        delete req;
+                        continue;
+                    }
                 }
 
                 std::string name = std::move(req->name);
@@ -429,9 +548,10 @@ namespace alx {
                 } else {
                     call_ctx cw;
                     cw.ca = ca;
-                    cw.name = name;
+                    cw.name = std::move(name);
                     cw.args = std::move(args);
-                    res = _w.run_entry(std::chrono::steady_clock::now(), &walker::entry_call, &cw);
+                    auto call_t0 = has_now ? now : std::chrono::steady_clock::now();
+                    res = _w.run_entry(call_t0, &walker::entry_call, &cw);
                     // an error path leaves the serviced call's frames behind; drop them inner-first
                     _w.state.unwind_frames();
                 }

@@ -79,11 +79,13 @@ namespace alx {
 
             // Set by the engine when the native is reached through an area; stays null for a plain $name() call
             link_area* m_area = nullptr;
+            bool returned() const { return m_returned; }
 
         private:
             variant* const* m_args;
             size_t m_argc;
             variant* m_ret;
+            bool m_returned = false;
         };
 
         // LINK_LOAD and LINK_CREATE: the store face plus native binding

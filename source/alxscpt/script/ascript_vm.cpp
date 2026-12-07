@@ -107,7 +107,7 @@ namespace alx {
             ALX_NOINL variant* vm_var_ptr_ic_slow(walker& _w, vm_state& _vm, const bc_proto* _proto,
                                                   uint_32 _pc, const std::string& _name) {
                 impl_import* ent = _w.state.current;
-                if (!_vm.frames.empty()) _vm.frames.back().pc = _pc + 1;
+                if (!_vm.frames.empty()) _vm.frames.back().pc = (_pc & 0x0FFFFFFFu) + 1;
                 variant* p = _w.state.var_ptr(_name);
                 if (p && ent && _proto->uid) {
                     auto& data = ent->m_store.m_data;
@@ -341,6 +341,54 @@ namespace alx {
                 return vm_index_lvalue_slow(_v, _key);
             }
 
+            ALX_NOINL void vm_index_get_slow(variant& _dst, const variant& _ov,
+                                             const variant& _kv) {
+                if (_ov.is<bytes>() && _kv.is<int_64>()) {
+                    const bytes& b = _ov.to<bytes>();
+                    int_64 idx = _kv.to<int_64>();
+                    if (idx == -1) idx = static_cast<int_64>(b.size()) - 1;
+                    if (idx < 0 || static_cast<size_t>(idx) >= b.size())
+                        throw script_exception{error_type::IndexError,
+                                               std::string("bytes index out of range")};
+                    vm_set_int(_dst, static_cast<int_64>(b[static_cast<size_t>(idx)]));
+                    return;
+                }
+                if (_kv.null()) {
+                    if (_ov.is<varvec>()) {
+                        vm_set_int(_dst, static_cast<int_64>(_ov.to<varvec>().size()));
+                        return;
+                    }
+                    if (_ov.is<bytes>()) {
+                        vm_set_int(_dst, static_cast<int_64>(_ov.to<bytes>().size()));
+                        return;
+                    }
+                    if (_ov.is<std::string>()) {
+                        vm_set_int(_dst, static_cast<int_64>(_ov.to<std::string>().size()));
+                        return;
+                    }
+                    if (_ov.is<varmap>()) {
+                        vm_set_int(_dst, static_cast<int_64>(_ov.to<varmap>().size()));
+                        return;
+                    }
+                    if (_ov.is<varlst>()) {
+                        vm_set_int(_dst, static_cast<int_64>(_ov.to<varlst>().size()));
+                        return;
+                    }
+                }
+                _dst = walker::index_get_val(_ov, _kv);
+            }
+
+            ALX_NOINL void vm_index_set_slow(variant& _ov, const variant& _kv, variant& _vv,
+                                             impl_import* _ent, bool _ovf) {
+                if (_ov.is<varvec>() && _kv.null()) {
+                    auto& vec = _ov.as<varvec>();
+                    vec.push_back(_vv);
+                    bind_owner(vec.back(), _ent);
+                    return;
+                }
+                _vv = walker::index_set_val(_ov, _kv, std::move(_vv), _ent, _ovf);
+            }
+
             ALX_FCINL void vm_index_get_fast(variant& _dst, const variant& _ov,
                                              const variant& _kv) {
                 if (_ov.is<varvec>() && _kv.is<int_64>()) {
@@ -368,7 +416,7 @@ namespace alx {
                                                std::string("map key not found: ") + ks};
                     }
                 } else {
-                    _dst = walker::index_get_val(_ov, _kv);
+                    vm_index_get_slow(_dst, _ov, _kv);
                 }
             }
 
@@ -389,7 +437,7 @@ namespace alx {
                     vm_copy_fast(slot, _vv);
                     bind_owner(slot, _ent);
                 } else {
-                    _vv = walker::index_set_val(_ov, _kv, std::move(_vv), _ent, _ovf);
+                    vm_index_set_slow(_ov, _kv, _vv, _ent, _ovf);
                 }
             }
 
@@ -500,12 +548,130 @@ namespace alx {
                 return walker::op_iload(node, _w);
             }
 
-            ALX_NOINL variant vm_op_remove_var(walker& _w, const variant& _k, uint_8 _f) {
+            ALX_NOINL variant vm_op_remove_var(walker& _w, vm_state& _vm, const bc_proto* _proto,
+                                               uint_32 _pc, const variant& _k, uint_8 _f) {
                 if (_f == 0) return variant(walker::remove_name(_k, _w));
+                if (_k.is_vec()) {
+                    const varvec& kv = _k.to<varvec>();
+                    // Fast path for `remove vec[const_int]` (e.g. `remove stk[-1]`)
+                    if (kv.size() == 3 && kv[0].is<OPTYPE>() &&
+                        static_cast<op_enum>(kv[0].to<OPTYPE>()) == O_INDEX && kv[1].is_vec()) {
+                        const varvec& base = kv[1].to<varvec>();
+                        if (base.size() == 2 && base[0].is<OPTYPE>() &&
+                            static_cast<op_enum>(base[0].to<OPTYPE>()) == O_LOAD &&
+                            base[1].is<std::string>()) {
+                            bool has_idx = false;
+                            int_64 idx = 0;
+                            if (kv[2].is<int_64>()) {
+                                idx = kv[2].to<int_64>();
+                                has_idx = true;
+                            } else if (kv[2].is_vec()) {
+                                const varvec& iv = kv[2].to<varvec>();
+                                if (iv.size() == 2 && iv[0].is<OPTYPE>() &&
+                                    static_cast<op_enum>(iv[0].to<OPTYPE>()) == O_UMINUS &&
+                                    iv[1].is<int_64>() && iv[1].to<int_64>() != min_int_64) {
+                                    idx = -iv[1].to<int_64>();
+                                    has_idx = true;
+                                }
+                            }
+                            if (has_idx) {
+                                variant* pv = vm_var_ptr_ic(_w, _vm, _proto, _pc,
+                                                            base[1].to<std::string>());
+                                if (pv && pv->is<varvec>()) {
+                                    auto& vec = pv->as<varvec>();
+                                    if (idx == -1) idx = static_cast<int_64>(vec.size()) - 1;
+                                    if (idx >= 0 && static_cast<size_t>(idx) < vec.size()) {
+                                        if (static_cast<size_t>(idx) + 1 == vec.size())
+                                            vec.pop_back();
+                                        else
+                                            vec.erase(vec.begin() + static_cast<size_t>(idx));
+                                        return variant(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 varvec remove_node;
                 remove_node.push_back(variant(static_cast<OPTYPE>(O_REMOVE)));
                 remove_node.push_back(_k);
                 return walker::op_remove(remove_node, _w);
+            }
+
+            ALX_NOINL void vm_op_dot_get(walker& _w, vm_state& _vm, const bc_proto* _proto,
+                                         uint_32 _pc, variant& _dst, const varvec& _tree) {
+                const size_t n = _tree.size();
+                if (n >= 3 && _tree[1].is<std::string>()) {
+                    variant* cur =
+                        vm_var_ptr_ic(_w, _vm, _proto, _pc, _tree[1].to<std::string>());
+                    if (cur && cur->is<varmap>()) {
+                        size_t i = 2;
+                        for (; i < n; ++i) {
+                            if (!_tree[i].is<std::string>()) {
+                                cur = nullptr;
+                                break;
+                            }
+                            cur = cur->as<varmap>().peek(_tree[i].to<std::string>());
+                            if (!cur) break;
+                            if (i + 1 < n && !cur->is<varmap>()) {
+                                cur = nullptr;
+                                break;
+                            }
+                        }
+                        if (cur && !cur->is<anyptr>()) {
+                            if (cur->is<int_64>()) vm_set_int(_dst, cur->to<int_64>());
+                            else if (cur->is<double>()) vm_set_double(_dst, cur->to<double>());
+                            else if (cur->is<bool>()) vm_set_bool(_dst, cur->to<bool>());
+                            else {
+                                // Copy through a temporary so `_dst = _dst.field` cannot UAF `*cur`
+                                variant tmp = *cur;
+                                _dst = std::move(tmp);
+                            }
+                            return;
+                        }
+                    }
+                }
+                _dst = walker::op_dot(_tree, _w);
+            }
+
+            ALX_NOINL void vm_op_store_target(walker& _w, vm_state& _vm, const bc_proto* _proto,
+                                              uint_32 _pc, variant& _val, const varvec& _lhs) {
+                const size_t n = _lhs.size();
+                if (n >= 3 && _lhs[0].is<OPTYPE>() &&
+                    static_cast<op_enum>(_lhs[0].to<OPTYPE>()) == O_DOT &&
+                    _lhs[1].is<std::string>() && !_val.is<anyptr>()) {
+                    variant* cur =
+                        vm_var_ptr_ic(_w, _vm, _proto, _pc, _lhs[1].to<std::string>());
+                    if (cur && cur->is<varmap>()) {
+                        for (size_t i = 2; i + 1 < n; ++i) {
+                            if (!_lhs[i].is<std::string>()) {
+                                cur = nullptr;
+                                break;
+                            }
+                            cur = cur->as<varmap>().peek(_lhs[i].to<std::string>());
+                            if (!cur || !cur->is<varmap>()) {
+                                cur = nullptr;
+                                break;
+                            }
+                        }
+                        if (cur && _lhs[n - 1].is<std::string>()) {
+                            variant* slot =
+                                cur->as<varmap>().peek(_lhs[n - 1].to<std::string>());
+                            if (slot && !slot->is<anyptr>()) {
+                                if (_val.is<int_64>()) vm_set_int(*slot, _val.to<int_64>());
+                                else if (_val.is<double>()) vm_set_double(*slot, _val.to<double>());
+                                else if (_val.is<bool>()) vm_set_bool(*slot, _val.to<bool>());
+                                else {
+                                    // Copy through a temporary so `m.a = m` does not destroy `m.a` before reading `m`
+                                    variant tmp = _val;
+                                    *slot = std::move(tmp);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                _val = walker::store_target_val(_lhs, std::move(_val), _w);
             }
 
             ALX_NOINL variant vm_op_remove_ivar(walker& _w, const variant& _nv) {
@@ -1188,16 +1354,19 @@ namespace alx {
                                           size_t _argc) {
                 std::vector<variant*> hbuf(_argc);
                 for (size_t i = 0; i < _argc; ++i) hbuf[i] = &_R[_a + 1 + i];
-                if (!_R[_a].null()) _R[_a] = variant();
                 fwrap_native fw(hbuf.data(), _argc, &_R[_a], &_w.state.current->m_store, &_w);
                 _handler(fw);
+                if (!fw.returned() && !_R[_a].null()) _R[_a] = variant();
             }
 
-            ALX_NOINL void vm_op_excall_meta(walker& _w, native_func _handler, const variant& _kc,
+            ALX_NOINL void vm_op_excall_meta(walker& _w, vm_state& _vm, const bc_proto* _proto,
+                                             uint_32 _pc, native_func _handler, const variant& _kc,
                                              variant* _R, uint_16 _a) {
                 const varvec& pkg = _kc.to<varvec>();
                 const varvec& meta = pkg[1].to<varvec>();
                 const size_t n = meta.size();
+                static_assert(walker::call_arg_buf::INLINE_CAP <= 16,
+                              "4-bit arg index tag in vm_var_ptr_ic requires INLINE_CAP <= 16");
                 if (n <= walker::call_arg_buf::INLINE_CAP) {
                     variant* ptrs[walker::call_arg_buf::INLINE_CAP];
                     bool has_spread = false;
@@ -1214,16 +1383,18 @@ namespace alx {
                             }
                         } else {
                             const std::string& vname = meta[i].to<std::string>();
-                            variant* vp = _w.state.var_ptr(vname);
+                            // High 4 bits distinguish argument index within the same BC_EXCALL pc
+                            uint_32 ic_pc = _pc | (static_cast<uint_32>(i & 0xFu) << 28);
+                            variant* vp = vm_var_ptr_ic(_w, _vm, _proto, ic_pc, vname);
                             if (!vp) vm_throw_undef(vname);
                             ptrs[i] = vp;
                         }
                     }
                     if (!has_spread) {
-                        if (!_R[_a].null()) _R[_a] = variant();
                         fwrap_native fw(n ? ptrs : nullptr, n, &_R[_a],
                                         &_w.state.current->m_store, &_w);
                         _handler(fw);
+                        if (!fw.returned() && !_R[_a].null()) _R[_a] = variant();
                         return;
                     }
                 }
@@ -1386,7 +1557,7 @@ namespace alx {
             }
 
             ALX_NOINL variant vm_op_ncall(walker& _w, const variant& _kc, uint_8 _f,
-                                          variant* _args) {
+                                          variant* _args, variant* _regs = nullptr) {
                 const varvec* dot_ast = nullptr;
                 walker::call_arg_buf ab;
                 if (!(_f & 0x80u)) {
@@ -1396,9 +1567,125 @@ namespace alx {
                     const varvec& pkg = _kc.to<varvec>();
                     dot_ast = &pkg[0].to<varvec>();
                     const varvec& meta = pkg[1].to<varvec>();
-                    vm_build_arg_buf(_args, meta.size(), &meta, ab);
+                    vm_build_arg_buf(_args, meta.size(), &meta, ab, _regs);
                 }
                 return walker::invoke_dot(resolve_dot(*dot_ast, _w.state, 0), _w, ab);
+            }
+
+            ALX_NOINL int vm_op_ncall_dispatch(walker& _w, vm_state& _vm, const bc_proto* _proto,
+                                               uint_32 _pc, variant* _R, uint_16 _a, uint_8 _f,
+                                               const variant& _kc, bool _slow_step) {
+                const bool has_meta = (_f & 0x80u) != 0;
+                impl_import* ent = _w.state.current;
+                const call_able* ca = nullptr;
+                if (ent && _proto->uid) {
+                    vm_ic_call& ic = _vm.ic->ic_call[vm_ic_slot(_proto, _pc - 1)];
+                    if (ic.proto_id == _proto->uid && ic.pc == _pc - 1 && ic.ent == ent) {
+                        ca = ic.ca;
+                    } else {
+                        const varvec& da =
+                            has_meta ? _kc.to<varvec>()[0].to<varvec>() : _kc.to<varvec>();
+                        if (da.size() == 2 && da[0].is<OPTYPE>() &&
+                            static_cast<op_enum>(da[0].to<OPTYPE>()) == O_CURRENT &&
+                            da[1].is<std::string>()) {
+                            variant* p = ent->m_store.find(da[1].to<std::string>());
+                            if (p && p->is<anyptr>()) {
+                                const call_able* found = anyptr_ex<call_able>::as(p->to<anyptr>());
+                                if (found && found->is_bc() && found->home == -1 &&
+                                    found->home_vm == -1) {
+                                    ic.proto_id = _proto->uid;
+                                    ic.pc = _pc - 1;
+                                    ic.local_def_ver = _vm.ic->local_def_ver;
+                                    ic.ent = ent;
+                                    ic.ca = found;
+                                    ca = found;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ca) {
+                    bool fast_ok = true;
+                    variant* arg_ptr = _R + _a + 1;
+                    size_t argc = _f;
+                    if (has_meta) {
+                        const varvec& meta = _kc.to<varvec>()[1].to<varvec>();
+                        argc = meta.size();
+                        if (argc <= walker::call_arg_buf::INLINE_CAP) {
+                            for (size_t i = 0; i < argc; ++i) {
+                                if (meta[i].is<int_64>()) {
+                                    int_64 tag = meta[i].to<int_64>();
+                                    if (tag == 1) {
+                                        fast_ok = false;
+                                        break;
+                                    } else if (tag >= 2) {
+                                        const variant& src = _R[static_cast<uint_16>(tag - 2)];
+                                        if (src.is<anyptr>() &&
+                                            anyptr_ex<call_able>::as(src.to<anyptr>())) {
+                                            fast_ok = false;
+                                            break;
+                                        }
+                                        vm_copy_fast(_R[_a + 1 + i], src);
+                                    }
+                                } else {
+                                    const std::string& vname = meta[i].to<std::string>();
+                                    uint_32 ic_pc =
+                                        (_pc - 1) | (static_cast<uint_32>(i & 0xFu) << 28);
+                                    variant* vp = vm_var_ptr_ic(_w, _vm, _proto, ic_pc, vname);
+                                    if (!vp || (vp->is<anyptr>() &&
+                                                anyptr_ex<call_able>::as(vp->to<anyptr>()))) {
+                                        fast_ok = false;
+                                        break;
+                                    }
+                                    vm_copy_fast(_R[_a + 1 + i], *vp);
+                                }
+                            }
+                        } else {
+                            fast_ok = false;
+                        }
+                    }
+                    if (fast_ok) {
+                        _vm.frames.back().pc = _pc;
+                        if (_slow_step ? !_w.checkpoint()
+                                       : _w.m_interrupted.load(std::memory_order_relaxed))
+                            return -1;
+                        const bc_proto* callee_p = ca->m_proto;
+                        if (_w.m_cfg.max_stack > 0 && _vm.frames.size() >= _w.m_cfg.max_stack)
+                            vm_throw_err(error_type::StackError, "stack overflow");
+
+                        const uint_16 pre_scope = static_cast<uint_16>(_w.state.frames->size());
+                        _vm.frames.back().ret_reg = _a;
+
+                        vm_reg_mark rmark = _vm.regs.mark();
+                        variant* new_regs = _vm.regs.alloc(callee_p->max_regs);
+                        uint_64 bound_mask = 0;
+                        try {
+                            bound_mask = vm_bind_clean_params(callee_p, callee_p->name, false,
+                                                              new_regs, arg_ptr, argc, ent);
+                        } catch (...) {
+                            _vm.regs.rewind(rmark);
+                            throw;
+                        }
+                        vm_frame nf;
+                        nf.mod = ca->m_mod;
+                        nf.proto = callee_p;
+                        nf.callee = ca;
+                        nf.regs = new_regs;
+                        nf.reg_mark = rmark;
+                        nf.pc = 0;
+                        nf.param_mask = bound_mask;
+                        nf.reg_count = callee_p->max_regs;
+                        nf.ret_reg = 0;
+                        nf.scope_depth = pre_scope;
+                        nf.ent = ent;
+                        nf.is_clean = true;
+                        _vm.frames.push_back(std::move(nf));
+                        return 2;
+                    }
+                }
+                _vm.frames.back().pc = _pc;
+                _R[_a] = vm_op_ncall(_w, _kc, _f, _R + _a + 1, _R);
+                return 0;
             }
 
             ALX_NOINL variant vm_op_icall(walker& _w, const varvec& _meta,
@@ -1571,6 +1858,7 @@ namespace alx {
                             h.catch_var_k < f.proto->consts.size()) {
                             sf.var_map.set(f.proto->consts[h.catch_var_k].to<std::string>(),
                                            data_snap);
+                            sf.dirty = true;
                         }
                         _w.state.frames->push_back(std::move(sf));
                         ++_w.state.scope_ver;
@@ -1836,8 +2124,8 @@ namespace alx {
 
                             VM_OP(BC_REMOVE_VAR) : {
                                 _vm.frames.back().pc = pc;
-                                R[bc_get_a(ins)] =
-                                    vm_op_remove_var(_w, consts[bc_get_bx(ins)], bc_get_f(ins));
+                                R[bc_get_a(ins)] = vm_op_remove_var(
+                                    _w, _vm, proto, pc - 1, consts[bc_get_bx(ins)], bc_get_f(ins));
                             }
                             VM_NEXT();
 
@@ -1873,8 +2161,8 @@ namespace alx {
                             VM_OP(BC_STORE_TARGET) : {
                                 uint_16 a = bc_get_a(ins);
                                 _vm.frames.back().pc = pc;
-                                R[a] = walker::store_target_val(consts[bc_get_bx(ins)].to<varvec>(),
-                                                                std::move(R[a]), _w);
+                                vm_op_store_target(_w, _vm, proto, pc - 1, R[a],
+                                                   consts[bc_get_bx(ins)].to<varvec>());
                             }
                             VM_NEXT();
 
@@ -2432,16 +2720,16 @@ namespace alx {
                                     if (argc <= walker::call_arg_buf::INLINE_CAP) {
                                         variant* sbuf[walker::call_arg_buf::INLINE_CAP];
                                         for (size_t i = 0; i < argc; ++i) sbuf[i] = &R[a + 1 + i];
-                                        if (!R[a].null()) R[a] = variant();
                                         fwrap_native fw(argc ? sbuf : nullptr, argc, &R[a],
                                                         &_w.state.current->m_store, &_w);
                                         handler(fw);
+                                        if (!fw.returned() && !R[a].null()) R[a] = variant();
                                     } else {
                                         vm_excall_many(_w, handler, R, a, argc);
                                     }
                                 } else {
                                     _vm.frames.back().pc = pc;
-                                    vm_op_excall_meta(_w, handler, kc, R, a);
+                                    vm_op_excall_meta(_w, _vm, proto, pc - 1, handler, kc, R, a);
                                 }
                             }
                             VM_NEXT();
@@ -2462,16 +2750,17 @@ namespace alx {
 
                             VM_OP(BC_DOT_GET) : {
                                 _vm.frames.back().pc = pc;
-                                R[bc_get_a(ins)] =
-                                    walker::op_dot(consts[bc_get_bx(ins)].to<varvec>(), _w);
+                                vm_op_dot_get(_w, _vm, proto, pc - 1, R[bc_get_a(ins)],
+                                              consts[bc_get_bx(ins)].to<varvec>());
                             }
                             VM_NEXT();
 
                             VM_OP(BC_NCALL) : {
-                                const uint_16 a = bc_get_a(ins);
-                                _vm.frames.back().pc = pc;
-                                R[a] = vm_op_ncall(_w, consts[bc_get_bx(ins)], bc_get_f(ins),
-                                                   R + a + 1);
+                                int st = vm_op_ncall_dispatch(_w, _vm, proto, pc, R, bc_get_a(ins),
+                                                              bc_get_f(ins), consts[bc_get_bx(ins)],
+                                                              slow_step);
+                                if (st < 0) return variant();
+                                if (st == 2) sync_frame();
                             }
                             VM_NEXT();
 
@@ -2996,6 +3285,8 @@ namespace alx {
                     throw script_exception{error_type::NameError,
                                            std::string("Undefined: ") + *a.name};
                 vals.push_back(*p);
+            } else if (a.kind == walker::call_arg::V_REF) {
+                vals.push_back(*a.ref);
             } else {
                 vals.push_back(std::move(a.val));
             }

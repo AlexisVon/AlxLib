@@ -194,11 +194,21 @@ namespace alx {
 
         // A call site that drops the value passes no return slot, so m_ret is null there
         void fwrap_native::freturn(const variant& _v) {
-            if (m_ret) *m_ret = _v;
+            m_returned = true;
+            if (!m_ret || m_ret == &_v) return;
+            if (_v.is<int_64>() && m_ret->is<int_64>()) m_ret->as<int_64>() = _v.to<int_64>();
+            else if (_v.is<double>() && m_ret->is<double>()) m_ret->as<double>() = _v.to<double>();
+            else if (_v.is<bool>() && m_ret->is<bool>()) m_ret->as<bool>() = _v.to<bool>();
+            else *m_ret = _v;
         }
 
         void fwrap_native::freturn(variant&& _v) {
-            if (m_ret) *m_ret = std::move(_v);
+            m_returned = true;
+            if (!m_ret || m_ret == &_v) return;
+            if (_v.is<int_64>() && m_ret->is<int_64>()) m_ret->as<int_64>() = _v.to<int_64>();
+            else if (_v.is<double>() && m_ret->is<double>()) m_ret->as<double>() = _v.to<double>();
+            else if (_v.is<bool>() && m_ret->is<bool>()) m_ret->as<bool>() = _v.to<bool>();
+            else *m_ret = std::move(_v);
         }
 
         variant* fwrap_native::iload(const std::string& _key) {

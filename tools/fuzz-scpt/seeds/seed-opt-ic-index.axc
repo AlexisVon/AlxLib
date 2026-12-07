@@ -1,0 +1,30 @@
+var b = bytes("abcdef");
+var v = [10, 20, 30];
+var m = map{"a": map{"b": 1, "c": 2}};
+var sum = 0;
+
+for (var i = 0; i < b[null]; ++i) {
+    sum += b[i];
+}
+sum += b[-1];
+
+for (var i = 0; i < 4; ++i) {
+    v[null] = i * 5;
+    m.a.b = i;
+    sum += m.a.b + m.a.c;
+}
+
+if (v[null] > 2) {
+    remove v[-1];
+    remove v[0];
+}
+
+var neg = 0;
+try {
+    var mn = -9223372036854775807 - 1;
+    neg = -mn;
+} catch (e) {
+    neg = 1;
+}
+
+sum + v[null] + neg;

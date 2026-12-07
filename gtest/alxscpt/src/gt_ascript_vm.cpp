@@ -1267,3 +1267,67 @@ TEST(gt_ascript_vm, OptFusedAddiAndJmpCmp) {
     }
     delete eng;
 }
+
+TEST(gt_ascript_vm, AuditOptBatches1To4) {
+    engine* eng = engine::create();
+
+    // 1. vm_op_dot_get & vm_op_store_target self-aliasing (no UAF on m = m.a or m.a = m)
+    {
+        const char* src =
+            "def f() {\n"
+            "  var m = map{\"a\": \"hello world long string beyond sso\"};\n"
+            "  m = m.a;\n"
+            "  var g = map{\"a\": map{\"b\": 1}};\n"
+            "  g.a = g;\n"
+            "  return [m, g.a.a.b];\n"
+            "}\n"
+            "f();\n";
+        auto r = eng->exec(bytes_view(bytes(src)), "");
+        ASSERT_EQ(r.error, error_type::NoError);
+        ASSERT_TRUE(r.value.is_vec());
+        EXPECT_EQ(r.value.to<varvec>()[0].to<std::string>(), "hello world long string beyond sso");
+        EXPECT_EQ(r.value.to<varvec>()[1].to<int_64>(), 1);
+    }
+
+    // 2. catch frame move preserves dirty -> scope_ver bumped on catch exit
+    {
+        eng->reset();
+        const char* src =
+            "var e = 99;\n"
+            "var out = 0;\n"
+            "for (var i = 0; i < 3; ++i) {\n"
+            "  try { throw \"boom\"; } catch (e) { out += 1; }\n"
+            "  out += e;\n"
+            "}\n"
+            "out;\n";
+        auto r = eng->exec(bytes_view(bytes(src)), "");
+        ASSERT_EQ(r.error, error_type::NoError);
+        EXPECT_EQ(r.value.to<int_64>(), 300);
+    }
+
+    // 3. vm_op_ncall_dispatch arity error caught in loop does not leak reg arena
+    {
+        eng->reset();
+        const char* src =
+            "def foo(a, b) { return a + b; }\n"
+            "var caught = 0;\n"
+            "for (var i = 0; i < 50; ++i) {\n"
+            "  try { .foo(i); } catch (e) { caught += 1; }\n"
+            "}\n"
+            "caught;\n";
+        auto r = eng->exec(bytes_view(bytes(src)), "");
+        ASSERT_EQ(r.error, error_type::NoError);
+        EXPECT_EQ(r.value.to<int_64>(), 50);
+    }
+
+    // 4. vm_op_remove_var does not UB on -INT64_MIN under overflow_check
+    {
+        eng->reset();
+        eng->set_overflow_check(true);
+        const char* src = "var v = [1, 2]; remove v[-(-9223372036854775807 - 1)];";
+        auto r = eng->exec(bytes_view(bytes(src)), "");
+        EXPECT_NE(r.error, error_type::NoError);
+    }
+
+    delete eng;
+}

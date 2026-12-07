@@ -349,6 +349,7 @@ namespace alx {
             size_t base = 0;
             // stamped once at frame creation; ROOT_TAG cache entries stay valid while equal to ent->m_store.m_remove_ver
             uint_64 root_ver = 0;
+            bool dirty = false;
             // free slot offsets relative to base (data_store::m_free holds absolute indices)
             std::vector<size_t> free;
             slot_map<4> var_map;
@@ -372,10 +373,12 @@ namespace alx {
             // _other.ent is nulled so the moved-from frame's dtor does not truncate the store under the new owner
             scope_frame(scope_frame&& _other) noexcept
                 : ent(_other.ent), base(_other.base), root_ver(_other.root_ver),
+                  dirty(_other.dirty),
                   free(std::move(_other.free)),
                   var_map(std::move(_other.var_map)),
                   def(_other.def), flags(_other.flags), pos(_other.pos) {
                 _other.ent = nullptr;
+                _other.dirty = false;
             }
 
             scope_frame& operator=(scope_frame&& _other) noexcept {
@@ -383,12 +386,14 @@ namespace alx {
                     ent = _other.ent;
                     base = _other.base;
                     root_ver = _other.root_ver;
+                    dirty = _other.dirty;
                     free = std::move(_other.free);
                     var_map = std::move(_other.var_map);
                     def = _other.def;
                     flags = _other.flags;
                     pos = _other.pos;
                     _other.ent = nullptr;
+                    _other.dirty = false;
                 }
                 return *this;
             }
@@ -404,6 +409,7 @@ namespace alx {
                 ent = _ent;
                 base = _ent ? _ent->m_store.m_data.size() : 0;
                 root_ver = _ent ? _ent->m_store.m_remove_ver : 0;
+                dirty = false;
                 def = nullptr;
                 flags = FF_NONE;
                 pos = src_pos();
@@ -421,6 +427,7 @@ namespace alx {
                 var_map.clear();
                 def = nullptr;
                 flags = FF_NONE;
+                dirty = false;
                 pos = src_pos();
             }
 
@@ -466,6 +473,7 @@ namespace alx {
                     idx = ds.m_data.size() - 1;
                 }
                 var_map.set(_name, idx);
+                dirty = true;
                 bind_owner(ds.m_data[idx], ent);
                 return &ds.m_data[idx];
             }
@@ -638,18 +646,21 @@ namespace alx {
             scope_frame& push_frame(impl_import* _ent = nullptr, uint_8 _flags = FF_NONE) {
                 if (m_cfg && m_cfg->max_stack > 0 && frames->size() >= m_cfg->max_stack)
                     throw script_exception{error_type::StackError, std::string("stack overflow")};
-                frames->emplace_back(_ent ? _ent : current);
+                impl_import* target = _ent ? _ent : current;
+                frames->emplace_back(target);
                 frames->back().flags = _flags;
-                ++scope_ver;
+                if (target != current) ++scope_ver;
                 return frames->back();
             }
             // popping the last frame leaves current on the popped entity until the caller restores it
             void pop_frame() {
                 if (!frames->empty()) {
+                    const bool was_dirty = frames->back().dirty;
+                    impl_import* prev_ent = frames->back().ent;
                     ctrl_flags &= ~(frames->back().flags & FF_CTRL_MASK);
                     frames->pop_back();
-                    ++scope_ver;
                     if (!frames->empty()) current = frames->back().ent;
+                    if (was_dirty || prev_ent != current) ++scope_ver;
                 }
             }
 

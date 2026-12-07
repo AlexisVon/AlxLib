@@ -15,9 +15,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <future>
-#include <list>
+#include <map>
 #include <mutex>
+#include <vector>
 
 namespace alx {
     namespace script {
@@ -31,6 +33,7 @@ namespace alx {
             std::chrono::steady_clock::time_point nbf{};
             std::promise<result> ret;
             uint_32 pri = 0;
+            uint_64 seq = 0;
         };
 
         // The pending set. The container owns the nodes; a take transfers ownership. The lock
@@ -71,7 +74,12 @@ namespace alx {
         private:
             std::atomic<size_t> m_limit; // 0 = unlimited
             std::mutex m_mtx;
-            std::list<yield_request*> m_queue;
+            std::map<uint_32, std::deque<yield_request*>> m_ready;
+            std::vector<yield_request*> m_delayed;
+            size_t m_total = 0;
+            size_t m_expiring = 0;
+            uint_32 m_waiters = 0;
+            uint_64 m_next_seq = 0;
             std::condition_variable m_cv;
         };
 

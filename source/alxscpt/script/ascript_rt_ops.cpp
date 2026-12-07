@@ -1142,13 +1142,18 @@ namespace alx {
                                                          : base == 2   ? "0b"
                                                                        : "";
                     if (u == 0) return variant((neg ? "-" : std::string()) + prefix + "0");
-                    std::string s;
+                    char buf[72];
+                    char* p = buf + sizeof(buf);
                     uint_64 ub = static_cast<uint_64>(base);
                     while (u > 0) {
-                        s = digits[u % ub] + s;
+                        *--p = digits[u % ub];
                         u /= ub;
                     }
-                    return variant((neg ? "-" : std::string()) + prefix + s);
+                    std::string out;
+                    if (neg) out.push_back('-');
+                    out.append(prefix);
+                    out.append(p, static_cast<size_t>((buf + sizeof(buf)) - p));
+                    return variant(std::move(out));
                 }
                 if (v1.is<double>()) {
                     double val = v1.to<double>();

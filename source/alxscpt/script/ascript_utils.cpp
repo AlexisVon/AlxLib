@@ -9,6 +9,9 @@
  ******************************************************************************/
 #include "ascript_utils.h"
 #include "ascript_modmng.h"
+#if __cplusplus >= 201703L
+#    include <charconv>
+#endif
 #include <cmath>
 #include <stdexcept>
 
@@ -232,7 +235,15 @@ namespace alx {
                 auto& b = _v.to<bytes>();
                 return std::string(reinterpret_cast<const char*>(b.data()), b.size());
             }
-            case variant::id<int_64>(): return std::to_string(_v.to<int_64>());
+            case variant::id<int_64>(): {
+#if __cplusplus >= 201703L
+                char buf[32];
+                auto r = std::to_chars(buf, buf + sizeof(buf), _v.to<int_64>());
+                return std::string(buf, static_cast<size_t>(r.ptr - buf));
+#else
+                return std::to_string(_v.to<int_64>());
+#endif
+            }
             case variant::id<double>(): return fmt_double(_v.to<double>());
             case variant::id<bool>(): return _v.to<bool>() ? "true" : "false";
             case variant::id<varvec>(): return cov_string_from_seq(_v.to<varvec>(), "vec");

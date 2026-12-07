@@ -180,6 +180,245 @@ namespace alx {
                 }
             };
 
+            // Static escape analyzer for lifting non-escaping top-level loop/block scopes to regs
+            struct top_scope_lifter {
+                std::vector<std::unordered_set<std::string>> scopes;
+                std::unordered_set<std::string> lifted_names;
+                size_t total_locals = 0;
+                bool in_try = false;
+                static constexpr size_t MAX_LIFT_LOCALS = 256;
+
+                bool declare(const std::string& _name) {
+                    if (scopes.back().count(_name) != 0) return false;
+                    if (total_locals >= MAX_LIFT_LOCALS) return false;
+                    scopes.back().insert(_name);
+                    lifted_names.insert(_name);
+                    ++total_locals;
+                    return true;
+                }
+
+                bool collect_variant(const variant& _v) {
+                    if (!_v.is_vec()) return true;
+                    const varvec& n = _v.to<varvec>();
+                    if (n.empty() || !n[0].is<OPTYPE>()) return true;
+                    return collect_node(n);
+                }
+
+                bool collect_body_inline(const varvec& _body) {
+                    if (!_body.empty() && _body[0].is<OPTYPE>() &&
+                        static_cast<op_enum>(_body[0].to<OPTYPE>()) == O_BLOCK) {
+                        for (size_t i = 1; i < _body.size(); ++i) {
+                            if (!collect_variant(_body[i])) return false;
+                        }
+                        return true;
+                    }
+                    return collect_node(_body);
+                }
+
+                bool collect_node(const varvec& _n) {
+                    op_enum op = static_cast<op_enum>(_n[0].to<OPTYPE>());
+                    switch (op) {
+                    case O_DEF:
+                    case O_EVAL:
+                    case O_ILOAD:
+                    case O_IMPORT:
+                    case O_LINK:
+                    case O_TRY:
+                    case O_CATCH:
+                    case O_TRAP:
+                    case O_YIELD:
+                    case O_ICALL:
+                        return false;
+
+                    case O_FOREACH: {
+                        if (in_try) return false;
+                        if (!collect_variant(_n[2])) return false;
+                        scopes.emplace_back();
+                        const varvec& target = _n[1].to<varvec>();
+                        bool ok = true;
+                        if (target.size() >= 2 && target[0].is<OPTYPE>() &&
+                            static_cast<op_enum>(target[0].to<OPTYPE>()) == O_VAR) {
+                            if (!target[1].is<std::string>() ||
+                                !declare(target[1].to<std::string>()))
+                                ok = false;
+                        }
+                        if (ok && _n.size() > 3 && _n[3].is_vec())
+                            ok = collect_body_inline(_n[3].to<varvec>());
+                        scopes.pop_back();
+                        return ok;
+                    }
+
+                    case O_BLOCK: {
+                        scopes.emplace_back();
+                        bool ok = true;
+                        for (size_t i = 1; i < _n.size(); ++i) {
+                            if (!collect_variant(_n[i])) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        scopes.pop_back();
+                        return ok;
+                    }
+
+                    case O_WHILE: {
+                        scopes.emplace_back();
+                        bool ok = collect_variant(_n[1]) &&
+                                  (_n[2].is_vec() ? collect_body_inline(_n[2].to<varvec>()) : true);
+                        scopes.pop_back();
+                        return ok;
+                    }
+
+                    case O_FOR: {
+                        scopes.emplace_back();
+                        bool ok = true;
+                        if (_n.size() > 1 && !_n[1].null()) ok = collect_variant(_n[1]);
+                        if (ok && _n.size() > 2 && !_n[2].null()) ok = collect_variant(_n[2]);
+                        if (ok && _n.size() > 4 && _n[4].is_vec())
+                            ok = collect_body_inline(_n[4].to<varvec>());
+                        if (ok && _n.size() > 3 && !_n[3].null()) ok = collect_variant(_n[3]);
+                        scopes.pop_back();
+                        return ok;
+                    }
+
+                    case O_VAR: {
+                        for (size_t i = 1; i < _n.size(); i += 2) {
+                            if (i + 1 < _n.size() && !collect_variant(_n[i + 1])) return false;
+                            if (!_n[i].is<std::string>() || !declare(_n[i].to<std::string>()))
+                                return false;
+                        }
+                        return true;
+                    }
+
+                    default:
+                        for (size_t i = 1; i < _n.size(); ++i) {
+                            if (!collect_variant(_n[i])) return false;
+                        }
+                        return true;
+                    }
+                }
+
+                bool refs_lifted(const variant& _v) const {
+                    if (_v.is<std::string>()) return lifted_names.count(_v.to<std::string>()) != 0;
+                    if (!_v.is_vec()) return false;
+                    const varvec& n = _v.to<varvec>();
+                    for (size_t i = 0; i < n.size(); ++i) {
+                        if (refs_lifted(n[i])) return true;
+                    }
+                    return false;
+                }
+
+                static bool is_simple_lhs(const varvec& _lhs, const variant*& _idx_out) {
+                    if (_lhs.size() == 2 && _lhs[0].is<OPTYPE>() &&
+                        static_cast<op_enum>(_lhs[0].to<OPTYPE>()) == O_LOAD &&
+                        _lhs[1].is<std::string>()) {
+                        _idx_out = nullptr;
+                        return true;
+                    }
+                    if (_lhs.size() == 3 && _lhs[0].is<OPTYPE>() &&
+                        static_cast<op_enum>(_lhs[0].to<OPTYPE>()) == O_INDEX && _lhs[1].is_vec()) {
+                        const varvec& base = _lhs[1].to<varvec>();
+                        if (base.size() == 2 && base[0].is<OPTYPE>() &&
+                            static_cast<op_enum>(base[0].to<OPTYPE>()) == O_LOAD &&
+                            base[1].is<std::string>()) {
+                            _idx_out = &_lhs[2];
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                bool check_no_escape_variant(const variant& _v) const {
+                    if (!_v.is_vec()) return true;
+                    const varvec& n = _v.to<varvec>();
+                    if (n.empty() || !n[0].is<OPTYPE>()) return true;
+                    return check_no_escape_node(n);
+                }
+
+                bool check_no_escape_node(const varvec& _n) const {
+                    op_enum op = static_cast<op_enum>(_n[0].to<OPTYPE>());
+                    switch (op) {
+                    case O_DOT: {
+                        // Skip all leading scope-nav prefixes (., .., /, ^, ^^, ...)
+                        size_t k = 1;
+                        while (k < _n.size() && _n[k].is<OPTYPE>()) ++k;
+                        if (k < _n.size() && refs_lifted(_n[k])) return false;
+                        // Flattened index expressions (e.g. a[i].x) are vec nodes at _n[k+1..]
+                        for (size_t i = k + 1; i < _n.size(); ++i) {
+                            if (_n[i].is_vec() && refs_lifted(_n[i])) return false;
+                        }
+                        return true;
+                    }
+
+                    case O_NCALL:
+                        if (_n.size() >= 2 && refs_lifted(_n[1])) return false;
+                        for (size_t i = 2; i < _n.size(); ++i) {
+                            if (!check_no_escape_variant(_n[i])) return false;
+                        }
+                        return true;
+
+                    case O_CALL:
+                    case O_TCALL:
+                        if (_n.size() >= 2 && refs_lifted(_n[1])) return false;
+                        for (size_t i = 2; i < _n.size(); ++i) {
+                            if (!check_no_escape_variant(_n[i])) return false;
+                        }
+                        return true;
+
+                    case O_REMOVE:
+                        for (size_t i = 1; i < _n.size(); ++i) {
+                            if (refs_lifted(_n[i])) return false;
+                        }
+                        return true;
+
+                    case O_STORE:
+                    case O_ASS_ADD:
+                    case O_ASS_SUB:
+                    case O_ASS_MUL:
+                    case O_ASS_DIV:
+                    case O_ASS_MOD:
+                    case O_ASS_LSHIFT:
+                    case O_ASS_RSHIFT:
+                    case O_ASS_BIT_AND:
+                    case O_ASS_BIT_OR:
+                    case O_ASS_BIT_XOR:
+                    case O_PRE_INC:
+                    case O_PRE_DEC:
+                    case O_POST_INC:
+                    case O_POST_DEC: {
+                        if (_n.size() >= 2 && _n[1].is_vec()) {
+                            const variant* idx = nullptr;
+                            if (is_simple_lhs(_n[1].to<varvec>(), idx)) {
+                                if (idx && !check_no_escape_variant(*idx)) return false;
+                            } else if (refs_lifted(_n[1])) {
+                                return false;
+                            }
+                        }
+                        for (size_t i = 2; i < _n.size(); ++i) {
+                            if (!check_no_escape_variant(_n[i])) return false;
+                        }
+                        return true;
+                    }
+
+                    default:
+                        for (size_t i = 1; i < _n.size(); ++i) {
+                            if (!check_no_escape_variant(_n[i])) return false;
+                        }
+                        return true;
+                    }
+                }
+
+                bool analyze(const varvec& _node, bool _in_try) {
+                    scopes.clear();
+                    lifted_names.clear();
+                    total_locals = 0;
+                    in_try = _in_try;
+                    if (!collect_node(_node)) return false;
+                    if (lifted_names.empty()) return true;
+                    return check_no_escape_node(_node);
+                }
+            };
+
             class proto_emitter {
             public:
                 struct local_scope {
@@ -249,8 +488,32 @@ namespace alx {
                     }
                 }
 
+                bool use_local_regs() const { return m_is_clean || m_lift_depth > 0; }
+
+                bool try_enter_lift(const varvec& _node, uint_16& _saved_reg,
+                                    uint_16& _saved_cursor) {
+                    if (use_local_regs()) return false;
+                    top_scope_lifter lifter;
+                    if (!lifter.analyze(_node, m_try_depth > 0)) return false;
+                    if (static_cast<uint_32>(m_next_reg) + lifter.total_locals + 64u > BC_MAX_REGS)
+                        return false;
+                    _saved_reg = reg_mark();
+                    _saved_cursor = m_local_cursor;
+                    m_local_cursor = lifter.total_locals > 0
+                                         ? alloc_regs(static_cast<uint_16>(lifter.total_locals))
+                                         : m_next_reg;
+                    ++m_lift_depth;
+                    return true;
+                }
+
+                void leave_lift(uint_16 _saved_reg, uint_16 _saved_cursor) {
+                    --m_lift_depth;
+                    m_local_cursor = _saved_cursor;
+                    free_to(_saved_reg);
+                }
+
                 int_32 find_local(const std::string& _name) const {
-                    if (!m_is_clean) return -1;
+                    if (!use_local_regs()) return -1;
                     for (size_t i = m_local_scopes.size(); i > 0; --i) {
                         const local_scope& sc = m_local_scopes[i - 1];
                         auto it = sc.map.find(_name);
@@ -301,7 +564,7 @@ namespace alx {
 
                 // Zero-copy operand: returns local register directly when _node is a bare local load
                 uint_16 emit_operand(const variant& _node) {
-                    if (m_is_clean && _node.is_vec()) {
+                    if (use_local_regs() && _node.is_vec()) {
                         std::string bn;
                         if (is_load_name(_node.to<varvec>(), bn)) {
                             int_32 slot = find_local(bn);
@@ -471,7 +734,8 @@ namespace alx {
                     emit_literal(_node, _dst);
                 }
 
-                void emit_stmt_list(const varvec& _nodes, size_t _start, uint_16 _dst) {
+                void emit_stmt_list(const varvec& _nodes, size_t _start, uint_16 _dst,
+                                    bool _discard_last = false) {
                     bool wrote = false;
                     for (size_t i = _start; i < _nodes.size(); ++i) {
                         if (failed()) return;
@@ -493,23 +757,31 @@ namespace alx {
                             if (!_nodes[j].is_vec()) continue;
                             const varvec& ns = _nodes[j].to<varvec>();
                             if (ns.empty()) continue;
-                            if (ns[0].is<OPTYPE>() &&
-                                static_cast<op_enum>(ns[0].to<OPTYPE>()) == O_DEBUG)
-                                continue;
+                            if (ns[0].is<OPTYPE>()) {
+                                op_enum nop = static_cast<op_enum>(ns[0].to<OPTYPE>());
+                                if (nop == O_DEBUG) continue;
+                                // break/continue preserve _dst from the preceding statement
+                                if (nop == O_BREAK || nop == O_CONTINUE) break;
+                            }
                             has_next = true;
                             break;
                         }
-                        m_discard_result = has_next;
+                        m_discard_result = has_next || _discard_last;
                         emit_arg(_nodes[i], _dst);
                         m_discard_result = false;
                         wrote = true;
                     }
-                    if (!wrote) emit(bc_enc_abc(BC_LOADNULL, _dst));
+                    if (!wrote && !_discard_last) emit(bc_enc_abc(BC_LOADNULL, _dst));
                 }
 
-                void emit_body_inline(const varvec& _body, uint_16 _dst) {
-                    if (is_block_node(_body)) emit_stmt_list(_body, 1, _dst);
-                    else emit_node(_body, _dst);
+                void emit_body_inline(const varvec& _body, uint_16 _dst, bool _discard = false) {
+                    if (is_block_node(_body)) {
+                        emit_stmt_list(_body, 1, _dst, _discard);
+                    } else {
+                        m_discard_result = _discard;
+                        emit_node(_body, _dst);
+                        m_discard_result = false;
+                    }
                 }
 
                 static bool is_pure_expr(const variant& _v) {
@@ -882,7 +1154,7 @@ namespace alx {
                                 const varvec& av = arg.to<varvec>();
                                 std::string bn;
                                 if (_allow_bare_name && is_load_name(av, bn)) {
-                                    if (_bc_op == BC_EXCALL) {
+                                    if (_bc_op == BC_EXCALL || _bc_op == BC_NCALL) {
                                         int_32 slot = find_local(bn);
                                         if (slot >= 0) {
                                             meta.push_back(variant(int_64(2 + slot)));
@@ -971,7 +1243,7 @@ namespace alx {
                 }
 
                 void emit_var(const varvec& _n, uint_16 _dst) {
-                    if (m_is_clean) {
+                    if (use_local_regs()) {
                         for (size_t i = 1; i < _n.size(); i += 2) {
                             const std::string& vname = _n[i].to<std::string>();
                             if (has_in_cur_scope(vname)) {
@@ -1116,9 +1388,13 @@ namespace alx {
                     return;
                 }
 
-                void emit_while(const varvec& _n, uint_16 _dst) {
-                    emit(bc_enc_abc(BC_LOADNULL, _dst));
-                    if (m_is_clean) {
+                void emit_while(const varvec& _n, uint_16 _dst, bool _discard) {
+                    uint_16 lift_reg = 0, lift_cursor = 0;
+                    const bool lifted = try_enter_lift(_n, lift_reg, lift_cursor);
+                    const bool use_regs = use_local_regs();
+
+                    if (!_discard) emit(bc_enc_abc(BC_LOADNULL, _dst));
+                    if (use_regs) {
                         push_local_scope();
                     } else {
                         emit(bc_enc_abc(BC_PUSH_SCOPE, FF_BREAK | FF_CONT));
@@ -1136,10 +1412,10 @@ namespace alx {
                     uint_32 exit_jmp = emit_jmp(BC_JMP_IF_NOT, cond_r);
                     free_to(mark);
 
-                    emit_body_inline(_n[2].to<varvec>(), _dst);
+                    emit_body_inline(_n[2].to<varvec>(), _dst, _discard);
 
                     uint_32 cont_pc = cur_pc();
-                    if (!m_is_clean) emit(bc_enc_abc(BC_RESET_SCOPE, 0, 0, 0, 0));
+                    if (!use_regs) emit(bc_enc_abc(BC_RESET_SCOPE, 0, 0, 0, 0));
                     uint_32 back_jmp = emit_jmp(BC_JMP);
                     patch_jmp(back_jmp, loop_start);
 
@@ -1149,18 +1425,23 @@ namespace alx {
                     patch_list(m_loops.back().break_patches, end_pc);
                     m_loops.pop_back();
 
-                    if (m_is_clean) {
+                    if (use_regs) {
                         pop_local_scope();
                     } else {
                         emit(bc_enc_abc(BC_POP_SCOPE, 1));
                         --m_scope_depth;
                     }
+                    if (lifted) leave_lift(lift_reg, lift_cursor);
                     return;
                 }
 
-                void emit_for(const varvec& _n, uint_16 _dst) {
-                    emit(bc_enc_abc(BC_LOADNULL, _dst));
-                    if (m_is_clean) {
+                void emit_for(const varvec& _n, uint_16 _dst, bool _discard) {
+                    uint_16 lift_reg = 0, lift_cursor = 0;
+                    const bool lifted = try_enter_lift(_n, lift_reg, lift_cursor);
+                    const bool use_regs = use_local_regs();
+
+                    if (!_discard) emit(bc_enc_abc(BC_LOADNULL, _dst));
+                    if (use_regs) {
                         push_local_scope();
                     } else {
                         emit(bc_enc_abc(BC_PUSH_SCOPE, FF_BREAK | FF_CONT));
@@ -1170,10 +1451,12 @@ namespace alx {
                     if (_n.size() > 1 && !_n[1].null() && _n[1].is_vec()) {
                         uint_16 mark = reg_mark();
                         uint_16 tmp = alloc_reg();
+                        m_discard_result = true;
                         emit_arg(_n[1], tmp);
+                        m_discard_result = false;
                         free_to(mark);
                     }
-                    if (!m_is_clean) emit(bc_enc_abc(BC_PROT_SCOPE, 0));
+                    if (!use_regs) emit(bc_enc_abc(BC_PROT_SCOPE, 0));
 
                     loop_ctx ctx;
                     ctx.is_switch = false;
@@ -1192,16 +1475,18 @@ namespace alx {
                     }
 
                     if (_n.size() > 4 && _n[4].is_vec())
-                        emit_body_inline(_n[4].to<varvec>(), _dst);
+                        emit_body_inline(_n[4].to<varvec>(), _dst, _discard);
 
                     uint_32 cont_pc = cur_pc();
                     if (_n.size() > 3 && !_n[3].null() && _n[3].is_vec()) {
                         uint_16 mark = reg_mark();
                         uint_16 tmp = alloc_reg();
+                        m_discard_result = true;
                         emit_arg(_n[3], tmp);
+                        m_discard_result = false;
                         free_to(mark);
                     }
-                    if (!m_is_clean) emit(bc_enc_abc(BC_RESET_SCOPE, 0, 0, 0, 1));
+                    if (!use_regs) emit(bc_enc_abc(BC_RESET_SCOPE, 0, 0, 0, 1));
                     uint_32 back_jmp = emit_jmp(BC_JMP);
                     patch_jmp(back_jmp, loop_start);
 
@@ -1211,18 +1496,23 @@ namespace alx {
                     patch_list(m_loops.back().break_patches, end_pc);
                     m_loops.pop_back();
 
-                    if (m_is_clean) {
+                    if (use_regs) {
                         pop_local_scope();
                     } else {
                         emit(bc_enc_abc(BC_POP_SCOPE, 1));
                         --m_scope_depth;
                     }
+                    if (lifted) leave_lift(lift_reg, lift_cursor);
                     return;
                 }
 
-                void emit_foreach(const varvec& _n, uint_16 _dst) {
-                    emit(bc_enc_abc(BC_LOADNULL, _dst));
-                    if (m_is_clean) {
+                void emit_foreach(const varvec& _n, uint_16 _dst, bool _discard) {
+                    uint_16 lift_reg = 0, lift_cursor = 0;
+                    const bool lifted = try_enter_lift(_n, lift_reg, lift_cursor);
+                    const bool use_regs = use_local_regs();
+
+                    if (!_discard) emit(bc_enc_abc(BC_LOADNULL, _dst));
+                    if (use_regs) {
                         push_local_scope();
                         ++m_foreach_depth;
                     } else {
@@ -1241,7 +1531,7 @@ namespace alx {
                                   static_cast<op_enum>(target[0].to<OPTYPE>()) == O_VAR;
                     int_32 target_slot = -1;
                     uint_32 name_k = 0;
-                    if (m_is_clean) {
+                    if (use_regs) {
                         const std::string& tname = target[1].to<std::string>();
                         if (is_var) {
                             uint_16 slot = m_local_cursor++;
@@ -1283,10 +1573,10 @@ namespace alx {
                         free_to(elem_mark);
                     }
 
-                    emit_body_inline(_n[3].to<varvec>(), _dst);
+                    emit_body_inline(_n[3].to<varvec>(), _dst, _discard);
 
                     uint_32 cont_pc = cur_pc();
-                    if (!m_is_clean) emit(bc_enc_abc(BC_RESET_SCOPE, 0, 0, 0, 1));
+                    if (!use_regs) emit(bc_enc_abc(BC_RESET_SCOPE, 0, 0, 0, 1));
                     uint_32 back_jmp = emit_jmp(BC_JMP);
                     patch_jmp(back_jmp, loop_start);
 
@@ -1295,7 +1585,7 @@ namespace alx {
                     patch_list(m_loops.back().break_patches, end_pc);
                     m_loops.pop_back();
 
-                    if (m_is_clean) {
+                    if (use_regs) {
                         // break still has iterator on stack; normal exhaustion already popped it
                         emit(bc_enc_abc(BC_POP_SCOPE, 0, 1));
                         patch_jmp(exit_jmp, cur_pc());
@@ -1306,14 +1596,30 @@ namespace alx {
                         emit(bc_enc_abc(BC_POP_SCOPE, 1));
                         --m_scope_depth;
                     }
+                    if (lifted) leave_lift(lift_reg, lift_cursor);
                     return;
                 }
 
-                void emit_switch(const varvec& _n, uint_16 _dst) {
+                void emit_switch(const varvec& _n, uint_16 _dst, bool _discard) {
                     uint_16 mark = reg_mark();
-                    uint_16 test_r = alloc_reg();
-                    emit_arg(_n[1], test_r);
-                    emit(bc_enc_abc(BC_LOADNULL, _dst));
+                    bool pure_cases = true;
+                    for (size_t i = 2; i < _n.size(); ++i) {
+                        const varvec& cn = _n[i].to<varvec>();
+                        if (!cn.empty() && cn[0].is<OPTYPE>() &&
+                            static_cast<op_enum>(cn[0].to<OPTYPE>()) == O_CASE &&
+                            !is_pure_expr(cn[1])) {
+                            pure_cases = false;
+                            break;
+                        }
+                    }
+                    uint_16 test_r = 0;
+                    if (pure_cases) {
+                        test_r = emit_operand(_n[1]);
+                    } else {
+                        test_r = alloc_reg();
+                        emit_arg(_n[1], test_r);
+                    }
+                    if (!_discard) emit(bc_enc_abc(BC_LOADNULL, _dst));
 
                     loop_ctx ctx;
                     ctx.is_switch = true;
@@ -1334,7 +1640,9 @@ namespace alx {
                             // F=1 on BC_EQ: switch same-type equality (never throws on type mismatch)
                             emit(bc_enc_abc(BC_EQ, cmp_r, test_r, case_r, 1));
                             uint_32 jf = emit_jmp(BC_JMP_IF_NOT, cmp_r);
+                            m_discard_result = _discard;
                             emit_arg(cn[2], _dst);
+                            m_discard_result = false;
                             done_jmps.push_back(emit_jmp(BC_JMP));
                             patch_jmp(jf, cur_pc());
                         } else if (cop == O_DEFAULT && !default_body) {
@@ -1342,7 +1650,11 @@ namespace alx {
                         }
                     }
 
-                    if (default_body) emit_node(*default_body, _dst);
+                    if (default_body) {
+                        m_discard_result = _discard;
+                        emit_node(*default_body, _dst);
+                        m_discard_result = false;
+                    }
 
                     uint_32 end_pc = cur_pc();
                     patch_list(done_jmps, end_pc);
@@ -1532,7 +1844,9 @@ namespace alx {
                     const std::string& catch_name = catch_node[1].to<std::string>();
 
                     uint_32 pc_start = cur_pc();
+                    ++m_try_depth;
                     emit_arg(_n[1], _dst);
+                    --m_try_depth;
                     uint_32 pc_end = cur_pc();
                     uint_32 jmp_done = emit_jmp(BC_JMP);
 
@@ -1598,6 +1912,34 @@ namespace alx {
                     return;
                 }
 
+                static bool node_declares_in_cur_scope(const variant& _v) {
+                    if (!_v.is_vec()) return false;
+                    const varvec& n = _v.to<varvec>();
+                    if (n.empty()) return false;
+                    size_t start = 0;
+                    if (n[0].is<OPTYPE>()) {
+                        op_enum op = static_cast<op_enum>(n[0].to<OPTYPE>());
+                        if (op == O_VAR || op == O_DEF || op == O_IMPORT || op == O_LINK ||
+                            op == O_EVAL)
+                            return true;
+                        // Nested scope-creating statements own their own frame
+                        if (op == O_BLOCK || op == O_FOR || op == O_WHILE || op == O_FOREACH)
+                            return false;
+                        start = 1;
+                    }
+                    for (size_t i = start; i < n.size(); ++i) {
+                        if (node_declares_in_cur_scope(n[i])) return true;
+                    }
+                    return false;
+                }
+
+                static bool block_needs_scope(const varvec& _block) {
+                    for (size_t i = 1; i < _block.size(); ++i) {
+                        if (node_declares_in_cur_scope(_block[i])) return true;
+                    }
+                    return false;
+                }
+
                 void emit_node(const varvec& _n, uint_16 _dst) {
                     const bool discard = m_discard_result;
                     m_discard_result = false;
@@ -1622,15 +1964,27 @@ namespace alx {
                         break;
 
                     case O_BLOCK: {
-                        if (m_is_clean) {
+                        if (use_local_regs()) {
                             push_local_scope();
-                            emit_stmt_list(_n, 1, _dst);
+                            emit_stmt_list(_n, 1, _dst, discard);
                             pop_local_scope();
+                            break;
+                        }
+                        if (!block_needs_scope(_n)) {
+                            emit_stmt_list(_n, 1, _dst, discard);
+                            break;
+                        }
+                        uint_16 lift_reg = 0, lift_cursor = 0;
+                        if (try_enter_lift(_n, lift_reg, lift_cursor)) {
+                            push_local_scope();
+                            emit_stmt_list(_n, 1, _dst, discard);
+                            pop_local_scope();
+                            leave_lift(lift_reg, lift_cursor);
                             break;
                         }
                         emit(bc_enc_abc(BC_PUSH_SCOPE, FF_NONE));
                         ++m_scope_depth;
-                        emit_stmt_list(_n, 1, _dst);
+                        emit_stmt_list(_n, 1, _dst, discard);
                         emit(bc_enc_abc(BC_POP_SCOPE, 1));
                         --m_scope_depth;
                         break;
@@ -1675,12 +2029,24 @@ namespace alx {
                         uint_16 cond_r = emit_operand(_n[1]);
                         uint_32 jf = emit_jmp(BC_JMP_IF_NOT, cond_r);
                         free_to(mark);
+                        m_discard_result = discard;
                         emit_arg(_n[2], _dst);
-                        uint_32 je = emit_jmp(BC_JMP);
-                        patch_jmp(jf, cur_pc());
-                        if (_n.size() > 3) emit_arg(_n[3], _dst);
-                        else emit(bc_enc_abc(BC_LOADNULL, _dst));
-                        patch_jmp(je, cur_pc());
+                        m_discard_result = false;
+                        if (_n.size() > 3) {
+                            uint_32 je = emit_jmp(BC_JMP);
+                            patch_jmp(jf, cur_pc());
+                            m_discard_result = discard;
+                            emit_arg(_n[3], _dst);
+                            m_discard_result = false;
+                            patch_jmp(je, cur_pc());
+                        } else if (!discard) {
+                            uint_32 je = emit_jmp(BC_JMP);
+                            patch_jmp(jf, cur_pc());
+                            emit(bc_enc_abc(BC_LOADNULL, _dst));
+                            patch_jmp(je, cur_pc());
+                        } else {
+                            patch_jmp(jf, cur_pc());
+                        }
                         break;
                     }
 
@@ -1736,10 +2102,10 @@ namespace alx {
                         break;
                     }
 
-                    case O_WHILE: emit_while(_n, _dst); break;
-                    case O_FOR: emit_for(_n, _dst); break;
-                    case O_FOREACH: emit_foreach(_n, _dst); break;
-                    case O_SWITCH: emit_switch(_n, _dst); break;
+                    case O_WHILE: emit_while(_n, _dst, discard); break;
+                    case O_FOR: emit_for(_n, _dst, discard); break;
+                    case O_FOREACH: emit_foreach(_n, _dst, discard); break;
+                    case O_SWITCH: emit_switch(_n, _dst, discard); break;
                     case O_BREAK: {
                         if (m_loops.empty()) {
                             // Top-level break outside loop/switch is a no-op
@@ -1962,6 +2328,8 @@ namespace alx {
                 uint_16 m_next_reg = 0;
                 uint_16 m_scope_depth = 0;
                 uint_16 m_foreach_depth = 0;
+                uint_16 m_lift_depth = 0;
+                uint_16 m_try_depth = 0;
                 bool m_is_clean = false;
                 const proto_emitter* m_parent = nullptr;
                 uint_16 m_num_locals = 0;

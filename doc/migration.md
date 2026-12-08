@@ -171,10 +171,12 @@ Version ALXLIB 1.0.0 (the starting point of the new scheme; the old four-part nu
   - Kinds: `-1` table lookup failure / `0` success / `1` interrupt (uncatchable; kept apart from `-1`'s exit-code image 255, or the exit-code space would no longer be injective)
   - Ceilings: `2` `MemoryError` (allocation failure) / `3` `ResourceError` (a guard refusing: fill count / backtracking steps / volume)
   - Structural: `4` `NativeError` / `5` `VersionError` / `6` `ImportError` / `7` `LinkError`
-  - Script high-frequency (by the frequency measured in `agent/`): `8` `ConvError` · `9` `NameError` · `10` `TypeError` · `11` `ParseError` · `12` `IndexError` · `13` `KeyError` · `14` `ArgError` · `15` `DivZeroError`
+  - Script high-frequency (by observed call frequency): `8` `ConvError` · `9` `NameError` · `10` `TypeError` · `11` `ParseError` · `12` `IndexError` · `13` `KeyError` · `14` `ArgError` · `15` `DivZeroError`
   - The free tail (from 16) is **given no values**: those numbers are not a contract and are free to be reordered
 - **Allocation failure split out of `ResourceError`**: `std::bad_alloc` / `std::length_error` are now `MemoryError` (the name a script `catch` sees changes with it), while a guard refusing is still `ResourceError` — the two face different things: a guard reports its own ceiling, whereas an allocation failure means the host has to supply the deployment's ceiling.
 - **Migration notes**: these ids differ from `1.0.0`'s (which simply followed declaration order) — **a host branching on the exit code must re-check**. A patch bump leaves the SONAME alone, so 1.0.0 and 1.0.1 **can be mixed**: without re-checking, the wrong code is read silently.
+
+Version ALXLIB 1.0.0 → 1.0.1.
 
 **Migration log (2026-09-26, the comm close windows)**:
 
@@ -206,6 +208,7 @@ Version ALXLIB 1.0.2 → 1.1.0.
 - **The scpt redo, source semantics only**: over the rounds since `v1.1.0` the engine was rebuilt on one set of rules — `delete` dispatches at run time (a literal / call result / slice is a TypeError, `false` for a name that does not exist); the loop head is guarded so `for(;;)` is interruptible; a copy's `m_parent` is the entity that holds it, rebound recursively; `=` is always `O_STORE` and `op=` is a native opcode with the **RHS evaluated first**, the target resolved once and the write-back after (the expand-then-collapse sugar is deleted, and the assignment-target check moved to run time with it); bytes/string elements are int 0–255 and read-write, `[null]` reads the size and writes an append, the four linear containers take a same-type count-matched slice assignment, and the resolver takes the address **last** (index and bounds evaluate before the container — one shared order for reads and writes). No opcode or AST change anywhere in this, so **vtype is untouched and .axp products need no recompilation**; ordinary code's results are unchanged, and only side-effect-interaction shapes keep their old read order (an .axp compiled before still runs it, e.g. `x += f()` with f writing x) — such shapes carry no guarantee under the standing contract.
 - **`'...'` is a code-point literal now**: exactly one Unicode code point, folded by the parser into an ordinary int (`'A'` = 65, `'你'` = 20320); `''`, more than one code point and invalid UTF-8 are compile errors. Escapes share the `"..."` table, with `\xNN` = code point U+00NN (`'\xE9'` = 233, not the byte 0xE9); an unknown escape keeps the byte that follows (`'\q'` = 113), while a backslash before a multi-byte character is not an escape but two characters and is rejected. `"..."` stays a byte string and backticks are untouched; no new opcode, no AST/vtype change, and an .axp compiled before keeps its strings (the product holds folded values, not source). An existing source that used `'...'` as a string must be rewritten: a multi-point form is a compile error, a single-point one silently changes value.
 - **etype/vtype stay the host's**: the engine still never sets them itself — a host fills `engine_config` (the `.axp` gate is unchanged and remains a side-path feature).
+
 Version ALXLIB 1.1.0 → 1.2.0.
 
 **Migration log (2026-10-10, version 1.2.2: the call order, the callable surface and link copies)**:
@@ -221,7 +224,7 @@ Version ALXLIB 1.1.0 → 1.2.0.
 - **A refused copy leaves a valid handle (base)**: `anyptr`'s copy assignment clears the released handle before the clone, so a throwing copy leaves a clean null handle instead of the released pointer the destructor would delete twice — an inline body only, no symbol or vtable change.
 - **Migration note**: no opcode or AST change anywhere in this, so **vtype is untouched and .axp products need no recompilation**; the library version moves 1.2.0 → 1.2.2 — a patch, no further symbol changed its home, so the SONAME **stays `.so.1.2`**.
 
-Version ALXLIB 1.2.0 → 1.2.2.
+Version ALXLIB 1.2.0 → 1.2.2 (1.2.1 skipped).
 
 **Migration log (2026-10-15, version 1.2.3: `create(cfg)` installs the hook it carries)**:
 
@@ -232,9 +235,9 @@ Version ALXLIB 1.2.2 → 1.2.3.
 
 **Migration log (2026-10-17, version 1.3.0: the yield service)**:
 
-- **yield 让出点（F-1，③④ 已提交 `0635197` / `02a764f`）**：脚本内置 `yield(time_ms = 0, maxcnt = 0)`（第 14 个保留字，`O_YIELD` 追加在 `O_DEBUG` 之后）——在脚本主动写的让出点受理宿主投递的调用（`engine::yield` / `fwrap::currying` 调用方持有的句柄），被受理调用以根姿态执行；`yield(n)` 兼作 sleep（睡满 n ms，期间照常受理投递）。嵌套 yield 抛脚本层 `YieldError("nested yield")`（可被受理调用 catch）；中断以 `InterruptedError` 结算全部投递（带 hook 拒绝理由）；`error_type` 尾追 `YieldError`；`result` 提到 `script` 命名空间（`engine::result` 留别名）；`engine_config` 尾追 `max_yield`（默认 256、0=不限）与 `set_max_yield`。res 层起 scpt 第一个后台线程（50ms 心跳，清算过期投递；其 `on_csys` 条目从心跳线程发射，信号槽只取文本、不阻塞、不抛、不重入）。
-- **失败的 run 不再 reset（F-1 ②，`d041b5a`）**：执行期失败只终止本次 run——root 变量、def、已载模块全部留存（与脚本内 catch 一致）；`reset()` 是唯一回收口。全部失败类同一口径（未捕获错误 / StackError / NativeError / ImportError / 门禁 TypeError / 中断）。
-- **Migration note**：opcode 表在 `O_DEBUG` 之后追加 `O_YIELD`——**不重编号，旧产物不受影响**；含 `yield` 的产物由宿主自行 stamp vtype（引擎侧不动）。`yield` 进保留字表 ⇒ `set_extend("yield")` 起拒绝，以 `yield` 作标识符的脚本不再解析。库版本 1.2.3 → 1.3.0（minor：新 API + 行为变更），SONAME 变为 **`.so.1.3`**。
+- **The `yield` service point**: the script language gains the built-in `yield(time_ms = 0, maxcnt = 0)` (the 14th reserved word, with `O_YIELD` appended after `O_DEBUG`) — at an explicit script yield point the engine services host-posted deliveries (`engine::yield` / handles held by `fwrap::currying` callers), executing each serviced call in the root posture; `yield(n)` also doubles as a sleep (waiting up to `n` ms while servicing deliveries as they arrive). A nested `yield` throws the script-level `YieldError("nested yield")` (catchable by the serviced call); an interrupt settles all pending deliveries with `InterruptedError` (carrying the hook's refusal reason). `error_type` appends `YieldError`; `result` moves up to the `script` namespace (`engine::result` stays as an alias); `engine_config` appends `max_yield` (default 256, 0 = unlimited) alongside `set_max_yield`. The resource layer starts `alxscpt`'s first background thread (a 50ms heartbeat that expires stale deliveries; its `on_csys` entries fire from the heartbeat thread, so slots must only consume text and must not block, throw, or re-enter).
+- **A failed run no longer resets the engine**: a runtime failure terminates only the current run — root variables, `def`s, and loaded modules all remain intact (matching a script-side `catch`); `reset()` is the sole reclamation entry. Every failure class follows this rule uniformly (uncaught errors / `StackError` / `NativeError` / `ImportError` / exec-gate `TypeError` / interrupts).
+- **Migration note**: `O_YIELD` is appended after `O_DEBUG` in the opcode table — **no existing opcodes are renumbered, so existing `.axp` products are unaffected**; hosts stamp `vtype` themselves for products that use `yield` (the engine leaves `vtype` untouched). Because `yield` is now a reserved word, `set_extend("yield")` is rejected and scripts using `yield` as an identifier no longer parse. Library version moves 1.2.3 → 1.3.0 (minor: new API and behavioural change), and the SONAME changes to **`.so.1.3`**.
 
 Version ALXLIB 1.2.3 → 1.3.0.
 
@@ -330,7 +333,6 @@ Version ALXLIB 1.5.0 → 1.6.0.
 - **Docs and tests**: the v1 CRC boundary is restated as error detection (a known-plaintext attacker can forge; CRC is not authentication), the v2 `q` and the host-order header fields are corrected, and the suite gains a 256-byte GCM known-answer vector (the eight-block CTR / four-way GHASH path) plus the v2 truncation, trailer-tamper and block-relocation cases.
 
 Version ALXLIB 1.6.0 → 1.6.1.
-
 
 **Migration log (2026-11-25, version 1.7.0: the map containers, map_read, and conver)**:
 

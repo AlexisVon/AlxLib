@@ -4,7 +4,7 @@
 
 - Header directory: `include/alxbase/`
 - Library: `libalxbase.so` (or the merged static library `alxlib.a`)
-- Namespace: `alx` (string utilities under `alx::strutil`, serialization under `alx::ser`)
+- Namespace: `alx` (string utilities under `alx::strutil`, CSV under `alx::csv`, binary serialization under `alx::varsolid` and `alx::ser`, hashing under `alx::hash`, type lists under `alx::typelist`)
 
 ```bash
 g++ -std=c++17 -I include -I include/alxbase main.cpp \
@@ -15,7 +15,7 @@ This manual is about **how to use** the library; the relevant edge cases are sta
 
 ---
 
-## 1. Basic types and utilities (`abase.h` / `autility.h` / `aalgo.h` / `arefcount.h`)
+## 1. Basic types and utilities (`abase.h` / `autility.h` / `aalgo.h` / `arefcount.h` / `aobject.h`)
 
 ### 1.1 Fixed-width aliases and constants
 
@@ -60,7 +60,6 @@ alx::max_value(a, b); alx::min_value(a, b); alx::border(v, lo, hi);
 alx::cond_value(cond, t, f);      // the ternary operator as a function
 alx::map_value(map, key, def);    // map lookup, def on a miss (std::map / unordered_map alike)
 alx::this_tid();                  // the calling thread's id as an integer
-alx::fnv1a_32(str); alx::fnv1a_64(str);   // compile-time FNV-1a hash
 ```
 
 Which of the two to pick: the whole buffer of a `bytes` is aligned from offset 0 on and can be read directly, while **`bytes_view` gives no alignment guarantee** (it is a sub-view at an arbitrary offset), and neither does a cursor walking a serialized buffer or a message, nor a `void*` handed in by the caller -- those three always use `m_interpret`. An internal buffer that is aligned for what goes in it (a member `uint_8[64]`, say) keeps being read directly, leaving the alignment duty to one `memcpy` at the boundary.
@@ -77,13 +76,13 @@ on_msg.connect([](const std::string& _s) { printf("%s\n", _s.c_str()); });
 on_msg.exec("hello");
 ```
 
-Forwarding to another signal goes through `connect(const signal&)`; `clear()` drops them all. No write lock is taken while an emission runs, so a slot must **not** `connect` / `clear` the same signal.
+Forwarding to another signal goes through `connect(const signal&)`; `clear()` drops them all. `exec()` holds the read lock (an exclusive `std::mutex` below C++17) for the duration of the emission, so a slot must **not** `connect`, `clear`, or re-enter `exec` on the same signal.
 
 **`single<T>`** -- a thread-safe lazy singleton (a C++11 function-local static) that is **not destroyed** at process exit:
 
 ```cpp
 struct config { int port = 8080; };
-alx::config& cfg = *alx::single<alx::config>::instance();
+config& cfg = *alx::single<config>::instance();
 ```
 
 **`auto_delete<T>`** -- an RAII guard for a raw pointer, where `take()` hands the ownership on (the destructor deletes nothing then) and `drop()` only abandons the management.
@@ -147,7 +146,7 @@ b.empty();     // null, or size()==0
 b.size(); b.capacity();
 b.resize(n);   // the added tail is uninitialized; shrinking keeps the allocation
 b.reserve(n);  // guarantee a capacity, only ever growing
-b.fitsize();   // shrink the allocation so that capacity == size
+b.fitsize();   // shrink the allocation to fit size (capacity aligned to 16 bytes)
 b.clear();     // release the block (size/capacity read 0) -- an already empty object keeps its block and changes nothing
 b.detach();    // deep-copy while shared, after which writing in place is safe
 ```
@@ -224,7 +223,7 @@ The read-only interface is complete (`find` / `rfind` / `mid` / `left` / `right`
 
 ### 3.1 Supported types
 
-`variant` is a type-erased value container supporting `char` / `short` / `int` / `long long`, the four unsigned twins, `float` / `double`, `bool`, `bytes`, `std::string`, `varmap`, `varvec`, `varlst` and `anyptr`.
+`variant` is a type-erased value container supporting `char` / `short` / `int` / `long long`, the four unsigned twins, `float` / `double`, `bool`, `bytes`, `std::string`, `varmap`, `varvec`, `varlst` and `anyptr`, plus `std::vector<T>` and `std::list<T>` for each of them.
 
 ```cpp
 alx::variant v1 = 42;
@@ -307,7 +306,7 @@ An index segment goes through a **bounded decimal parse**: an empty segment, one
 
 ```cpp
 alx::json_value v1 = 42;              // every integer type is widened to long long
-alx::json_value v2 = 3.14;            // every float type becomes a double
+alx::json_value v2 = 3.14;            // double (float widens to double only in from_variant)
 alx::json_value v3 = "text";          // char* → std::string
 alx::json_value v4 = alx::bytes(...); // bytes is Base64-encoded into a string automatically
 alx::json_value v5 = true;
@@ -378,7 +377,7 @@ The test for a failed parse always goes through `_ok`: without it, a failure can
 ### 4.5 Interconversion with `variant`
 
 ```cpp
-alx::variant var = json_value.to_variant();          // json → variant
+alx::variant var = val.to_variant();                 // json → variant
 alx::json_value back = alx::json_value::from_variant(var);   // variant → json
 
 alx::varmap vmap = obj.to_varmap();
@@ -426,7 +425,7 @@ child.attr().insert("class", "a");     // the attribute table (unordered_map)
 child.cont().add_text("hello");        // append text
 child.cont().add_note("a comment");    // a comment
 child.cont().add_cdat("<raw>");        // CDATA
-child.cont().add_enty("&amp;");        // an entity
+child.cont().add_enty("nbsp");         // an entity (serialized as &nbsp;)
 ```
 
 Content kinds (`xml_value::content_type`): `ELEM`, `TEXT`, `NOTE`, `PI__`, `DTD_`, `CDAT`, `ENTY`.
@@ -447,7 +446,7 @@ elem.attr().value("id");     elem.attr().contain("id");
 
 ```cpp
 bool ok = false;
-alx::xml_object doc = alx::xml_object::from_bytes(std::string_view_bytes, /*skip_blanks=*/true, &ok);
+alx::xml_object doc = alx::xml_object::from_bytes(xml_bytes, /*skip_blanks=*/true, &ok);
 
 alx::bytes out = doc.to_bytes(false);        // the compact and the indented form
 std::string esc = alx::xml_value::escape("<a&b>");
@@ -490,7 +489,7 @@ alx::ostream_buff sink(buff);
 bool all = alx::csv::to_bytes(rows, sink, ',');
 ```
 
-A cell must hold a `std::string`, else the whole call fails -- this module does not pick the text form of a number or float for the caller (the library's own float display rule is there for the script to display with, and writing data with it would lose precision silently). **An empty table is written out as a non-null empty `bytes`**; only a failure gives `bytes::null` (the streaming form reports it as a bool). The delimiter has to be ASCII (`< 0x80`, and not `"` / CR / LF / NUL). The output ends rows with `\n`, is UTF-8, carries no BOM, and quotes only where it must; the only cell of a row, when empty, is written `""`, and it still reads back as that one empty cell.
+A cell must hold a `std::string`, else the whole call fails -- this module does not pick the text form of a number or float for the caller (the library's own float display rule is there for the script to display with, and writing data with it would lose precision silently). **An empty table is written out as a non-null empty `bytes`**; only a failure gives a null `bytes` (`null() == true`; the streaming form reports it as a bool). The delimiter has to be ASCII (`< 0x80`, and not `"` / CR / LF / NUL). The output ends rows with `\n`, is UTF-8, carries no BOM, and quotes only where it must; the only cell of a row, when empty, is written `""`, and it still reads back as that one empty cell.
 
 ---
 
@@ -501,7 +500,7 @@ Namespace `alx::strutil`. The core functions each have a "raw pointer + length" 
 ### 7.1 Formatting and slicing
 
 ```cpp
-std::string s = alx::strutil::format("port=%1 host=%2", 8080, "localhost");  // %1 %2 ...
+std::string s = alx::strutil::format("port=%1 host=%2", std::to_string(8080), "localhost");  // %1 %2 ... (args convert to std::string)
 alx::strutil::left(ptr, len, index, count);   // count bytes taken leftwards from index
 alx::strutil::right(ptr, len, index, count);  // count bytes taken rightwards from index
 ```
@@ -625,7 +624,7 @@ my_type* raw = alx::anyptr_ex<my_type>::as(p);      // nullptr when the type doe
 
 `anyptr_ex<T>` wraps a `T*` into an `anyptr` and keeps the type information with it; a `variant` can carry an arbitrary object this way, which is how host objects are passed to the script engine.
 
-Each registered type also has a **type id**, a compile-time constant derived from the compiler's spelling of `T` (`fnv1a_64(__PRETTY_FUNCTION__)` / `__FUNCSIG__`):
+Each registered type also has a **type id**, a compile-time constant derived from the compiler's spelling of `T` (`hash::fnv_64::hash(__PRETTY_FUNCTION__)` / `__FUNCSIG__`):
 
 ```cpp
 uint_64 id = alx::anyptr_ex<my_type>::rid;   // compile-time constant; the same T hashes alike across a build
@@ -655,6 +654,8 @@ is.total();
 
 The compile-time `typelist::type_list<...>` and the metafunctions `index_of` / `value_at` / `length_of` / `append_on` and the rest. The type index table of `variant` is built on it; ordinary business code does not use it directly.
 
+---
+
 ## 11. Encryption (`aaes.h`)
 
 `aes_base` provides the algorithm core and the padding helpers, `aes<bits>` is the template base class, and the work modes derive from it:
@@ -665,7 +666,7 @@ uint_8 iv[16]  = { /* ... */ };
 
 alx::aes_cbc<256> alg(key, iv);              // the bit size is a template parameter: 128 / 192 / 256
 alx::bytes buf = plain;
-alx::aes_base::buf_padding(buf, alx::aes_base::PKCS7);   // pad up to a whole block
+alx::aes_cbc<256>::buf_padding(buf, alx::aes_base::PKCS7);   // pad up to a whole block
 alg.encrypt(buf.data(), buf.size());                      // encrypt and decrypt in place
 
 alg.reset();                                  // put the IV / counter back (start a new session)
@@ -687,7 +688,6 @@ gcm.finish(tag);          // a 16-byte authentication tag; finish resets on its 
 
 `aes_gcm` inherits `protected` -- it exposes only `encrypt` / `decrypt` / `start` / `finish` / `reset`.
 
-
 ---
 
 ## 12. Digest and checksum (`averify.h`)
@@ -695,13 +695,13 @@ gcm.finish(tag);          // a 16-byte authentication tag; finish resets on its 
 ```cpp
 alx::verify::list();                                        // the registered algorithm names
 std::string hex = alx::verify::exec(alx::verify::SHA_256, data, len);
-std::string hex2 = alx::verify::exec("sha256", bytes_view);
+std::string hex2 = alx::verify::exec("sha_256", view);
 
-// streaming
+// streaming: call hexdigest() OR bytedigest() once per message (each finalizes);
+// call clear() before hashing another message
 alx::verify* v = alx::verify::create(alx::verify::SHA_256);  // owned by the caller
 v->update(chunk1);  v->update(chunk2);
-std::string h = v->hexdigest();
-alx::bytes  b = v->bytedigest();
+std::string h = v->hexdigest();       // or: alx::bytes b = v->bytedigest();
 delete v;
 ```
 
@@ -740,7 +740,7 @@ delete mac;
 alx::datetime now = alx::datetime::current();
 alx::datetime t(2026, 9, 11, 12, 30, 0);
 now.to_string();
-now.add_seconds(60);  now.add_milliseconds(500);  now.add_microseconds(1);
+alx::datetime later = now.add_seconds(60).add_milliseconds(500).add_microseconds(1);
 alx::datetime timer;  timer.start();  timer.elapsed_ms();   // timing
 ```
 

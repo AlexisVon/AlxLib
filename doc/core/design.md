@@ -4,7 +4,7 @@ This document records `alxcore`'s **design decisions, implementation points and 
 
 ## Design principles
 
-1. **alxbase is the only dependency**: every submodule of core builds on base's `bytes` / `variant` / `varmap` / `ostream` and introduces no new third-party dependency (zlib / LZ4 / SQLite / libjpeg-turbo are already bundled under `3rdpty/` and exposed through a thin wrapper).
+1. **alxbase is the only dependency**: every submodule of core builds on base's `bytes` / `variant` / `varmap` / `ostream` and introduces no new third-party dependency (zlib / LZ4 / zstd / SQLite / libjpeg-turbo / PCRE2 are already bundled under `3rdpty/` and exposed through a thin wrapper).
 2. **Failure is not an exception**: as in base, failure is expressed uniformly as "an empty object returned / `false` returned / an error code returned". This holds especially for the paths whose input may come from outside -- archiving, compression, decompression.
 3. **Long operations are interruptible**: operations that may run long, such as packing or unpacking an archive and running an external command, all offer an **external interrupt flag** (`set_abort_flag`) and a **timeout**, rather than leaving the caller with nothing to do but wait.
 4. **State is explicit**: the handle classes (`file` / `sqlite` / `fiber` / `cache`) each have a clear `is_open` / `valid` / `get_state` check and do not rely on "the object exists, so it is usable".
@@ -24,14 +24,14 @@ The gain from that split: serialization, archiving and compression can be writte
 `ostream_file` carries a user-space buffer of its own (32 KB by default) and reaches the disk only when the buffer fills; `flush()` forces it out. The constructor takes a fourth argument, `pre_exec`: **a transform applied to the data before every write-out** --
 
 ```cpp
-ostream_file os(info, false, 0x8000, [](const void* d, uint64 n) { return compress(d, n); });
+ostream_file os(info, false, 0x8000, [](const void* d, uint_64 n) { return compress(d, n); });
 ```
 
 This is how "compress or encrypt on the way out" is implemented: the transform is per block (flush granularity), so the whole payload never has to be accumulated in memory.
 
 ### 1.3 `file`'s write and its cached size
 
-After a successful `file::write`, the internal `file_info`'s `size` is advanced to `max(FTELL, the size it held)`; `open(WRIT / WRIT|R__W)` sets it to 0 explicitly (truncation semantics). That way `file::info().size()` is usable at once after a write, with no fresh stat.
+After a successful `file::write`, the internal `file_info`'s `size` is advanced to `max(FTELL64, the size it held)`; `open(WRIT / WRIT|R__W)` sets it to 0 explicitly (truncation semantics). That way `file::info().size()` is usable at once after a write, with no fresh stat.
 
 `open()` copies the `file_info` at its entry and works from that copy, so a self-aliasing call (`f.open(f.info(), ...)`) reads a stable snapshot even though `close()` clears `m_info`.
 
@@ -78,7 +78,7 @@ The third codec pair, **identical in shape to gzip** -- the caller picks the cod
 - **The one behavioural difference**: zstd sets `_level` from the argument on every `exec` (zstd allows changing the level part-way), while gzip reads it once, when the context is initialized. The interfaces have the same shape, and this corner follows each library's own capability rather than being flattened away in the interface.
 - **The decode buffer**: starts at `min(compressed size * 4, 1 GiB)`, grows 2-fold when full, and failing at the 1 GiB cap (the gzip policy of §2.2); `sexec` allocates once at the declared size when the frame header declares a content size, untouched by the growth, and a streaming frame (declaring unknown) goes through it.
 - **No content checksum** (the library default `ZSTD_c_checksumFlag = 0`): structural damage is detectable, a change in the payload is not guaranteed to be -- the same property as lz4, with integrity the outer layer's job (`afpacker`'s v2 tag, or the caller's hash -- v1's CRC only catches accidents, §4.4). The boundaries are in `notice.md`.
-- **The compress side has no absolute 1 GiB cap**: the 1 GiB in §2.2 is the **decode** bomb baffle. The input on the encode side is the caller's own data, `exec` sizes its buffer at twice that block's `compressBound` (leaving room for the flush) and `sexec` sizes once at `compressBound` -- neither side fails because "the output happened to pass 1 GiB".
+- **The compress side has no absolute 1 GiB cap**: the 1 GiB in §2.2 is the **decode** bomb baffle. The input on the encode side is the caller's own data: `exec` starts its buffer at `compressBound` and doubles it on demand up to `2 * compressBound + 64` (leaving room for the flush), and `sexec` sizes once at `compressBound` -- neither side fails because "the output happened to pass 1 GiB".
 - **Source**: `3rdpty/zstd` (1.5.7, BSD-3-Clause), a single-threaded static archive with no pthread dependency.
 
 ### 2.5 No virtual base class: the polymorphism sits on the stream
@@ -106,13 +106,13 @@ third-party code — see `doc/base/design.md` §10 and §11 (AES, digest). What 
 ### 4.1 v1 layout
 
 ```
-[V1_HEAD:4][cmps_flag:4][aes_flag:4]   fixed header (three magic / flag slots)
+[ARC_HEAD:4][cmps_flag:4][aes_flag:4]   fixed header (three magic / flag slots)
 [data blocks] * N                        per block: the stored bytes (compressed and/or encrypted)
 [fsys index]                             the tree; each file is [original, stored, offset] slots + CRC-32C, then the total
-[index size:8][stored size:8][V1_TAIL:4]   trailer (20 bytes: the index's original size, stored size, tail magic)
+[index size:8][stored size:8][ARC_TAIL:4]   trailer (20 bytes: the index's original size, stored size, tail magic)
 ```
 
-- Magics: `V1_HEAD = 0x5F415A4C`, `V1_TAIL = 0x5F455942`; the flag slots take `V1_CMPS` (compressed) / `V1_AESC` (encrypted) / `V1_NONE` (all private to `source/alxcore/fpacker/afpacker_v1.h`).
+- Magics: `ARC_HEAD = 0x5F415A4C`, `ARC_TAIL = 0x5F455942`; the flag slots take `ARC_CMPS` (compressed) / `ARC_NONE` (private to `source/alxcore/fpacker/afpacker_base.h`) and `ARC_AESC` (encrypted, private to `source/alxcore/fpacker/afpacker_v1.h`).
 - **The flags sit in dedicated header slots**, so "is it encrypted / compressed" is decided before the fsys is parsed: `decoder::probe` reads the common head and asks each version for the cipher word, without decoding the archive.
 - **The encryption parameters**: AES-CTR, with the key derived from the password by a single SHA-256 and the IV the pair (compressed length, offset in the archive). The properties, premises and boundaries are in §4.4.
 - **The fsys index uses varsolid**: the file tree is itself a `varmap` and the serialization rules reuse base's framework, so `decoder::fsystem()` hands out a navigable `varmap` directly.
@@ -147,7 +147,7 @@ Threat model: **the adversary has no key but can obtain and modify the archive**
 
 **Boundaries** (not counted as defects)
 
-- **Availability is not protected**: the 12-byte header and the 20-byte trailer are in the clear with no check, so 4 changed bytes can ruin the whole archive (setting `aes_flag` to `V1_NONE`, say, makes `source/alxcore/fpacker/afpacker_v1.cpp:99` drop the password), and no key is needed for that.
+- **Availability is not protected**: the 12-byte header and the 20-byte trailer are in the clear with no check, so 4 changed bytes can ruin the whole archive (setting `aes_flag` to `ARC_NONE`, say, makes `source/alxcore/fpacker/afpacker_v1.cpp:99` drop the password), and no key is needed for that.
 - **Per-block checking ⇒ a failure leaves half a file**: `get_impl` checks one block and writes it (`source/alxcore/fpacker/afpacker_base.cpp:300`–`:302`), so when a later block fails the target file already holds part of it, and that part is not reclaimed.
 - **The price of deterministic encryption**: two archives under one key have byte-for-byte identical ciphertext in the same (compressed length, offset) slot, and the same slot also means the same key stream. A byte-by-byte comparison locates "which ranges of the two agree"; an XOR of the two ciphertexts is the XOR of their (compressed) plaintexts, so a slot whose plaintext is known -- a standard file, a known prefix -- reveals the other archive's content at that slot. The root cause is a key that is not unique, which is the first premise above, not the way the IV is chosen.
 - **Known-plaintext forgery: CRC is error detection, not authentication**: CRC-32C is keyless and affine over GF(2) -- `CRC(m ⊕ e) = CRC(m) ⊕ (e·x^32 mod g)`, so `g | e` leaves it unchanged. LZ4 literals map byte-for-byte, so an 8-byte literal window with `e = g·q` (`deg q ≤ 31`) changes the output while the stream stays valid and the length unchanged. The attacker needs the compressed plaintext: public content can be reproduced locally, and the deterministic-encryption boundary above leaks known slots.
@@ -226,7 +226,7 @@ The 7-Zip rows are an encryption-layer reference only: `-mx=0` stores without co
 
 ## 5. Image
 
-- **One abstraction plus a depth template**: `image_base` provides width/height, row bytes, the buffer and the codecs; `image<1|4|8|16|24|32>` provides the pixel access. The pixel representation is specialized by depth: 1/4-bit are **bit fields** (`pixel<1>` uses one bit, `pixel<4>` a nibble), 16-bit is 5-6-5, and 24/32-bit is packed BGRA.
+- **One abstraction plus a depth template**: `image_base` provides width/height, row bytes, the buffer and the codecs; `image<1|4|8|16|24|32>` provides the pixel access. The pixel representation is specialized by depth: 1/4-bit are **sub-byte proxy structs** (`pixel<1>` addresses one bit, `pixel<4>` a nibble), 8-bit is 1-byte indexed, 16-bit is RGB565, 24-bit is BGR and 32-bit is BGRA.
 - **Row alignment**: a BMP row is aligned to 4 bytes (`align_line_bytes`); `line_bytes()` is the row width including padding and `usfu_line_bytes()` the useful width without it, the difference being the padding at the end of the row.
 - **Size validation on the load path**: `create_image` refuses a size whose header declares more than 1 GiB (the check uses a division, since a multiplication would wrap at extreme widths and heights); the BMP parse checks the offset, the palette size, and how the data segment's length relates to the file's.
 - **The codecs**: BMP is implemented here (reading and writing), JPEG goes through the bundled libjpeg-turbo.
@@ -280,7 +280,7 @@ logger         holds a property + a list of appenders
 
 ### 8.2 The async appender
 
-With `is_async` on, the `file` appender's producer only pushes strings into `out_queue` (bounded by `queue_limit` and blocking when full) while a worker thread of its own consumes them and writes them out. At the end (in the destructor) **the queue is swapped out under the lock** and then written in one go -- avoiding a race with a producer that is still pushing.
+With `is_async` on, the `file` appender's producer only pushes strings into `out_queue` (bounded by `queue_limit` and blocking when full) while a worker thread of its own consumes them and writes them out. On shutdown, the destructor sets `is_stop` and `join()`s the worker; after leaving its main loop, the worker **swaps out the remaining queue under the lock** and writes it in one go -- avoiding a race with a producer that is still pushing.
 
 A `queue_limit` of 0 (or the key absent) is clamped to 1024; `is_stop` is atomic, since the worker reads it outside the lock.
 
@@ -292,10 +292,10 @@ The fast path of `global_logger::log` is "read the atomic function pointer / rea
 
 ## 9. Fiber
 
-- **The platform implementations are separate**: POSIX uses `ucontext` (`getcontext` / `makecontext` / `swapcontext`) and Windows uses `ConvertThreadToFiber` / `CreateFiberEx` / `SwitchToFiber`. The interface is exactly the same.
+- **The platform implementations are separate**: POSIX uses `ucontext` (`getcontext` / `makecontext` / `swapcontext`) and Windows uses `ConvertThreadToFiberEx` / `CreateFiberEx` / `SwitchToFiber`. The interface is exactly the same.
 - **Stack management**: the POSIX side `mmap`s "the stack plus one guard page at the bottom" (`PROT_NONE`), so an overflow as the stack grows downwards faults at once with a `SIGSEGV`; **`malloc` + `mprotect` cannot be used** -- after `free` that page is still unwritable while the allocator has already taken it back as usable memory, and the next allocation to get that chunk crashes outright. The Windows side lets `CreateFiberEx` manage commit/reserve and grow it automatically.
 - **The default stack is 1 MB**, matching the order of Windows' default growable amount.
-- **An exception inside a fiber does not escape**: the entry function wraps a `try/catch`, logs an uncaught exception, sets the state to `FINISHED` and then yields back to the main fiber.
+- **An exception inside a fiber does not escape**: the entry function wraps a `try/catch`, logs an uncaught exception, sets the state to `FIBER_FINISHED` and then yields back to the main fiber.
 
 ---
 
@@ -324,15 +324,15 @@ The structure of `exec_sync` is the classic `pipe` + `fork` + `dup2` + `execl("/
 
 **The lifetime model of the name**: POSIX's `shm_unlink` "removes the name" rather than "destroys the memory" -- an established mapping keeps reading and writing after the name is gone, and the object is only really released when the last mapping or fd closes; and `sem_close` merely lets go while `sem_unlink` removes the name. Hence: `close()` only does munmap / `close(fd)` / `sem_close` (no unlink, callable by any holder at any time), `destroy()` is what removes the two names (idempotent, `ENOENT` counting as success; **the data name first, then the semaphore**, so a latecomer fails at `shm_open` rather than `O_CREAT`-ing a semaphore of a new generation), and destruction branches on `owner()`: the creator `destroy()`, an attacher `close()`. To make a name outlive the creator object, call `close()` explicitly (`close()` clears `owner`, so the destructor naturally unlinks nothing).
 
-**Deciding the creator**: `shm_open(O_CREAT | O_EXCL)` decides it atomically, and the losing side degrades to a plain `O_RDWR` and **does not `ftruncate`** -- a "probe first, then `O_CREAT`" sequence would let both processes believe they created it, and the later one would `ftruncate` the existing block, cutting off the other's data. The attaching side checks the size with `fstat` (below the request it fails), otherwise the pages past EOF would SIGBUS; the Windows side already had the same kind of check through `VirtualQuery` + `RegionSize`.
+**Deciding the creator**: `shm_open(O_CREAT | O_EXCL)` decides it atomically, and the losing side degrades to a plain `O_RDWR` and **does not `ftruncate`** -- a "probe first, then `O_CREAT`" sequence would let both processes believe they created it, and the later one would `ftruncate` the existing block, cutting off the other's data. The attaching side checks the size with `fstat` (below the request it fails), otherwise the pages past EOF would SIGBUS; the Windows side performs the equivalent check through `VirtualQuery` + `RegionSize`.
 
 ### 11.3 Process control (`process_ctrl`)
 
-`process_ctrl` runs one child process over pipes + `fork`/`execv` (Windows using `CreatePipe` + `CreateProcessW`), and a `loop()` thread delivers its stdout/stderr as **raw blocks** into `sig_output`/`sig_errput` -- one `read()` of at most 4096 bytes, **not split into lines**: several lines or half a line may turn up in one callback, the trailing `\n` included as it stands.
+`process_ctrl` runs one child process over pipes + `fork`/`execv` (Windows using `CreatePipe` + `CreateProcessA`), and a `loop()` thread delivers its stdout/stderr as **raw blocks** into `sig_output`/`sig_errput` -- one `read()` of at most 4096 bytes, **not split into lines**: several lines or half a line may turn up in one callback, the trailing `\n` included as it stands.
 
 Killing and reaping have a single stance:
 
-- **A tree per child**: `start()` makes the child the leader of its own process group on POSIX (`setpgid` from both sides, as `exec_async` does -- whoever runs first wins, and the group exists before anyone can signal it) and the sole process of a job object on Windows (**always** created, whether or not limits were asked for). That is the handle `kill()` needs to reach what the child starts later.
+- **A tree per child**: `start()` makes the child the leader of its own process group on POSIX (`setpgid` from both sides, as `exec_sync` does -- whoever runs first wins, and the group exists before anyone can signal it) and the sole process of a job object on Windows (**always** created, whether or not limits were asked for). That is the handle `kill()` needs to reach what the child starts later.
 - **Two kill interfaces**: `terminate()` soft (POSIX `SIGTERM`; Windows can only close its stdin -- irreversible, and useless when the child does not read stdin), `kill()` hard -- POSIX `SIGKILL` to the whole process group, Windows `TerminateJobObject`. `kill()` reaps on the way, joins `loop()` and closes the three pipes, putting the object back into its "not started" state (`pid()` back at 0); it is idempotent, returning `false` with the child already dead yet still completing that release. `terminate()` deliberately keeps signalling the direct child only.
 - **The tree goes even when the child went first**: an exit observed by `status()` is not reaped, so the leader stays a zombie and its pid -- the group id -- stays reserved; `kill()` signals that group and only then `waitpid`s the leader. Without that ordering a reaped leader would leave a free pgid that a later `kill(-pgid)` could fire into some unrelated group. The boundary is the platform's own: a descendant that `setsid()`s away or breaks out of the job is out of reach, and this is stated rather than promised.
 - **Destruction = `kill()`**: no zombie is left, and a live child is killed hard.
@@ -394,7 +394,7 @@ PCRE2's own "required bytes" pre-scan covers the 165 s case: `(a+)+b` against 30
 
 Only the read-only part can be shared across threads: the compiled result (`pcre2api.3:576-580`) and a match context that is not modified (`:654-657`). **The match block is a hard one-per-thread constraint** (`:663-667`, "Each thread must provide its own copy of this memory"), and `status_` / `last_err_` are written during a match -- so one instance can only belong to one execution agent: methods on one instance must not run concurrently, and neither may a setter run concurrently with a match (`set_callout` being a use-after-free: it frees the old binding, and that is what the bridge of the running match reads).
 
-**Copying was rejected.** Both semantics were tried and neither was clean: **inheriting the callout** → two matchers share one stop signal (A's "stop" aborts B's running match as well, and the callback cannot tell whose it is, which stays unsolved even with the match block and the status independent); **not inheriting the callout** → one more invisible difference between the original and the copy. The judgement was "rather than leave that obscurity, forbid copying", and the cost of the decision is small: parallel work only needs one instance built per thread with its own hook, the extra being one pattern compile (µs).
+**Copying is forbidden.** Neither copy semantic is clean: **inheriting the callout** → two matchers share one stop signal (A's "stop" aborts B's running match as well, and the callback cannot tell whose it is, which stays unsolved even with the match block and the status independent); **not inheriting the callout** → one more invisible difference between the original and the copy. Forbidding copying avoids that ambiguity at small cost: parallel work builds one instance per thread with its own hook, paying only one pattern compile (µs).
 
 One measured number on that alternative: were it changed to "build a fresh match block per call" to open up same-object concurrency, the cost would be **+30 ns per call** (+52~63% on a small pattern and a short subject), and it would **still not settle the hook's ownership** -- that needs the hook turned into a per-call argument, which is an interface-generation change. So this is not done.
 

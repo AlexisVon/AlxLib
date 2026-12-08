@@ -45,35 +45,77 @@ Failures are made loud and located where the decision is made, never patched per
 
 ## 1. Architecture overview
 
+### 1.1 Layered architecture layout
+
 ```mermaid
 flowchart TB
-    subgraph Compile["Compile pipeline"]
-        SRC["source .axc"] --> LEX["Lexer (ascript_lex)"]
-        LEX --> PARSE["Parser (ascript_parse)"]
-        PARSE -- "varvec AST" --> EMIT["Emit (ascript_emit)"]
-        EMIT -- "bc_module" --> OPT["Opt (ascript_opt, opt_enable)"]
-        OPT --> CODEC["Codec (ascript_bc / ascript_compile)"]
-        CODEC <--> BIN[".axp binary"]
+    subgraph Host["Host / Public API (include/alxscpt/ascript.h)"]
+        ENG["engine / engine_config"]
+        FW["fwrap (virtual native bridge)"]
+        HK["hook_info / hook_fn / signals"]
     end
 
-    subgraph Runtime["Runtime (walker + vm_state)"]
-        OPT --> VM["Bytecode VM<br/>vm_run_loop()"]
-        BIN --> VM
-        VM --> IC["vm_ic (1024-slot IC:<br/>ext / def / call / var)"]
-        VM --> RT["Runtime ops & dot<br/>(ascript_rt_ops / ascript_dot / ascript_rt_host)"]
+    subgraph Compile["Compile Pipeline (source/alxscpt/script/)"]
+        LEX["Lexer<br/>ascript_lex"] --> PARSE["Parser<br/>ascript_parse<br/>(varvec AST)"]
+        PARSE --> EMIT["Bytecode Emit<br/>ascript_emit<br/>(bc_module)"]
+        EMIT --> OPT["Optimizer<br/>ascript_opt<br/>(opt_enable)"]
+        OPT --> CODEC["Codec & Packaging<br/>ascript_bc / ascript_compile<br/>(.axp + optional AES-GCM)"]
     end
 
-    VM -->|"variant"| RESULT["return value"]
+    subgraph ModRes["Two-Layer Module & Resource Management"]
+        RES["res_mng (process singleton, rwlock)<br/>ast_resource (bc/AST cache)<br/>link_resource (dlopen/LoadLibrary pool)<br/>50ms heartbeat thread"]
+        MOD["mod_mng (per-engine, lock-free)<br/>fly_import / fly_link templates<br/>link type registry (rid -> name/desc/view)"]
+        IMPL["impl_import / impl_link instances<br/>data_store (m_map + m_data + m_free)"]
+        RES --> MOD --> IMPL
+    end
+
+    subgraph Runtime["Single-Engine Runtime (walker + Bytecode VM)"]
+        WALK["walker<br/>m_root / m_root_fly / m_root_bcs<br/>walk_state + yield_queue"]
+        VM["vm_state + vm_run_loop()<br/>vm_reg_stack (4 KiB pages)<br/>vm_frame[] / vm_iter[] / vm_ic (1024-slot)"]
+        OPS["Runtime Helpers<br/>ascript_dot (resolve_dot)<br/>ascript_rt_ops / ascript_rt_host<br/>ascript_fwrap / ascript_trace"]
+        WALK --> VM
+        VM <--> OPS
+    end
+
+    ENG --> Compile
+    ENG --> WALK
+    WALK <--> MOD
+    OPS <--> FW
+    WALK --> HK
+```
+
+### 1.2 End-to-end data flow
+
+```mermaid
+flowchart LR
+    AXC[".axc source / eval string"] --> FE["lex -> parse -> emit -> opt"]
+    AXP[".axp binary"] --> UNPK["verify hook -> AES-GCM decrypt -> decompress"]
+    UNPK -->|"bc_package"| BCMOD["bc_module / bc_proto[]"]
+    FE -->|"bc_module"| BCMOD
+    FE -->|"compile(opt)"| PACK["pack .axp (bc + optional ast/hint/enc)"]
+
+    BCMOD -->|"cached in res_mng"| LOAD["mod_mng: fly_import init -> impl_import clone"]
+    SO[".so / .dll"] -->|"dlopen in res_mng"| LINK["mod_mng: fly_link load -> impl_link create"]
+
+    LOAD --> EXEC["vm_run_loop()"]
+    LINK --> EXEC
+    BCMOD -->|"direct exec / eval"| EXEC
+
+    EXEC <-->|"dot / index / cast / remove"| RTOPS["ascript_dot & ascript_rt_ops"]
+    EXEC <-->|"pointer-held args / call()"| FWRAP["fwrap <-> Host / Link C++"]
+    EXEC -->|"exec / import / link / trap / debug / verify"| HOOK["hook_fn (read-only wkdt view)"]
+    YIELDQ["yield_queue (cross-thread push + 50ms heartbeat)"] -->|"yield() service point"| EXEC
+    EXEC -->|"variant + elapsed_us + error_type"| RESOUT["script::result"]
 ```
 
 **Design decisions:**
-- **Four-stage pipeline**: Frontend (`lex` → `parse` → `varvec` AST), Bytecode backend (`emit` → `bc_module` → `ascript_opt` optimisation passes, controlled by `opt_enable`), Product codec (`.axp` `"bc"` payload + optional `"ast"` under `debug_enable`), and Runtime (`walker` + `vm_state` executing `vm_run_loop`).
+- **Four-stage pipeline**: Frontend (`lex` → `parse` → `varvec` AST), Bytecode backend (`emit` → `bc_module` → `ascript_opt` optimisation passes, controlled by `opt_enable`), Product codec (`.axp` `"bc"` payload + optional `"ast"` selected by `compile_options::target`), and Runtime (`walker` + `vm_state` executing `vm_run_loop`).
 - **64-bit fixed-width register VM**: instructions are 64-bit (`ABCF` / `ABxF` / `AsBxF`, `ascript_bc.h`); values stay uniform 16-byte `alx::variant`. `vm_run_loop` uses computed-goto on GCC/Clang and `switch` on MSVC, with hot handlers forced inline (`ALX_FCINL`) and cold/slow helpers out-of-line (`ALX_NOINL`) to keep the hot loop I-cache compact.
 - **Single-track static register frames & 4 KiB paged register stack**: every `def` compiles local variables, parameters, local `def`s, and non-root `import`/`link` bindings to fixed register slots (`bc_local` metadata tracks `[start_pc, end_pc)` ranges for block shadowing, reflection, and debug inspection). Frames allocate contiguous slices on `vm_reg_stack` (256 slots × 16 B = 4 KiB per page, bump-pointer fast path, pointer-stable across deep recursion).
 - **Stack-scope lifetime & `remove`**: variables, functions, and `import`/`link` bindings live for their enclosing scope and cannot be removed (`remove` on a binding throws `TypeError`). `remove` applies only to container elements (`map`/`vec`/`lst`) and `link` area instances/namespaces.
 - **Token enum**: `tk_enum` is a plain enum (not an `enum class`) with separate literal/type tokens (`T_INT`/`T_FLOAT`/`T_STRING`/`T_BOOL`/`T_VEC`/`T_MAP`/`T_LST`/`T_TYPE`/`T_ENV`); `tojs`/`fmjs`/`print`/`input` are extension functions, not tokens.
-- **Unified data_store storage**: module-level data (variables / defs / native functions / sub-entities / link modules / areas) is stored in `data_store` (`vector<variant> m_data` + `script_map_readmore m_map` + `vector m_free`), exposing `find`/`store`/`remove`/`contain`. Script objects are accessed through `anyptr` (`call_able` unifies def/native, `link_area` holds the area object + natives). `fly_link` holds `data_store m_store` directly (the template data), and `fly_import` holds its template in `m_root` — an `impl_import` the init execution runs on directly, so a child imported during init binds its `m_parent` to a live object; `impl_fly_import` deep-copies the template from `fly->m_root.m_store` and re-points every cloned child (recursively) at the new instance. An instance holds a fly ref (`m_ref.ref()`) so that sharing among multiple instances cannot release it early. `mod_mng::release_fly` manages the fly lifetime passively.
-- **walker class encapsulation**: `walker` holds `walk_state state`, `vm_state vm`, `mod_mng* mgr`, and `std::list<bc_module> m_root_bcs`. The Engine (`engine_impl`) holds a `mod_mng` + `walker` and exposes functionality through `engine` and `fwrap`.
+- **Unified data_store storage**: module-level data (variables / defs / native functions / sub-entities / link modules / areas) is stored in `data_store` (`vector<variant> m_data` + `script_map_readmore m_map` + `vector m_free` + `m_remove_ver`), exposing `find`/`store`/`remove`/`contain`. Script objects are accessed through `anyptr` (`call_able` unifies def/native, `link_area` holds the area object + natives). `fly_link` holds `data_store m_store` directly (the template data), and `fly_import` holds its template in `m_root` — an `impl_import` the init execution runs on directly, so a child imported during init binds its `m_parent` to a live object; `impl_fly_import` deep-copies the template from `fly->m_root.m_store` and re-points every cloned child (recursively) at the new instance. An instance holds a fly ref (`m_ref.ref()`) so that sharing among multiple instances cannot release it early. `mod_mng::release_fly` manages the fly lifetime passively.
+- **walker class encapsulation**: `walker` holds `walk_state state`, `vm_state* m_vm` (persistent VM state) and `vm_state* m_active_vm` (active VM state, pointing to a stack-allocated re-entrant `vm_state` during nested calls), `mod_mng* mgr`, and `std::list<bc_module> m_root_bcs`. The Engine (`engine_impl`) holds a `mod_mng` + `walker` and exposes functionality through `engine` and `fwrap`.
 - `fwrap::bind(name, func[, area])` — register a native function: no area → `m_store.store(name, anyptr<call_able>)`; with area → create a link_area → store the native into area->m_natives; a name already bound answers false and the existing binding stays.
 - `fwrap::object()` — the C++ object currently bound to the area (`&m_area->m_object`).
 - `fwrap::unwrap<T>()` — `anyptr_ex<T>::as(*object())`, null-guarded — type-safe unwrapping.
@@ -97,7 +139,7 @@ source/alxscpt/
     ascript_enum.h                 — op_enum, tk_enum, bc_op, bc_ass_op, bc_cast_type, s_bc_op_names
     ascript_base.h                 — base types (data_store, call_able, link_area, fly/impl, scope_frame, walk_state)
     ascript_map.h                  — private container configuration (script_map_* rows) and slot_map
-    ascript_utils.h                — type utilities (type_pair, eq_cmp, cov_*, type_name_script)
+    ascript_utils.{h,cpp}          — type utilities (type_pair, eq_cmp, cov_*, type_name_script)
     ascript_lex.{h,cpp}            — Lexer
     ascript_parse.{h,cpp}          — Parser (produces varvec AST)
     ascript_bc.{h,cpp}             — 64-bit instruction codec, bc_proto/bc_module/bc_package, .axp bc codec, disassembler
@@ -168,7 +210,7 @@ here() → [O_HERE, {row, col, ofst, file}]   // varmap literal, built during pa
 - parse_primary intercepts it: the token's own row/col/ofst are taken and packed into a varmap stored in the node; every value is a script int
 - `file` = the parsing context path (`file_info::path()`, i.e. `conver_std_path`): the file entry gives the source file's absolute path; with a directory context only (`exec(src, dir)`) it is the directory; with no context (REPL / byte execution) it is the empty string
 - An engine file entry (`exec(file)`/`compile(path)`) hands the real source file path to the parser through `m_src_file` (an RAII guard), as distinct from the home_dir directory; an import module passes the module file path directly in `load_module_ast`
-- The walker's `op_here` returns the node's map directly (no computation)
+- Bytecode emission lowers `O_HERE` directly into a constant-pool `BC_LOADK` of that pre-built map (zero runtime computation)
 - Use: script-level assert / logging / custom exceptions carrying the call point's position (a compile-side debug primitive)
 
 ### 3.2 Chain access AST
@@ -369,7 +411,7 @@ Assists `remove_dot` dispatch. **`Map`/`Vec`/`Lst`/`Value` describe what `parent
 | `Map` / `Vec` / `Lst` | an index | that container itself |
 | `Value` | an index | a leaf value (string/scalar) — not indexable, not deletable |
 
-> **`parent_kind` in the `T_Variant` branch is a safe cache of `parent`'s type**: `kind == T_Variant` ⟹ `parent` is non-null and not an anyptr (what `step::ent`'s fallback enforces, source/alxscpt/script/ascript_dot.cpp:88-93), so the type could be decided by `parent->is<T>()` directly. The three refining sites (the string key / vec index / lst index in `step::field`) must be exhaustive, with a leaf falling to `Value`, written uniformly by `set_parent_kind()`.
+> **`parent_kind` in the `T_Variant` branch is a safe cache of `parent`'s type**: `kind == T_Variant` ⟹ `parent` is non-null and not an anyptr (what `step::ent`'s fallback enforces, `source/alxscpt/script/ascript_dot.cpp:90-95`), so the type could be decided by `parent->is<T>()` directly. The three refining sites (the string key / vec index / lst index in `step::field`) must be exhaustive, with a leaf falling to `Value`, written uniformly by `set_parent_kind()`.
 >
 > The `else → pk` in `step::ent` (`source/alxscpt/script/ascript_dot.cpp`) **does not** fit that rule and must not be forced into it: there the terminal key is a name, and a scalar value goes down the `Frame`/`Entity` `if (r.parent)` branch, raising `Type does not support remove .<name>`; judging it `Value` instead would misreport it as `remove [i]`. The test `Delete_ScalarFieldViaDot` pins that difference.
 
@@ -515,7 +557,7 @@ remove a[key]   → [O_REMOVE, [O_INDEX, ...]]          // index
 fly_import {
     uint_64  m_id;
     string   m_path;
-    ast_resource* m_ast;                     // resource reference (taken by ref_fly; call_able::m_def points into the resource AST)
+    ast_resource* m_ast;                     // resource reference (taken by ref_fly; call_able::m_mod/m_proto point into m_ast->m_bc)
     impl_import m_root;                      // ★ the template root: variables + defs + dep live in its m_store,
                                              //   and the init walk runs on it, so a child bound during that walk
                                              //   (m_parent) names an object that lives as long as the fly
@@ -532,6 +574,7 @@ fly_link {
     string   m_path;
     link_resource* m_link;                   // resource reference (taken by ref_fly; unload_fn is called through it)
     data_store m_store;                      // ★ template data (natives + areas)
+    std::vector<uint_64> m_types;            // ★ rid values registered by this fly (erased from mod_mng on release)
     ref_count m_ref;
     // + the simplified gate members (same as fly_import)
 };
@@ -563,9 +606,22 @@ impl_link {
 };
 
 // base types
-data_store { vector<variant> m_data; script_map_readmore<string,size_t> m_map; vector<size_t> m_free; };
-call_able  { bool m_is_def; union { const varvec* m_def; native_func m_fn; }; link_area* m_area = nullptr;
-             int_32 home = -1; };   // frame index the def was declared in; -1 = module top level
+data_store {
+    vector<variant> m_data;
+    script_map_readmore<string, size_t> m_map;
+    vector<size_t> m_free;
+    uint_64 m_remove_ver = 0;                // bumped on remove()/clear() for O(1) slot-recycling detection
+};
+call_able {
+    bool m_is_def = true;
+    native_func m_fn = nullptr;
+    const bc_module* m_mod = nullptr;
+    const bc_proto* m_proto = nullptr;
+    link_area* m_area = nullptr;
+    int_32 home = -1;                        // scope_frame index this def was declared in (-1 = module top level)
+    int_32 home_vm = -1;                     // vm_frame index this def was declared in (-1 = not in a register frame)
+    uint_32 home_pc = 0;                     // PC in home_vm at declaration time
+};
 link_area  { anyptr m_object; script_map_readmore<string, variant> m_natives; }; // variant(anyptr<call_able>)
 ```
 
@@ -597,7 +653,9 @@ walk_state {
     frame_stack* frames = &frames_main;    // the active stack; a yield service parks a walk by repointing
     impl_import* current = nullptr;        // = frames->back().ent (or root)
     src_pos top_pos;                       // position slot while no frame is live
-    bool break_flag/cont_flag/ret_flag/tail_flag;
+    uint_8 ctrl_flags = 0;                 // bitmask of FF_RET | FF_BREAK | FF_CONT | FF_TAIL
+    uint_64 scope_ver = 1;                 // bumped on frame push/pop and frame-local store/remove (validates VM var ICs)
+    vm_state* vm = nullptr;                // active VM state for cross-layer inspection
     const varmap* compiled_modules = nullptr;
     class engine* m_engine = nullptr;
     const list<string>* m_search_paths = nullptr;
@@ -612,7 +670,7 @@ walk_state {
 };
 ```
 
-> `walk_state` is a pure data struct (defined in `ascript_base.h`, implemented inline). `mgr` is a direct member of the `walker` class, as is the `ops` table (`walker::s_ops`, a static member). `var_ptr()`, `push_frame()` and `pop_frame()` are `walk_state` inline methods.
+> `walk_state` is a pure data struct (defined in `ascript_base.h`, implemented inline). `mgr` and the VM state pointers (`m_vm` / `m_active_vm`) are direct members of `walker`. `var_ptr()`, `push_frame()` and `pop_frame()` are `walk_state` inline methods.
 
 ### 3.6 The @ reflection system
 
@@ -701,11 +759,79 @@ The lifecycle is a fixed sequence: `load → create×N → release×N → unload
 - **Dispatch loop (`vm_run_loop`)**: GCC/Clang computed-goto (`switch` fallback on MSVC). Hot arithmetic/register ops are forced inline (`ALX_FCINL`); cold/slow paths (dot, reflection, containers, exceptions, host calls) live in out-of-line helpers (`ALX_NOINL`) to keep the hot loop I-cache compact.
 - **Exception handling**: `try`/`catch` compiles to static `bc_handler` PC-range tables; `vm_run_loop` catches `script_exception` at one point and unwinds `vm_frame`s, `vm_iter`s, and `scope_frame`s inner-to-outer.
 
+#### VM internal structure
+
+```mermaid
+flowchart TB
+    WALK["walker"] --> MVM["m_vm (persistent vm_state)"]
+    WALK --> AVM["m_active_vm (active vm_state*)"]
+    AVM -. "re-entrant call / yield:<br/>stack vm_state sharing vm_ic*" .-> MVM
+
+    subgraph VMS["vm_state (source/alxscpt/script/ascript_vm.h)"]
+        LOOP["vm_run_loop()<br/>computed-goto (GCC/Clang) / switch (MSVC)"]
+        FRAMES["frames: vector&lt;vm_frame&gt;<br/>mod, proto, callee, regs*, reg_mark,<br/>pc, param_mask, reg_count, ret_reg, ent, pos"]
+        REGS["regs: vm_reg_stack<br/>pages[] (4 KiB each, 256 x 16B variant)<br/>active_page, cur_ptr, cur_end, pin"]
+        ITERS["iters: vector&lt;vm_iter&gt;<br/>container copy + vec/lst/map cursor"]
+        PROTS["loop_prots: deque&lt;vm_loop_prot&gt;<br/>nested loop frame guards"]
+        IC["ic: vm_ic* (1024-slot direct-mapped)<br/>ic_ext | ic_def | ic_call | ic_var"]
+    end
+
+    MVM --> VMS
+    LOOP --> FRAMES
+    LOOP --> REGS
+    LOOP --> ITERS
+    LOOP --> PROTS
+    LOOP <--> IC
+    FRAMES -->|"regs* window"| REGS
+    FRAMES -->|"pc -> code[] / consts[]"| PROTO["bc_proto (read-only in bc_module)"]
+    FRAMES -->|"ent -> m_store"| STORE["impl_import::m_store (data_store)"]
+```
+
+#### VM instruction & memory layout
+
+```text
+1) 64-bit fixed-width instruction word (bc_inst = uint_64, ascript_bc.h)
+   63              48 47              32 31              16 15       8 7        0
+  +------------------+------------------+------------------+----------+----------+
+  |       C (16)     |       B (16)     |       A (16)     |  F (8)   |  OP (8)  |  ABCF
+  +------------------+------------------+------------------+----------+----------+
+  |             Bx (u32) / sBx (i32)    |       A (16)     |  F (8)   |  OP (8)  |  ABxF / AsBxF
+  +-------------------------------------+------------------+----------+----------+
+
+2) Register stack memory (vm_reg_stack, pointer-stable across deep recursion)
+   pages[0] (4 KiB = 256 x 16B variant, pin=0)       pages[1] (4 KiB, pin=0)
+  +-------------------+-------------------+-------+  +-------------------+-------+
+  | Frame 0 regs[]    | Frame 1 regs[]    | free  |  | Frame 2 regs[]    | free  |
+  | R[0..k0-1]        | R[0..k1-1]        |       |  | R[0..k2-1]        |       |
+  +-------------------+-------------------+-------+  +-------------------+-------+
+  ^                   ^                              ^                   ^       ^
+  frame[0].regs       frame[1].regs                  frame[2].regs    cur_ptr  cur_end
+  (reg_mark rewinds cur_ptr in O(1); single frame > 256 slots gets a dedicated page)
+
+3) Read-only bytecode segment vs. per-instance module heap
+   bc_module (owned by res_mng::ast_resource or walker::m_root_bcs, immutable)
+   └── protos[0..M-1] (protos[0] = module top-level, protos[1..] = def)
+        ├── code[]     : vector<bc_inst>      (64-bit instructions)
+        ├── consts[]   : vector<variant>      (literals, names, folded here()/defines)
+        ├── locals[]   : vector<bc_local>     (name, reg, [start_pc, end_pc) metadata)
+        ├── handlers[] : vector<bc_handler>   (try/catch PC ranges + catch_pc)
+        └── lines[]    : vector<bc_line>      (debug_enable statement row/col/ofst)
+
+   impl_import (per-instance, value-copied on alias hand-off)
+   ├── m_fly ──(ref_count)──> fly_import (per-engine template in mod_mng)
+   │                           ├── m_ast ──(ref_count)──> res_mng::ast_resource (bc_module)
+   │                           └── m_root.m_store (deep-copied on impl_fly_import)
+   └── m_store (data_store)
+        ├── m_map   : name -> slot index
+        ├── m_data  : vector<variant> (16B inline scalar / COW bytes / container / anyptr)
+        └── m_free  : recycled slot indices (+ m_remove_ver generation counter)
+```
+
 ### 4.2 The walker class
 
 `walker` (`source/alxscpt/script/ascript_rt.h`, split across `ascript_rt_host.cpp` and `ascript_rt_ops.cpp`) owns the engine's runtime state:
-- `m_root` / `m_root_fly` / `std::list<bc_module> m_root_bcs` (declared before `state` and `vm` so teardown runs frames before root stores);
-- `walk_state state` (module pointers, `scope_frame` stack, search paths, config, yield queue) and `vm_state vm` (VM frame stack, `vm_reg_stack`, `vm_iter` stack, `vm_ic`);
+- `m_root` / `m_root_fly` / `std::list<bc_module> m_root_bcs` (declared before `state` and VM pointers so teardown runs frames before root stores);
+- `walk_state state` (module pointers, `scope_frame` stack, search paths, config, yield queue) and `vm_state* m_vm` / `vm_state* m_active_vm` (persistent VM state holding `vm_frame` stack, `vm_reg_stack`, `vm_iter` stack, `vm_ic`, plus active pointer for re-entrant `vm_state` frames);
 - `mod_mng* mgr` (per-engine module instance pool).
 
 `walker::run_entry` is the shared execution ladder for `exec()`, `call()`, and `yield()` deliveries (running `entry_vm` / `entry_call`, managing `m_running`, interrupt checks, and inner-to-outer unwinding). `walker::reset()` tears down frames, clears root stores and `m_root_bcs`, and rebinds `root`/`current`.
@@ -803,31 +929,20 @@ bool init_fly_gate(FlyT* fly, mod_mng* mng, walker* _w, script_exception& _err, 
 - Deadlock surface: no host callback inside a resource-layer lock — events, destruction and the creation callbacks (parse / dlopen) all run outside it; the write lock covers only the double check and the insert
 - Zero semantics: a link resource is never released by an engine; `clear()` erases inside the lock and dlcloses outside — each .so is dlclosed exactly once (the pool holds one handle)
 
-### 4.4 Core operations
+### 4.4 Core VM instructions & runtime operations
 
-| Function | Semantics | Used by |
+| Operation / Helper | Semantics | Used by |
 |------|------|------|
-| `op_var` | walks the `[O_VAR, name, init, ...]` pairs, walking each init before `store_raw` | `var x = 1;`, `var a, b = 2;`, `int a;` (typed var desugar) |
-| `op_load` | lookup a variable along the definition chain | every variable read |
-| `op_store` | assignment: an O_LOAD target goes through `assign_raw`, anything else through `resolve_target` — a slot is written (+`bind_owner`), a byte element converts then stores, a slice scatters; an undefined name is a NameError | `x = 1`, `a.b = v`, `a[i] = v` |
-| `store_raw` | creates in the current frame (with the conflict check); with no live frame it writes the entity store | `var`, the `var` head of a foreach |
-| `assign_raw` | searches the definition chain and assigns; NameError when not found; refuses to overwrite a function binding | `x = 1`, the `for (var x: ...)` loop body |
-| `ass_write` | the single write path every compound assignment goes through, so a function binding can never be overwritten | `x += 1` and the other `op_ass_*` |
-| `check_name_conflict` | unified conflict check (current frame vars + funcs + natives + children + links) | before a `var`/`def`/`link`/`import` declaration |
-| `op_call` | function call: find_def → invoke_def (which pushes the frame); NameError when the name resolves nowhere | |
-| `op_ncall` | namespace function call: build O_DOT from the key vec → resolve_dot → invoke_dot | |
-| `op_icall` | indirect call: `@expr(args)` eval → parse → O_DOT/O_LOAD → invoke_dot/find_def | |
-| `op_tcall` | tail call: no new frame, the argument values are rewritten in place; `find_def` first re-checks that the name still points at the same def, and a shadowed one becomes an ordinary call (the other def is invoked; nothing found reports `Undefined function`) | |
-| `eval_arg` | expression evaluation: `O_LOAD string` → a `var_ptr` lookup | |
-| `op_index` | the `v[i]` index: the simple vec+int shape goes straight through (fast path) | |
-| `find_def` | lookup a function definition backwards along the funcs chain | |
-| `var_ptr` | variable pointer lookup (the `walk_state::var_ptr(name)` member function) | |
-| `resolve_dot` | unified dot chain N-1 navigation; the state machine dispatches step::* and leaves the terminal as key | data read/write/remove (O_DOT/O_REMOVE/O_STORE) |
-| `invoke_dot` | starts a function call (native/def) from a dot_resolved | the dot branches of O_NCALL/O_ICALL |
-| `resolve_target` | resolves an LHS into a `target_resolved` (slot / byte / slice); the address is taken after every script expression in the target has run | `op_store`, `resolve_slot`, `resolve_iload` |
-| `resolve_slot` | the slot-only view the `++`/`--` prefixes and the 10 compound assignments use; a byte element or a slice is refused with its own TypeError | the compound assignment family |
-| `resolve_iload` | the fwrap host probe: nav mode, the slot or nullptr | `fwrap_native::iload` / `call` |
-| `store_slice` | slice assignment: same-type, count-matched scatter (in the read's order) + `bind_owner` | `op_store` |
+| `BC_VAR` / `BC_LOADK` / `BC_LOADI` / `BC_LOADNULL` | declare/initialise slots (`BC_VAR F=1` enforces same-block redeclaration checks in `def`s), load constants, 32-bit inline integers, or clear block-exit handles | `var x = 1;`, literals, block scope exit |
+| `BC_GET_VAR` / `BC_SET_VAR` / `BC_GET_UPVAL` / `BC_SET_UPVAL` | read/write module-level variables (accelerated by `vm_ic_var`) and lexical outer-frame registers (`^` chains and closures) | variable reads and assignments |
+| `BC_CALL` / `BC_TCALL` / `BC_NCALL` / `BC_ICALL` / `BC_EXCALL` | invoke script `def`s (`BC_CALL` via `vm_ic_call`), in-place self tail-call (`BC_TCALL`, re-checks name resolution before reusing the frame), dot-chain calls (`BC_NCALL`), `@expr(args)` indirect calls (`BC_ICALL`), and `$xxx(args)` host extensions (`BC_EXCALL` via `vm_ic_ext`) | function, method, indirect, and extension calls |
+| `BC_INDEX_GET` / `BC_INDEX_SET` / `BC_GET_INDEX_VAR` / `BC_SET_INDEX_VAR` / `BC_INDEX_ASS` / `BC_INDEX_INC` | direct indexed read/write/compound-assign/inc fast paths on containers and byte sequences without intermediate copies | `v[i]`, `m["k"] = v`, `v[i] += 1` |
+| `check_name_conflict` | unified conflict check across current scope vars, funcs, natives, sub-entities, and links | before `var`/`def`/`link`/`import` declarations |
+| `var_ptr` | variable pointer lookup along the definition chain (`walk_state::var_ptr`) | module/dynamic scope lookup & reflection |
+| `resolve_dot` / `invoke_dot` | unified dot-chain N-1 navigation (`step::ent`/`step::link`/`step::field`) and callable dispatch on `dot_resolved` | `a.b.c`, `..a.f()`, `remove a.b` |
+| `resolve_target` / `resolve_slot` / `resolve_iload` | resolve an LHS expression to a `target_resolved` (slot / byte / slice) after all index/bound expressions run; `resolve_slot` enforces RMW lvalues for `op=`/`++`/`--`; `resolve_iload` serves `fwrap::iload`/`call` | complex assignments, compound ops, `fwrap` |
+| `store_slice` | slice assignment: same-type, count-matched scatter in read order + `bind_owner` | `a[1,3] = b` |
+| `BC_REMOVE_VAR` / `BC_REMOVE_IVAR` / `remove_*` | unified `remove` dispatch (`remove_dot`/`remove_index`): removes container elements or `link_area` instances/namespaces, refuses scope bindings with `TypeError` | `remove m["k"]`, `remove b.x`, `remove @("m.k")` |
 
 **Name conflict detection (`check_name_conflict`)** — the four declaration forms `var`/`def`/`link`/`import` check for duplicate names in the current scope/entity. Same name in the same block or module top level raises `NameError` (inside `def`s, `BC_VAR F=1` enforces same-block redeclaration checks at run time). Use nested blocks `{ ... }` to introduce shadowed bindings with bounded lifetimes.
 
@@ -897,7 +1012,7 @@ The `compile_error` struct: `msg`, `row`/`col` (1-based, UTF-8 aware), `index` (
 
 ### 4.8 Runtime exceptions
 
-`script_exception{type, info}` — info is a **std::string** (an error message is always a string, with no type guessing; the value of `throw expr` is stringified through `cov_string`, and `fwrap::raise` likewise) — one per error type the enum declares, `NoError` and `UnknownError` excluded (see `include/alxscpt/ascript.h:53-106`):
+`script_exception{type, info}` — info is a **std::string** (an error message is always a string, with no type guessing; the value of `throw expr` is stringified through `cov_string`, and `fwrap::raise` likewise) — one per error type the enum declares, `NoError` and `UnknownError` excluded (see `include/alxscpt/ascript.h:84-139`):
 
 | type | Source |
 |------|------|
@@ -940,7 +1055,7 @@ The `compile_error` struct: `msg`, `row`/`col` (1-based, UTF-8 aware), `index` (
 - The collection rule is "**collect every frame that has a position**": **anonymous frames (`eval`, and a call frame whose name cannot be resolved) are collected like any other**; the name only affects the rendering (not found → `?`), and a frame is never dropped for being nameless
 - A block's loop frame is `FF_NONE` and records no position ⇒ a frame's pos is always "the statement **currently executing** inside that function"
 - `file` is the basename of the frame entity's path; **the exec entry is given no file** (the synthetic root's path is the **home directory**, not a file), and neither is an eval frame (its row/col count into a runtime string, not that file) ⇒ both render `[::]`. **`[::]` belongs to the exec entry alone**: a module init runs on a sub-walker whose root is the module itself (holding the module AST) ⇒ its root line gives the module file (one more level of location beyond the module name)
-- The trace is driven by the positions §4.9d's `O_DEBUG` records; an AST without the markers (`.axp` / the shared cache) has row = 0 everywhere and prints today's shape
+- The trace is driven by the positions §4.9d's `O_DEBUG` / `BC_DEBUG` records; a module without debug markers has `row = 0` everywhere and omits the `:row:col` suffix
 - The folding algorithm lives independently in `ascript_trace.{h,cpp}` (`compress_trace`) and never touches frames or positions: entries are first interned into dense ids (equality is guaranteed by the map's string comparison, so a hash collision never enters the algorithm); it collects the maximal period segments **at every position**; claims non-overlapping segments in descending cover `L*K` (ties go to the later one; when one partially overlaps a longer segment, the occupied part is cut away period-aligned and the rest claimed); and finally decomposes each segment's **period** recursively ⇒ **a repeat in the middle, several at the same level, and a big cycle around a small one** are all marked, and the indentation level of `(Kx)` is the nesting depth
 
 > **The uncaught trace**: the top-level `catch script_exception` (in `walker::run_entry`) builds the folded trace from the frames the unwinding leaves in place and appends it to the `Uncaught: [type] msg` message — nothing clears them on the failure path, so the trace always reads the full stack. Self-recursion folds to `(1024x) [::] f`, mutual recursion to a `(512x) b/a` cycle — one line locates a recursion cycle. The try/catch path and normal execution are unaffected (the trace is built only for the final uncaught report).
@@ -980,26 +1095,17 @@ virtual void engine::set_hook(hook_fn _fn, void* _ud, uint_64 _interval) = 0;
 
 **Mechanism**:
 
-- **The exec checkpoint**: at the `walk_tree` dispatch site — the only unavoidable point — and at the end of each loop iteration (`walker::checkpoint()`), so an empty `for(;;)` body is interruptible; **statistics on the path everything must take** (a leaf literal and `eval_arg`'s O_LOAD shortcut do not pass a checkpoint and are not counted):
+- **The exec checkpoint**: inside `vm_run_loop`, when `hook_interval > 0`, `vm_op_debug_step` calls `walker::checkpoint()` before each instruction (counting `m_insn`/`m_insn_total` and firing `hook_event::exec` every `hook_interval` steps); when `hook_interval == 0`, no `exec` events fire and the loop checks `m_interrupted` at backward jumps (`sbx < 0`) and function calls so an empty `for(;;)` or tight recursion remains interruptible without per-instruction overhead:
 
 ```cpp
-variant walker::walk_tree(const varvec& _tree) {
-    if (m_interrupted) return variant();            // ① short circuit: the flag is set → no further instruction runs
-    if (_tree.empty()) return variant();
-    if (!_tree[0].is<OPTYPE>()) return _tree[0];
-
-    op_enum op = static_cast<op_enum>(_tree[0].to<OPTYPE>());
-
-    // O_DEBUG is not an instruction: called directly, no dispatch table, not counted (the instruction count is identical marker on or off)
-    if (op == O_DEBUG) return op_debug(_tree, *this);
-
-    if (!checkpoint()) return variant();          // ② the counting checkpoint + interrupt short circuit
-    if (op < O_ENUMSIZE && s_ops[op]) return s_ops[op](_tree, *this);
-    ...
-}
+// inside vm_run_loop (source/alxscpt/script/ascript_vm.cpp)
+// 1) hook_interval > 0: every instruction enters vm_op_debug_step -> walker::checkpoint()
+//    - returns false if m_interrupted is set or hook_event::exec returns false
+// 2) hook_interval == 0: backward jumps (sbx < 0) and calls check m_interrupted directly
+// 3) BC_DEBUG: updates the active frame's src_pos and fires hook_event::debug (not counted as an exec step)
 ```
 
-`checkpoint()` = the ② part above (interval=0 → no exec event; `m_insn_total` accumulates separately into `hook_info.info`).
+`checkpoint()` handles the counter increment, `m_insn_total` tracking (passed in `hook_info.info`), and the `m_interrupted` short circuit.
 
 - **Unified dispatch `walker::call_hook`**: all six events (`exec` / `import` / `link` / `trap` / `debug` / `verify`) converge here — null hook returns `true`, `m_insn` is zeroed when `_clear_insn` is true (`debug` and `verify` pass `false` so they do not shift the `exec` cadence), the callback runs inside `try` (a C++ exception sets `cont = false` and `desc = "hook callback threw exception"`), `freq` is written back if changed, and `!cont` sets `m_interrupted = true`.
 
@@ -1009,7 +1115,7 @@ variant walker::walk_tree(const varvec& _tree) {
 
 ```cpp
 engine::result walker::run_entry(t0, entry_fn _fn, void* _ud) {   // one copy, the entries only supply the body
-    state.frames->clear(); state.current = &m_root; state.<flags> = false; state.clear_pos();   // the entry-side cleanup under RAII
+    state.frames->clear(); state.current = &m_root; state.ctrl_flags = 0; state.clear_pos();   // the entry-side cleanup under RAII
     try { res.value = (this->*_fn)(_ud); }
     catch (const script_exception& _e) { if (m_interrupted) return interrupt_result(t0); ... }
     catch (const std::bad_alloc&)      { if (m_interrupted) return interrupt_result(t0); ... }
@@ -1044,7 +1150,7 @@ engine::result walker::run_entry(t0, entry_fn _fn, void* _ud) {   // one copy, t
 **An explicitly instrumented breakpoint**: the script's `trap()` wakes the hook and carries a position — it is deliberately a manual instrumentation point (no compile-time position injection); every debugging action such as step-over or step-out is implemented host-side, and the engine provides only the trigger point + queries + one reverse channel.
 
 - **AST**: `[O_TRAP, posmap, arg1?, arg2?]` — posmap is folded the same way as `here()` (fixed during parse); one argument is the payload, two are the condition then the payload; more than 2 is a compile-time error
-- **op_trap**: an atomic hook check comes first (null → return at once, **evaluating no expression at all**); the no-argument `trap()` fires unconditionally; the one-argument `trap(args_expr)` evaluates args_expr into `args` and fires unconditionally; the two-argument `trap(cond_expr, args_expr)` first evaluates cond_expr with `to_bool_strict`, skipping a falsy one (args_expr is not evaluated), while a truthy one evaluates args_expr into `args` and fires. An evaluation exception propagates down the normal path (it is not inside a try, so a script try can catch it); the hook callback itself is protected by `call_hook`'s try (an exception → interrupt + desc)
+- **`BC_TRAP`**: an atomic hook check comes first (null → return at once, **evaluating no expression at all**); the no-argument `trap()` fires unconditionally; the one-argument `trap(args_expr)` evaluates args_expr into `args` and fires unconditionally; the two-argument `trap(cond_expr, args_expr)` first evaluates cond_expr with `to_bool_strict`, skipping a falsy one (args_expr is not evaluated), while a truthy one evaluates args_expr into `args` and fires. An evaluation exception propagates down the normal path (it is not inside a try, so a script try can catch it); the hook callback itself is protected by `call_hook`'s try (an exception → interrupt + desc)
 - **Firing**: with the condition met and a hook installed it fires `hook_event::trap` (not subject to the interval, like the import/link gates); with no set_hook it skips every evaluation; false → an uncatchable InterruptedError
 - **The freq reverse channel**: the callback writes `freq` (the engine fills in the current interval; m_insn was already zeroed before the callback, so applying the new value on return counts from zero — the next instruction fires on the new frequency; `freq = 0` turns off exec checkpoints without affecting trap). freq is a persistent setting the engine never restores on its own: after a script exception (not an interrupt) it stays until the host writes it next. **Step = write `freq = 1` and stop at the next checkpoint**; **step-out = write `freq = 1` and watch `wkfm_size()` shallow out at each checkpoint** (by the `wkfm_func() != "?"` function-frame boundary) — position/stepping semantics belong to the host, and there is deliberately no instruction-level position
 - **The wkdt read-only execution view** (`hook_info::wkdt` = a walker pointer): during the callback the frame chain (`wkfm_*`), entities (`wken_*`), links (`wklk_*`) and value kinds (`wkis_*`) are queryable — a query is a pure read with no reentrancy; **the host is trusted absolutely in the semantics**: arguments (handles/indices/keys/pointers) are never validated, so a wrong argument is UB; the lifetime is the callback only. Frame classification: a named frame has its name looked up / an eval frame is `"eval"` / a block or loop frame is `"?"` (`wkfm_func() == "?"` means not a function frame)
@@ -1087,7 +1193,7 @@ Conventions: touching any engine method inside the callback is forbidden (hkdt/w
 
 **Motivation**: a GUI host needs `$io_print`/`$io_input` routed to the UI (a terminal) while the CLI keeps stdio; a pipe must be **owned per engine** (several engines coexisting without interfering); fwrap has no engine back-pointer → the engine carries the pipes when it constructs a fwrap.
 
-**API** (both appended at the tail, breaking no existing vtable slot):
+**API**:
 
 ```cpp
 using pipe_out = void (*)(const std::string* _out, void* _ud); // engine -> host output
@@ -1117,14 +1223,14 @@ struct engine_config {
 };
 virtual void set_debug_enable(bool _on) = 0;
 virtual void set_opt_enable(bool _on) = 0;
-enum class hook_event { exec, import, link, trap, debug };  // appended at the tail
+enum class hook_event { exec, import, link, trap, debug, verify };
 varmap wkdt_pos() const;             // the current statement {row, col, ofst, file}
 std::list<varmap> wkdt_fpos() const; // per level {row, col, ofst, file, func}
 ```
 
-**One switch, live in two places**: during parse it decides whether `O_DEBUG` is inserted; during exec `op_debug` reads it too — switched off it writes no position and fires no event. That check on the execution side is for **performance**, not correctness: a debug event is one callback per statement, and switched off even a marked AST (the shared cache / an `.axp` someone else compiled) costs just one dispatch and no host callback. The semantics match `-g`: off is **suppression**, not an error; on with an unmarked AST ⇒ row = 0 = position unknown (normal). Off by default ⇒ no effect on existing hosts.
+**One switch, live in two places**: during parse it decides whether `O_DEBUG` / `BC_DEBUG` is emitted; during exec `BC_DEBUG` reads it too — switched off it writes no position and fires no event. That check on the execution side is for **performance**, not correctness: a debug event is one callback per statement, and switched off even a marked module (the shared cache / an `.axp` compiled with debug enabled) costs just one dispatch and no host callback. The semantics match `-g`: off is **suppression**, not an error; on with an unmarked module ⇒ row = 0 = position unknown (normal).
 
-**Scalar access, for a host that asks on every statement**: `wkdt_pos()` builds a varmap — four variants plus the file string, which holds only the **basename** — the GUI host measured ≈ 250 ns a call and a 2.5× slowdown of its debug mode. `wkdt_row()` / `wkdt_col()` read the same `state.pos_slot()` and allocate nothing; `wken_path(_e)` returns the **resolved** path by reference (where `wken_file()` returns a copy), empty for the root, so a host can key per-file state without a string copy. All three are non-virtual, add no vtable slot, no `hook_info` field and no opcode/`vtype` change, and the existing `wkdt_pos()` / `wken_file()` keep their behaviour.
+**Scalar access, for a host that asks on every statement**: `wkdt_pos()` builds a varmap — four variants plus the file basename. `wkdt_row()` / `wkdt_col()` read the same `state.pos_slot()` and allocate nothing; `wken_path(_e)` returns the **resolved** path by reference (where `wken_file()` returns a copy), empty for the root, so a host can key per-file state without a string copy.
 
 **The AST shape is unchanged** (a hard constraint of this feature): only sibling nodes are inserted into **existing statement lists**, and no existing node's slot structure changes.
 
@@ -1143,7 +1249,7 @@ std::list<varmap> wkdt_fpos() const; // per level {row, col, ofst, file, func}
 - The `.axp` root script and its modules both follow the engine's `debug_enable` through the same parser flag (`do_parse` / `load_module_ast` / `op_eval`)
 - **Dump**: a source dump (`prtast` given the source text) **shows the code only** (no instrumentation — it is there to read the logic); to see the instrumented AST form, compile with `debug_enable` and `compile_target::ast`/`both` and hand the `.axp` to `prtast`/`unpack`
 
-**op_debug** (during exec):
+**`BC_DEBUG`** (during exec):
 
 ```
 1. !debug_enable → return at once (no position written, no event fired)
@@ -1166,15 +1272,15 @@ std::list<varmap> wkdt_fpos() const; // per level {row, col, ofst, file, func}
 | the init/cond/step of a `for` head | the position = the `for` line |
 | inside an expression (a function call site included) | statement granularity ⇒ the position = the statement's start (a stable anchor) |
 | an AST with no markers (`.axp` / the shared cache) | row = 0 = unknown |
-| `debug_enable` off | parse inserts nothing; with markers already in the AST `op_debug` returns at once |
+| `debug_enable` off | parse inserts nothing; with markers already in the module `BC_DEBUG` returns at once |
 
 **Recursive compression (`compress_trace`)**: entries are first interned into dense ids before scanning, so **a longer entry or a changed format never affects folding** — only whether the string contents are equal decides folding, and a hash collision is absorbed by the map's equality test and never enters the algorithm. Behaviour: for recursion with several call sites the period goes from 1 to "the number of call sites" — `(1024x) [::] f` → `(512x) [::] f:2:1 / [::] f:3:5`, which shows which two call sites it is spinning between; **with a base case the innermost few levels differ in shape from the loop levels and still fold** (a repeated segment need not touch the head or the tail).
 
 ### 4.9e Host type naming — set_type_extend
 
-**Motivation**: `type()` had two dead-end answers — `"anyptr"` for an object a host handed over, `"unknown"` for a variant type the script layer does not model (a 32-bit float, an unsigned integer, a `std::vector<T>`). Only the host knows what those are, so the host gets to name them.
+**Motivation**: an unregistered host object (`anyptr`) and any `variant` type the script layer does not model (such as a 32-bit `float`, an unsigned integer, or a `std::vector<T>`) have no built-in script type name; only the host knows what those are, so the host gets to name them.
 
-**API** (config fields appended at the tail; the setter sits after `set_search_paths` in the vtable):
+**API**:
 
 ```cpp
 using type_ex = const char* (*)(const variant& _v, void* _ud);
@@ -1190,7 +1296,6 @@ virtual void set_type_extend(type_ex _fn, void* _ud = nullptr) = 0;
 - `"anyptr"` is not an answer: with no callback, or an empty one, a host object reads `"unknown"` — the same word an unmodeled value gives
 - the five diagnostic call sites (`to_int_strict` and friends, `op_icall`, `op_bytes`) keep the default `_ex = nullptr` and never ask; their "got X" wording says `"unknown"` for both arms
 - the callback runs on whichever thread executes the script, and the engine is not reentrant; the pointer it returns is read once, right after the call (its storage must stay valid past the return), and a C++ exception it throws is reported like a native's — a script try catches it as NativeError, otherwise the run comes back as NativeError
-- no opcode or AST change, so vtype is untouched; with no callback installed a host object reads `"unknown"` rather than `"anyptr"`
 
 ---
 
@@ -1198,9 +1303,9 @@ virtual void set_type_extend(type_ex _fn, void* _ud = nullptr) = 0;
 
 **Motivation**: a link's comm threads and host worker threads need to hand a call back onto the engine's own timeline. `call()` is an entry (it wants a non-running engine), and inserting at a checkpoint would tear the intra-segment synchronization of ordinary script code. The injection point is therefore a **yield point the script writes itself**: `yield()` reads as a sleep with event service, and between two yield points the script is plain sequential code (a property of the structure, not a discipline). yield ≡ `call` serialized to the main walk's next yield point; the only differences are deferred admission, priority and future delivery.
 
-**Script surface** — `yield(time_ms = 0, maxcnt = 0) -> cnt` (the 14th reserved word, `ascript_lex.cpp:18`; the same table makes `set_extend("yield")` refuse). `(0,0)` drains the backlog and returns; `(0,n)` drains or stops at n (a non-blocking single pass); `ms > 0` is a residency window — arrivals during it are serviced, an empty queue waits on the clock, n short-circuits; at the deadline no new item is taken and the in-flight one is not interrupted (it may itself run a nested window; each level keeps its own clock). The return counts items serviced; a serviced call that failed still counts (its error went to its own future). A hard interrupt in the window wakes the wait and takes the standard teardown. A yield during a module init throws a script-level `YieldError`. A **nested** yield (op_yield inside a serviced call) is allowed: the serviced call services the queue from its own yield point; `engine_config::yield_nest` caps the levels (the outermost counts as one, default 64, 0 = unlimited), and a yield past the cap throws the same catchable script-level `YieldError("nested yield")` — uncaught it ends that call, the delivery's future carrying it (the main walk is untouched either way).
+**Script surface** — `yield(time_ms = 0, maxcnt = 0) -> cnt` (the 14th built-in function keyword in `s_keywords`, `ascript_lex.cpp`; the same table makes `set_extend("yield")` refuse). `(0,0)` drains the backlog and returns; `(0,n)` drains or stops at n (a non-blocking single pass); `ms > 0` is a residency window — arrivals during it are serviced, an empty queue waits on the clock, n short-circuits; at the deadline no new item is taken and the in-flight one is not interrupted (it may itself run a nested window; each level keeps its own clock). The return counts items serviced; a serviced call that failed still counts (its error went to its own future). A hard interrupt in the window wakes the wait and takes the standard teardown. A yield during a module init throws a script-level `YieldError`. A **nested** yield (`BC_YIELD` inside a serviced call) is allowed: the serviced call services the queue from its own yield point; `engine_config::yield_nest` caps the levels (the outermost counts as one, default 64, 0 = unlimited), and a yield past the cap throws the same catchable script-level `YieldError("nested yield")` — uncaught it ends that call, the delivery's future carrying it (the main walk is untouched either way).
 
-**C++ surface** — `engine::yield(_name, _args, _priority = 0, _expiry_ms = 0, _delay_ms = 0) -> std::future<result>`; `fwrap::currying` returns a `callback*` owned by the caller, which deletes it before the engine dies (`call` = the same delivery); `set_yield_limit` writes `engine_config::yield_limit` (appended field, default 256, 0 = unlimited); `set_yield_nest` writes `engine_config::yield_nest` (appended field, default 64, 0 = unlimited nesting levels); `set_yield_rsvprio` writes `engine_config::yield_rsvprio` (appended field, default `max_uint_32` = nothing reserved): priorities above it are reserved for the host, and a currying handle clamps both `call`'s priority and its `drop` threshold down to it, while the engine's own faces are unclamped. `clr_yield(_priority, _maxcnt) -> uint_64` settles queued deliveries without running them, only while a run is in progress (0 otherwise), oldest first, `pri <= _priority`, at most `_maxcnt` (0 = unlimited), each as `YieldError("cleared")`; the engine exposes it under that name, the currying handle as `drop` (the same clear, clamped). `call` and both delivery entries take `const varvec&` and `varvec&&`: the rvalue form moves **only when the submission is accepted** (enqueue success); every refusal — `no main fiber`, `yield full`, call's two name-resolution misses — leaves the caller's varvec untouched (order: refuse, allocate the node, move last). Every outcome travels inside the future — value, script error, `no main fiber`, `yield full`, `expired`, `cleared`, `not executed`, and `InterruptedError` when an interrupt tears the run down — and a future is never broken, the only ways out being an allocation failure while settling and a host slot that breaks the signal contract (api.md §3.5). `result` moves from the engine's nested type to the `script` namespace (`engine::result` stays as an alias); `YieldError` is appended to `error_type`'s tail.
+**C++ surface** — `engine::yield(_name, _args, _priority = 0, _expiry_ms = 0, _delay_ms = 0) -> std::future<result>`; `fwrap::currying` returns a `callback*` owned by the caller, which deletes it before the engine dies (`call` = the same delivery); `set_yield_limit` writes `engine_config::yield_limit` (default 256, 0 = unlimited); `set_yield_nest` writes `engine_config::yield_nest` (default 64, 0 = unlimited nesting levels); `set_yield_rsvprio` writes `engine_config::yield_rsvprio` (default `max_uint_32` = nothing reserved): priorities above it are reserved for the host, and a currying handle clamps both `call`'s priority and its `drop` threshold down to it, while the engine's own faces are unclamped. `clr_yield(_priority, _maxcnt) -> uint_64` settles queued deliveries without running them, only while a run is in progress (0 otherwise), oldest first, `pri <= _priority`, at most `_maxcnt` (0 = unlimited), each as `YieldError("cleared")`; the engine exposes it under that name, the currying handle as `drop` (the same clear, clamped). `call` and both delivery entries take `const varvec&` and `varvec&&`: the rvalue form moves **only when the submission is accepted** (enqueue success); every refusal — `no main fiber`, `yield full`, call's two name-resolution misses — leaves the caller's varvec untouched (order: refuse, allocate the node, move last). Every outcome travels inside the future — value, script error, `no main fiber`, `yield full`, `expired`, `cleared`, `not executed`, and `InterruptedError` when an interrupt tears the run down — and a future is never broken, the only ways out being an allocation failure while settling and a host slot that breaks the signal contract (api.md §3.5). `script::result` lives in the `script` namespace with `engine::result` as an alias.
 
 **Data structures**:
 
@@ -1210,10 +1315,11 @@ virtual void set_type_extend(type_ex _fn, void* _ud = nullptr) = 0;
 struct yield_request {
     std::string name;
     varvec args;
-    std::chrono::steady_clock::time_point ttd;
-    std::chrono::steady_clock::time_point nbf;
+    std::chrono::steady_clock::time_point ttd{};
+    std::chrono::steady_clock::time_point nbf{};
     std::promise<result> ret;
-    uint_32 pri;
+    uint_32 pri = 0;
+    uint_64 seq = 0;
 };
 
 // the pending set. The container owns the nodes; a take transfers ownership. The lock spans
@@ -1241,20 +1347,25 @@ public:
     void wait_for_item(std::chrono::steady_clock::time_point _deadline, const std::atomic<bool>& _stop);
     // the external wake (set_interrupt): the flag is stored first, then this
     void wake();
-    void set_yield_limit(size_t _n);
+    void set_limit(size_t _n);
 
 private:
-    std::atomic<size_t> m_limit;   // capacity = yield_limit, synced by set_yield_limit
+    std::atomic<size_t> m_limit;   // capacity = yield_limit, synced by set_limit
     std::mutex m_mtx;
-    std::list<yield_request*> m_queue;
+    std::map<uint_32, std::deque<yield_request*>> m_ready; // priority -> FIFO eligible queue
+    std::vector<yield_request*> m_delayed;                 // entries with non-zero nbf
+    size_t m_total = 0;
+    size_t m_expiring = 0;
+    uint_32 m_waiters = 0;
+    uint_64 m_next_seq = 0;
     std::condition_variable m_cv;
 };
 ```
 
-- Pointers in a `std::list` because arbitrary removal is needed four ways (heartbeat, teardown, take, clear), and the list order *is* the arrival order.
-- **Take = a linear scan for the max among the eligible**: a strict `>` replacement keeps the *first* maximum, so equal priorities come out FIFO for free, and a delayed entry keeps its arrival position (a delivery that becomes eligible may precede a later immediate one); the scan stops at `UINT32_MAX` (nothing can outrank it). No sequence field.
-- **No doorbell**: with the service point script-driven, its only reader is the heartbeat's skip — and the heartbeat already try_locks and skips on failure. An atomic saving tens of nanoseconds is not worth the write-under-lock discipline it demands.
-- `ttd` and `nbf` are `steady_clock`-based (`time_t` would quantize a 50ms TTL and jump under NTP). `nbf` is an absolute stamp, not a remaining counter decremented per pass: a global decrement would over-credit an entry pushed between two passes (it would run early, breaking not-before) and a fixed per-pass decrement would drift whenever a pass is skipped. The capacity lives in the queue as an atomic seeded from the config and synced by `set_yield_limit` — a delivery thread's push races that setter, so a live read of the config field would be a data race.
+- **Bucketed ready map + delayed vector**: eligible entries sit in `m_ready` keyed by `pri` (`std::deque` per priority bucket), while entries with `nbf != 0` sit in `m_delayed`. Each enqueue stamps a monotonic `seq` (`m_next_seq++`) so `clear()` and delayed-to-ready promotion preserve exact arrival order.
+- **Take = O(log P) bucket pop**: `pop_max()` takes the front of the highest-priority bucket (`m_ready.rbegin()->second.front()`), giving strict priority order with FIFO within each priority without scanning the queue.
+- **No doorbell**: with the service point script-driven, its only reader is the heartbeat's skip — and the heartbeat already `try_lock`s and skips on failure.
+- `ttd` and `nbf` are `steady_clock`-based (`time_t` would quantize a 50ms TTL and jump under NTP). `nbf` is an absolute stamp, not a remaining counter decremented per pass: a global decrement would over-credit an entry pushed between two passes (it would run early, breaking not-before) and a fixed per-pass decrement would drift whenever a pass is skipped. The capacity lives in the queue as an atomic seeded from the config and synced by `set_limit` — a delivery thread's push races that setter, so a live read of the config field would be a data race.
 - The residency wait judges its predicate (an eligible entry exists || interrupted) under the mutex; `set_interrupt` must store the flag, then lock/unlock the queue mutex, then notify — a bare store loses the wakeup and the window drags to the deadline. The heartbeat's eligibility pass notifies the same condition variable after it unlocks, which is how a sleeping window picks a delayed delivery up at its delay.
 - **Exactly-once fulfillment**: push (refusal), tick, clear, drain and the dtor all remove under the lock and fulfill outside it; `pop_max` hands the node over and the taker fulfills. That single form is where "each item is settled once" lives.
 
@@ -1285,20 +1396,18 @@ void hb_attach(hb_target* _t);
 void hb_detach(hb_target* _t);
 ```
 
-- `time_event()` must be light (today: `try_lock`, one scan that fails out expired items and clears the `nbf` of due ones, fulfill outside the lock, notify a waiting window) — heavy work's sanctioned channel is a delivery into the queue; the overrun warning is this contract's tripwire. A failing `try_lock` skips the engine for this pass (the next one catches up).
+- `time_event()` must be light (`try_lock`, one scan that fails out expired items and moves due delayed items into `m_ready`, fulfill outside the lock, notify a waiting window) — heavy work's sanctioned channel is a delivery into the queue; the overrun warning is this contract's tripwire. A failing `try_lock` skips the engine for this pass (the next one catches up).
 - Registration is per engine: `hb_attach` from engine_impl's constructor, `hb_detach` first thing in `~engine_impl` — before the walker (and its queue) dies. The registry lock spans a whole pass (the light contract bounds it); the overrun `on_csys` fire happens *after* the lock is released.
 - A pass longer than the period fires one `on_csys` entry (`heartbeat overrun: …`, the sys family after ast/link) — the duration, no per-engine detail, no rate limiting: appearance means "go measure". No catch-up, no skipped-pass compensation. A target whose `time_event()` throws is reported as `heartbeat error: time_event() threw` — one bad target does not kill the thread.
 - `~res_mng` stops and joins the thread explicitly (process-exit ordering). Promise: settlement lag ≤ 200ms, and a delayed delivery becomes eligible within 200ms past its delay (the period leaves margin); its start additionally needs the script at a yield point. `on_csys` thereby becomes cross-thread — host slots may arrive on the heartbeat thread (api.md contract).
 
 **Teardown**: a failed run keeps root, defs and modules — the queue is drained at run exit (`not executed`), at a hard interrupt (`InterruptedError` for every delivery, the in-flight one short-circuited layer by layer), and at every entry's start (the safety net for a racing enqueue, mirroring the flag clears). The queue must be empty before the store and the module layer go: nodes hold args (possibly anyptrs) and unfulfilled promises. `reset()` is the only reaper.
 
-**Impact**: `O_YIELD` appends after `O_DEBUG` — **no engine-side vtype change** (old products never carry it; a product that uses yield is the host's own stamping call, the gate at `check_version` (`ascript.cpp:343`) doing the refusing). The `engine::yield` virtual signature carries all five parameters; the virtual surface includes `yield_limit`/`set_yield_limit`, `clr_yield` and `set_yield_nest`, and the config carries `yield_nest` — an ABI break, so a release that carries it is a minor; no opcode change, so vtype stays untouched.
-
 ### 4.9g Link type registration — `fwrap::bind(rid, name, desc, view)`
 
-**Motivation**: `anyptr` means nothing to the engine or the host — only the module that made the handle knows what it is. `type()` named the engine's own handle kinds and fell through to the host's `set_type_extend`; a link's types reached nobody, so a debugger could only show the hex handle.
+**Motivation**: `anyptr` is opaque to the engine and the host — only the link module that creates a handle knows its concrete type, human-readable summary (`desc`), and structured payload (`view`). Link type registration lets a module advertise these directly into the engine's type/inspection surface.
 
-**The id**: `anyptr_reg::rid` is a **compile-time constant** (`type_sig<T>()` = `__PRETTY_FUNCTION__` / `__FUNCSIG__`, hashed by the constexpr `fnv1a_64`), exposed as `anyptr::rid()` (0 for a handle with no record) and `anyptr_ex<T>::rid`. The same `T` hashes alike across translation units and modules of one build — matching never crosses builds.
+**The id**: `anyptr_reg::rid` is a **compile-time constant** (`type_sig<T>()` = `__PRETTY_FUNCTION__` / `__FUNCSIG__`, hashed by the constexpr `hash::fnv_64::hash`), exposed as `anyptr::rid()` (0 for a handle with no record) and `anyptr_ex<T>::rid`. The same `T` hashes alike across translation units and modules of one build — matching never crosses builds.
 
 **Registration** (module-level, from `LINK_LOAD` only):
 
@@ -1318,13 +1427,11 @@ bool bind(uint_64 _rid, const char* _name,
 
 **The fwrap implementations split by context**: one public virtual interface, four concrete classes — native call (full), load (entry face + type bind), create (entry face), teardown (store face only). A call the context does not allow throws `ContextError`; the shared impl has no silent call-face null-walker paths (`object()` throws at an entry and from a plain native alike; `config()` still answers an empty config in an entry — no walk — and the api table states it). The registration face: `bind(name, fn[, area])` binds one native — into the plain scope, or into the area of that name, created empty when absent — and answers `false` on a bound name or an area name holding anything but an area; `bind(area, obj, methods)` creates an area carrying the object and its methods, create-only, the object moving in on success; `wrap<T>(obj, area, methods)` is exactly `bind(area, anyptr_ex<T>::make(obj), methods)`, so the handle consumes the object either way. No stored value is ever adopted into an area: `wrap` has no store-then-convert step. A bound name keeps the existing binding (a link copy re-runs `create` over a cloned store whose bindings are already the same functions).
 
-**Impact**: three pure virtuals on `engine`, one on `fwrap`; `anyptr` has `rid()`; the change is an ABI break (**minor**, and every link module must be rebuilt). No opcode/AST change, so vtype is untouched.
-
 ---
 
 ## 5. API
 
-> **Snapshot**: this sketch does not list the yield service. `engine::yield` (both overloads), `fwrap::currying` and `set_max_yield`, and `script::result` (with `engine::result` as an alias) are in §4.9f and the header, which is authoritative.
+> **Snapshot**: this sketch summarises the core surfaces. The yield service (`engine::yield` both overloads, `clr_yield`, `set_yield_limit`, `set_yield_nest`, `set_yield_rsvprio`, `fwrap::currying` / `callback`) and `fwrap::config()` are detailed in §4.9f and `include/alxscpt/ascript.h`, which is authoritative.
 
 ```cpp
 class fwrap {
@@ -1424,13 +1531,14 @@ public:
     virtual void set_opt_enable(bool _on) = 0;
 
     // ── Result type ───────────────────────────────────────────
-    struct result { variant value; int_64 elapsed_us = 0; error_type error = error_type::NoError; };
+    using result = script::result; // { variant value; int_64 elapsed_us = 0; error_type error = error_type::NoError; }
 
     // ── Root data access ──────────────────────────────────────
     virtual variant* load(const string& name, bool auto_create = false) = 0;
 
     // ── Core execution ────────────────────────────────────────
     virtual result call(const string& name, const varvec& args) = 0;
+    virtual result call(const string& name, varvec&& args) = 0;
     virtual result exec(const bytes_view& data, const string& home_dir) = 0;
     result exec(const string& file_path);
     virtual bytes compile(const bytes_view& data, const string& home_dir,
@@ -1458,14 +1566,14 @@ public:
 
 | # | Decision | Key point |
 |---|------|------|
-| 1 | **Return value lifetime** | values travel back as `variant` returns through `walk_forest`; `ret_slot` is only fwrap's native return slot |
+| 1 | **Return value lifetime** | values travel back as `variant` returns from `vm_run_loop` / `vm_exec`; `ret_slot` is only fwrap's native return slot |
 | 3 | **scope_frame RAII** | the destructor fires automatically; the `node` pointer must stay valid for the frame's lifetime, so a node must not be moved |
 | 10 | **flyweight lifecycle** | an impl_import destructor calls `m_mng->release_fly(m_fly)`, managing the fly reference passively. The root is cleaned up by walker::reset |
-| 12 | **Template pointer stability** | `fly_import` owns its `bc_module` (via `ast_resource::m_bc`) for the fly's lifetime, so `call_able::m_bc_proto` stays valid for as long as any impl holds a fly ref |
+| 12 | **Template pointer stability** | `fly_import` owns its `bc_module` (via `ast_resource::m_bc`) for the fly's lifetime, so `call_able::m_mod` / `call_able::m_proto` stay valid for as long as any impl holds a fly ref |
 | 13 | **the data vector** | `std::vector` underneath gives O(1) rollback (resize), cache-friendly access, and an O(n) template copy with no extra allocation |
-| 26 | **the header-only WEAK-symbol trap** | a template class instantiated in a .so becomes a WEAK symbol → the linker resolves it wrongly → SIGSEGV; `fwrap` is therefore a virtual class with a `.cpp` implementation and a strong symbol exported by `ALEXIS_API` |
+| 26 | **the header-only WEAK-symbol trap** | a template class instantiated in a .so becomes a WEAK symbol → the linker resolves it wrongly → SIGSEGV; `fwrap` is therefore a pure virtual interface with out-of-line implementations in `libalxscpt`, while `engine` and `hook_info` export strong symbols via `ALXSCPT_API` |
 | 48 | **Reference semantics** | foreach reference semantics (a raw pointer dangling on vec.push/erase → SIGSEGV) are unrecoverable. Permanent value semantics |
-| 35 | **op_load returns variant\*** | `nullptr` → the variable does not exist, `variant()` → the value is null. A call site can raise NameError from that |
+| 35 | **Nullable slot lookup** | `var_ptr()` returns `variant*`: `nullptr` → the variable does not exist, `variant()` → the value is null. Call sites raise `NameError` unambiguously |
 
 ### 6.2 Error handling & exception safety
 
@@ -1473,15 +1581,15 @@ public:
 |---|------|------|
 | 11 | **Exception across entities** | as a `script_exception` passes through, the scope_frame destructor chain rolls back entity by entity. The global frame stack unwinds uniformly |
 | 14 | **max_stack** | checked in `push_frame`, 0 = unlimited, over the limit raises StackError. Every frame-push path goes through this entry except the try/catch frame, which is pushed directly with its pre-built catch slot and is not counted |
-| 23 | **ArgError** | `invoke_def` raises ArgError when a parameter is left unspecified and has no default. The function clears break_flag + cont_flag before returning |
+| 23 | **ArgError** | `BC_CALL` / `vm_call_def` raises ArgError when a parameter is left unspecified and has no default |
 | 24 | **Integer division overflow guard** | `INT64_MIN / -1` triggers a hardware SIGFPE that a C++ try-catch cannot catch. Every integer division/modulo/negation must check the overflow condition first |
-| 27 | **the ret_flag check** | the body of `op_while`/`op_for`/`op_foreach` must check `ret_flag`, or a return does not stop that loop |
+| 27 | **Structured jump lowering** | `break`, `continue`, and `return` compile to explicit bytecode jumps (`BC_JMP`, `BC_RETURN`) and frame unwinding; loops do not rely on polling per-iteration flags |
 | 4 | **Circular import** | `a → b → a` raises ImportError. Cycle detection: a per-engine loading_stack duplicate check (nested init recursion within one engine; self at the top / circular deeper) — no fly is shared across engines, so there is no cross-thread cycle |
 | 38 | **engine::result** | exec() returns `{value, elapsed_us, error}`, and the error_type enum carries `UnknownError` and `NoError` alongside the error types. On an exception the exit code = int(error_type). Also: `engine::set_hook(fn, ud, interval)` is the single resource-control hook — instruction checkpoints (interrupt) + import/link gates (reject) (§4.9) |
 | 49 | **Interrupt coverage at the exits** | the interrupt verdict must check the flag first at **every** exit (exec's normal return + 5 catch arms, run_init_walk's normal return + 3 catches) — an in-flight throw must not mask an interrupt; missing one exit mislabels the fly ImportError (§4.9) |
 | 50 | **Interrupt null safety** | an in-flight op running on with a null operand is expected behaviour: every op either checks with is<> and throws a script_exception (covered at the exit) or uses to\<T\>()'s type-safe default — no UB, no crash (§4.9) |
 | 51 | **Cross-thread control** | `engine::is_running()` + `engine::set_interrupt()`: `m_interrupted` and `m_running` are atomics. `exec` and `call` manage their lifetime with one RAII guard, so an outside thread can query or interrupt safely (§4.9) |
-| 52 | **engine::call** | the single C++ entry point for calling a script def. A root store lookup for the call_able → build a temporary `[O_CALL, name, [arg]...]` tree → `walker::invoke_def` through the shared ladder (`walker::run_entry`). defs only (a native function is called directly from C++, with no need to go through the engine). Its ladder is exec's, so a failure ends the run only — nothing is reset. Callable between two execs (`state.current` points at the root and frames is empty) |
+| 52 | **engine::call** | the single C++ entry point for calling a script def. A root store lookup resolves the `call_able` and invokes `vm_call_def` directly through the shared ladder (`walker::run_entry`), with no temporary AST construction. defs only (a native function is called directly from C++). Its ladder is exec's, so a failure ends the run only — nothing is reset. Callable between two execs (`state.current` points at the root and frames are empty) |
 | — | **NavError** | raised when `..` goes beyond the depth of the entity tree |
 
 ### 6.3 Type system
@@ -1493,7 +1601,7 @@ public:
 | 36 | **def_val\<T\>() cleanliness** | used only inside the variant type system; a non-variant `to<>` returns `T()` directly |
 | 45 | **to_bool_strict accepts int/float** | control flow and the logical operators accept int/float, with 0/0.0 = falsy. string/container/null still need an explicit `bool()`. `0` = falsy is a cross-language consensus with no ambiguity, while string truthiness has none and must be explicit |
 | 46 | **strict type matching for comparison operators** | `==`/`!=`/`<`/`>`/`<=`/`>=` never allow a string↔number cross-type comparison (`1 == "42"` → TypeError). int↔double conversion is still allowed. Implementation: the `type_pair` constexpr template does the switch dispatch |
-| 47 | **the type_pair dispatch pattern** | `type_pair<A,B>()` (constexpr, a case label) + `type_pair(a,b)` (inline, a switch expression) — encoding `(typeA << 32) \| typeB` into a uint64 jump table. Used by op_add/op_ass_add/op_switch/eq_cmp/DEFINE_ORD_CMP_OP and the utils single-type dispatch (`switch(v.type())`). Better than an if-else chain: O(1) dispatch, and the compiler can optimise it into a jump table |
+| 47 | **the type_pair dispatch pattern** | `type_pair<A,B>()` (constexpr, a case label) + `type_pair(a,b)` (inline, a switch expression) — encoding `(typeA << 32) \| typeB` into a `uint_64` jump table. Used by arithmetic/comparison/switch dispatch (`eq_cmp` and `ascript_utils` single-type switches `switch(v.type())`). Better than an if-else chain: O(1) dispatch, and the compiler can optimise it into a jump table |
 | — | **Operator type checks** | see the full matrix in §4.6 |
 
 ### 6.4 Semantics & constraints
@@ -1509,7 +1617,7 @@ public:
 | 5 | **Duplicate import/link** | allowed. The same module under a different `as` creates a new entity sharing the module |
 | 29 | **block/map ambiguity** | `{ }` is always a code block; only `map{ }` is a dictionary literal |
 | 30 | **for(;;) with an empty condition = true** | consistent with C: an empty test vec counts as true |
-| 2 | **Module return does not propagate** | the module init runs through `run_init_walk`, which walks the module body with `walk_forest` on its own sub-walker: the module body's return sets `ret_flag` and ends that walk at its own boundary, so it never leaks to the importing side |
+| 2 | **Module return does not propagate** | the module init runs through `run_init_walk`, which executes `protos[0]` via `vm_exec` on its own sub-walker: a top-level `BC_RETURN` ends only that init execution and never leaks to the importing side |
 | 22 | **break/continue/return inside switch** | `m_switch_depth` is independent of `m_loop_depth`. break leaves the switch (equivalent to a switch return) and does not propagate to an enclosing loop. continue is only valid inside a loop |
 | 53 | **Reverse navigation** | `..`/`::`/`.` as chain-head operators. A cross-entity write only reaches an existing variable. A cross-entity `remove` on a variable is refused. TCO is unaffected (`..f()` goes through `O_NCALL`, and TCO matches direct self-calls only) |
 
@@ -1525,7 +1633,7 @@ public:
 | 41 | **Compound assignment = a native opcode, RHS first** | `a op= b` parses straight into `O_ASS_OP(target, rhs)`; at run time the **rhs evaluates first**, then the target is resolved **once** and read, then the write-back — the C++17 `E1 op= E2` order (P0145R3: the right operand is sequenced before the left), identical to `=`'s own order. The expand-then-maybe-collapse sugar (parse to `a = a op b`, then a `pure_store` purification pass) does not hold: the re-collapse recognizes only pure shapes, so `v[i] += x` stays expanded — the index runs twice, and with a stateful index (`a[f()] += v`) the read and the write land on different elements, a silent wrong answer no test catches. RHS-first removes the whole "pointer taken across RHS evaluation" class structurally (nothing runs between resolve and write-back), so no parse-time gate is needed; the lvalue check — `[null]` included, it cannot be read-modified-written — is a run-time one in the resolver (the 10 compound assignments and inc/dec call `resolve_slot` with `_rmw = true`); `=` is always `O_STORE` (no collapse of `a = a + b`) |
 | 42 | **The `remove` target check is a run-time one too** | the parser emits `O_REMOVE` for any suffix operand; `op_remove` / `BC_REMOVE_VAR` / `BC_REMOVE_IVAR` judge the shape at run time — only container elements (`map`/`vec`/`lst`) and `link` area instances/namespaces are valid targets; any scope binding (variable, function, import/link alias), literal, call result, or slice reports `TypeError` (`remove target must be a container element or link area`). Absent container keys/indices still return `false` silently. The assignment side checks its targets at run time too |
 | 43 | **Byte elements, slice assignment, and the target evaluation order** | **string and bytes elements are byte values**: an indexed read gives the int 0-255, a write takes one (off-type → the integer conversion's own error, out of 0-255 → wrap by default, OverflowError under `overflow_check`; **the position is checked before the value** — `s[5] = 300` reports the IndexError — while an append, having no position, converts first), `[null]` reads the byte count and writes append **one** byte. `bytes` is part of the index/slice surface in both positions. **Slice assignment** opens on the four linear containers: the operand is the **same container type**, scattered in the read's own position order (a reverse step included), its element count equal to the position count (ArgError otherwise; anything else, a scalar included, is a TypeError — a fill is written as a constructed `[v: N]`); the container's length never changes. `op=` / `++` / `--` and `remove` stay refused on a byte element and a slice. **The dot chain may carry a slice** (`o.v[1,3]` ≡ `o["v"][1,3]`): the comma form builds `[O_SLICE, chain, from, to, step]` with full bound expressions, since the result is a value and the flat-chain scalar-key rule does not apply. **The resolver takes the address last**: the target's index and bound expressions evaluate first, left to right (a nested chain innermost-first), and the base chain — an `@()` path included — resolves afterwards; after the address is taken nothing runs script code, creates, or leaves a half-write (a refusal on the operand throws before the first element) — the index may create, replace or resize the store `m_data`, which is where the container pointer lives. The read paths follow the same order (index/bounds before the container), so a call in an index sees the container as the write would |
-| 44 | **`'...'` is a char literal, not a string quote** | `'x'` = **exactly one Unicode code point**, folded by the parser into an ordinary `int` literal (`'A'` = 65, `'é'` = 233, `'你'` = 20320, `'𝄞'` = 119070): the lexer splits the token off as `T_CHAR_LITERAL` (scanning unchanged — to the next `'`, escape offsets recorded) and the parser decodes one unit — the point written directly (UTF-8 validated via `strutil::from_utf8`) or via an escape shared with `"..."` through `decode_escape`, where `\xNN` means code point U+00NN (`'\xE9'` = 233, not the byte 0xE9). Empty (`''`) / more than one code point / invalid UTF-8 are compile errors; an unknown escape drops the backslash and keeps the byte that follows, the same byte-wise rule as in `"..."` (`'\q'` = 113); a backslash before a multi-byte character is not an escape but two characters, and is rejected. `"..."` stays a byte string and ``` `...` ``` is untouched (`"'"` writes a lone quote). No new opcode, no AST/vtype change: the product holds folded values, not source |
+| 44 | **`'...'` is a char literal, not a string quote** | `'x'` = **exactly one Unicode code point**, folded by the parser into an ordinary `int` literal (`'A'` = 65, `'é'` = 233, `'你'` = 20320, `'𝄞'` = 119070): the lexer splits the token off as `T_CHAR_LITERAL` (scanning to the next `'`, escape offsets recorded) and the parser decodes one unit — the point written directly (UTF-8 validated via `strutil::from_utf8`) or via an escape shared with `"..."` through `decode_escape`, where `\xNN` means code point U+00NN (`'\xE9'` = 233, not the byte 0xE9). Empty (`''`) / more than one code point / invalid UTF-8 are compile errors; an unknown escape drops the backslash and keeps the byte that follows, the same byte-wise rule as in `"..."` (`'\q'` = 113); a backslash before a multi-byte character is not an escape but two characters, and is rejected. `"..."` is a byte string and `` `...` `` is a raw string (`"'"` writes a lone quote). Products store folded integer constants directly |
 
 ### 6.6 Built-in functions & optimisation
 
@@ -1546,8 +1654,8 @@ public:
 |---|------|------|
 | — | **import templating** | the first walk → snapshot m_data/m_map/m_free → later imports skip the walk and copy directly |
 | — | **link gives each engine its own fly_link** | linking the same .so several times gives each its own independent impl_link (sharing the fly_link inside this engine's pool); the image is loaded once per process generation of engines and unloaded only when the last engine dies |
-| 16 | **The embed switch** | `compile(..., bool _embed=false)`: with embed=true an import is resolved and embedded recursively during parse (an absolute path is looked up directly / the `"."` rule = the module's own directory, with **no env/search paths/CWD**), and an unresolvable one is a compile error; **link and env() are compile errors**; a cyclic import (a repeat in the chain) is an error, while a repeated DAG node is de-duplicated; an imported .axp must have no imports/links dependency list; key = `"@"+sha256(absolute path + contents)[0:16]` (bound to both path and contents, so the same path with different contents is a different key and merges without conflict) |
-| 17 | **Hint payload + unpack** | `compile(..., const bytes_view& _hint)`: the host's JSON goes verbatim into the product's outer `hint` key (`info` records `hintsize` = the plaintext size; the key existing means the hint exists; compression follows cmps and reuses the `compressed` flag), and an empty hint means no key (backward compatible); the path overload takes a JSON path. `unpack(axp, varmap&)` unpacks statically: `ast` dump text / `modules` key→dump / an `info` metadata subset / the `hint` plaintext (transparently decompressed) — for the host's read-only display and breakpoint location (searching the dump text for the here() text + hook info) |
+| 16 | **The embed switch** | `compile(..., const compile_options& opt)` with `opt.embed = true`: imports are resolved and embedded recursively during parse (an absolute path is looked up directly / the `"."` rule = the module's own directory, with **no env/search paths/CWD**), and an unresolvable one is a compile error; **link and env() are compile errors**; a cyclic import (a repeat in the chain) is an error, while a repeated DAG node is de-duplicated; an imported .axp must have no imports/links dependency list; key = `"@"+sha256(absolute path + contents)[0:16]` (bound to both path and contents, so the same path with different contents is a different key and merges without conflict) |
+| 17 | **Hint payload + unpack** | `compile_options::hint` (raw `bytes`, identical for both `bytes_view` and `path` overloads): stored verbatim in the product's outer `hint` key (`info` records `hintsize` = plaintext size; key presence indicates a hint exists; compression follows `opt.compress` and reuses the `compressed` flag), and empty `hint` omits the key. `engine::unpack(axp, out, key = {})` unpacks statically: `bc` disassembly text / `ast` dump text (when present) / `modules` key→dump / `info` metadata / `hint` plaintext (transparently decompressed and decrypted when `key` is supplied) — for host read-only inspection and breakpoint lookup |
 | — | **Path resolution** | an absolute path is looked up directly → the env list in order (the module's own directory as an absolute path, replaced by `env(vec)`/`env(lst)`, readable through `env()`) → the `set_search_paths` list → a CWD fallback |
 | — | **Path conversion** | an entry point converts to an absolute path uniformly with file_info(); resolve_runtime_path does no second conversion |
 | — | **Ownership** | see the full table in §3.7.4 |
@@ -1556,21 +1664,25 @@ public:
 
 ## 7. The .axp compiled product format
 
-```
+```text
 outer varsolid varmap (plaintext) {
     "etype", "vtype", "file", "name", "time",
     "imports": [...], "links": [...],        // dependency list of a non-embed compile
-    "bc": bytes,                            // encoded bc_package (main_mod + embedded modules), compressed when cmps=true
-    "ast"?: bytes,                          // optional inner AST payload (present when debug_enable=true)
-    "info": {compressed, size, sha256,      // size = inner plaintext size (the decompression target)
-             hintsize?},                    // hint plaintext size (the key existing = the hint exists)
-    "hint": bytes                           // optional, the host's hint payload (compressed when cmps)
+    "bc"?: bytes,                            // encoded bc_package (main_mod + embedded modules), compressed when opt.compress=true
+    "ast"?: bytes,                           // optional inner AST payload (present when compile_options::target is ast or both)
+    "enc"?: {desc, salt, bc_nonce?, bc_tag?, // optional AES-GCM encryption metadata (present when compile_options::enc_key is non-empty)
+             ast_nonce?, ast_tag?},
+    "info": {compressed,
+             bc_size?, bc_sha256?,           // bytecode inner plaintext size & SHA-256
+             size?, sha256?,                 // AST inner plaintext size & SHA-256 (when "ast" is present)
+             hintsize?},                     // hint plaintext size (key presence = hint exists)
+    "hint"?: bytes                           // optional host hint payload (compressed when opt.compress=true)
 }
 ```
 
-- Runtime execution reads `"bc"` directly via `bc_decode` (an AST-only `.axp` falls back to `emit_module` on load).
+- Runtime execution reads `"bc"` directly via `bc_decode_package` (an AST-only `.axp` falls back to `emit_module` on load).
 - `engine_config::opt_enable` (default `true`) controls whether `ascript_opt` runs before encoding `"bc"`.
-- `engine::unpack(axp, out)` produces `"bc"` (disassembly text), `"ast"` (when present), `"modules"` (key → disassembly/AST dump), `"info"`, and `"hint"`.
+- `engine::unpack(axp, out, key = {})` produces `"bc"` (disassembly text), `"ast"` (when present), `"modules"` (key → disassembly/AST dump), `"info"`, and `"hint"`.
 - `get_dependencies()` does not decompress; it reads the outer `"imports"` / `"links"` directly.
 
 `"etype"` / `"vtype"` are written at compile time from the engine's current values ("whatever compiled it is what it is"); the meaning of `vtype` = the extension support level — the `$xxx` convention only ever adds, so vtype increases monotonically (the decision, see §10.4).
@@ -1614,7 +1726,7 @@ args.wrap<alx::file>(f, name, {
     {"close", fn_close},
 });
 ```
-`wrap<T>`: `anyptr_ex<T>::make(f)` → `store(name, anyptr)` → `bind(method, func, name)`.
+`wrap<T>(ptr, area, methods)` forwards directly to `bind(area, anyptr_ex<T>::make(ptr), methods)` (creating the area atomically; the passed pointer is consumed either way).
 The area name is the data key, and `object()` returns the anyptr that area holds.
 
 Script:
@@ -1639,10 +1751,7 @@ T* unwrap() {
 template <typename T>
 bool wrap(T* _obj, const std::string& _area,
           const std::map<std::string, void (*)(fwrap&)>& _methods) {
-    if (_area.empty() || load(_area)) return false;
-    store(_area, variant(anyptr_ex<T>::make(_obj)));
-    for (const auto& m : _methods) bind(m.first, m.second, _area);
-    return true;
+    return bind(_area, anyptr_ex<T>::make(_obj), _methods);
 }
 ```
 
@@ -1665,7 +1774,7 @@ Before the call the walker hands the call_able's `m_area` to the fwrap (`fw.m_ar
 ### 8.7 Lifetime
 | Stage | Behaviour |
 |------|------|
-| create | `wrap<T>()` → `store()` the anyptr + `bind()` the methods |
+| create | `wrap<T>()` → `bind(area, anyptr_ex<T>::make(obj), methods)` |
 | call | the walker hands the call_able's `m_area` to the fwrap; `object()` returns `&m_area->m_object` → the anyptr → `unwrap<T>()` |
 | re-init | `remove(area)` → the anyptr destructor → `wrap<T>()` again |
 | remove an instance (`remove b.x`) | cleans up the area natives + map/data (the `variant()` triggers the anyptr destructor → delete the C++ object) |
@@ -1738,7 +1847,7 @@ The migration log -- every format and API change per release -- lives in `doc/mi
 - parser: `T_DOLLAR` + a `T_NAME` token (keywords are refused) → a compile-time existence check against `ext_table`; **a null table means no check** (the AST-dump case, where the host's extensions are unknown: `O_EXCALL` is generated as usual and resolved at runtime)
 - walker: `get_extend(name)` fetches the handler and calls it through the `fwrap` interface
 
-**Static definitions**: `$foo` **without parentheses** = reading a static definition, sharing the `$` namespace with extension functions (the same name is mutually exclusive; a conflict between `set_define` and `set_extend` returns false). The parser consults `def_table` (a `map<string, variant>`) and, on a hit, **folds it straight into a literal node `[value]`** (the same shape as a number/string literal), so the `.axp` is self-contained, there is no lookup at runtime, and vtype is not bumped (no new opcode); **a table present with no hit → a compile error** (protection against typos). A null def_table (AST dump) → an `[O_ECONST, name]` node is generated (appended at the enum tail; it appears only on the dump/re-parse path and **never goes into a .axp**) — a dump shows `(ECONST "etype")`, the op name telling it apart from a string literal; `op_econst` looks the definition up at runtime (a defensive implementation symmetric to O_EXCALL, unreachable once the normal compile path has folded). Reflection `@("$xxx")` without parentheses takes a runtime fast path against the engine's definition table (the `$` branch of `op_iload`), deterministically split from `@("$xxx")()`'s extension-function table. The value's type is unrestricted (variant semantics; serialisation is the host's responsibility).
+**Static definitions**: `$foo` **without parentheses** = reading a static definition, sharing the `$` namespace with extension functions (the same name is mutually exclusive; a conflict between `set_define` and `set_extend` returns false). The parser consults `def_table` (a `map<string, variant>`) and, on a hit, **folds it straight into a literal node `[value]`** (the same shape as a number/string literal), so the `.axp` is self-contained and there is no lookup at runtime; **a table present with no hit → a compile error** (protection against typos). A null def_table (AST dump / `eval`) generates an `[O_ECONST, name]` node — a dump shows `(ECONST "etype")`, telling it apart from a string literal; `BC_ECONST` looks the definition up at runtime via `vm_ic_def`. Reflection `@("$xxx")` without parentheses takes a runtime fast path against the engine's definition table (`BC_GET_IVAR`), deterministically split from `@("$xxx")()`'s extension-function table (`BC_ICALL`). The value's type is unrestricted (variant semantics; serialisation is the host's responsibility).
 
 ### 10.3 Engine API
 
@@ -1769,10 +1878,10 @@ fid_extend(name) → bool         // query
 | `ascript.h` | ext API, etype/vtype, VersionError |
 | `ascript.cpp` | ext_table, check_version |
 | `ascript_parse.cpp` | T_DOLLAR + T_NAME → O_EXCALL + the compile-time check |
-| `ascript_walk.cpp` | the op_excall implementation |
+| `ascript_emit.cpp` / `ascript_vm.cpp` | lowering `O_EXCALL`/`O_ECONST` to `BC_EXCALL`/`BC_ECONST` and cached execution via `vm_ic_ext`/`vm_ic_def` |
 | `ascript_compile.cpp` | the axp format extension |
 
-**Static definitions**: `ascript.h`/`ascript.cpp` hold set/del/get/fid_define (sharing the `$` namespace with set_extend, with the mutual-exclusion check); the `ascript_parse.h/.cpp` parser takes the `_def_table` argument, folding a parenthesis-free `$name` into a literal node; in `ascript_walk.cpp` the `$` branch of op_iload consults the definition table deterministically, and op_excall/op_icall share invoke_extend. No new opcode, the .axp format is unchanged, and vtype is not bumped.
+**Static definitions**: `ascript.h`/`ascript.cpp` hold `set/del/get/fid_define` (sharing the `$` namespace with `set_extend`, with the mutual-exclusion check); `ascript_parse.{h,cpp}` takes `_def_table` and folds a parenthesis-free `$name` into a literal node; `ascript_vm.cpp` / `ascript_rt_ops.cpp` handle the `$` branch of `BC_GET_IVAR` against the definition table, and `BC_EXCALL`/`BC_ICALL` share `invoke_extend`.
 
 
 ---
@@ -1805,12 +1914,11 @@ at runtime:
               the same path as reflection re-parsing
   2. push     push_frame(current, the function frame mask)   // max_stack counting and the frame cleanup flags arrive automatically
   3. params   for (k, v) in map: store(frame, k, v)          // the key is the name; no matching/no defaults/no positional parameters; shadows an outer name of the same name
-  4. walk     walk_forest(body); a tail_flag set inside replays the body (it comes from a tail call the parser
-              recognised in the string -- eval itself is anonymous and can never be TCO'd)
-  5. pop      pop_frame() + current restored; ret/break/cont/tail are cleared by the frame mask
+  4. exec     emit_module(body) -> opt_module -> vm_exec() inside a re-entrant vm_state sharing vm_ic*
+  5. pop      pop_frame() + current restored; control flags are cleared by the frame mask
 ```
 
-- **Return value**: it goes down the existing function return path — `walk_forest`'s last value, with `op_return` setting `ret_flag` to short-circuit and carry the value. `eval("1+1;")` → 2; `eval("return 42;")` → 42; `eval("")` → null
+- **Return value**: `BC_RETURN` (or the last expression value of `protos[0]`) returns directly from `vm_exec`: `eval("1+1;")` → 2; `eval("return 42;")` → 42; `eval("")` → null
 - **Scope**: a closure over the definition chain (the anonymous frame sees the activation it was called in and that callable's declaration frames — the same rule as an ordinary name — but not the caller's caller); params are an explicit input and the definition chain an implicit channel, and the two do not interfere; a `var`/`def` inside eval lands in the anonymous frame and dies with it
 - **TCO**: impossible for eval itself (it has no name); a named def inside the string recursing into itself goes through the same parser detection, so TCO works as usual
 - **`here()`**: inside the string it returns the position within the string by the natural rule (the lexer of the runtime parse records row/col as usual, with `file` empty); when the call site's position is wanted, pass it explicitly with `eval(str, {"here": here()})`
@@ -1856,7 +1964,7 @@ at runtime:
 2. **A performance change must not touch the design red lines.** Safety boundaries are non-negotiable: a `link` namespace is not readable as a value (raw pointers do not enter the script layer), and caching a raw native pointer across the link boundary is forbidden.
 3. **Uniform `variant` value model.** The VM keeps `alx::variant` (16 B) across all registers and constants rather than maintaining a second NaN-boxed representation, so `fwrap`, `dot`, `eval`, `yield`, and dynamic types share one value contract with zero conversion boundary.
 
-Calibration: `tools/script_bench` (weighted GEOMEAN against native C++ baselines; compile and reset excluded from the sample, rolling IQR). Every change is evaluated with alternating A/B ×3 rounds.
+Calibration: `tools/script_bench.cpp` (weighted GEOMEAN against native C++ baselines; compile and reset excluded from the sample, rolling IQR). Every change is evaluated with alternating A/B ×3 rounds.
 
 ### 12.1 Mechanisms in place
 
@@ -1869,7 +1977,7 @@ Calibration: `tools/script_bench` (weighted GEOMEAN against native C++ baselines
 | **Inline caches (`vm_ic`)** | 1024-slot caches for host extensions (`ic_ext`), `$define` constants (`ic_def`), module-level calls (`ic_call`), and module-level variables (`ic_var`) |
 | **Dispatch & I-cache** | Computed-goto dispatch on GCC/Clang (`switch` on MSVC); hot register/arithmetic ops forced inline (`ALX_FCINL`) and cold/slow helpers out-of-line (`ALX_NOINL`) |
 | **Host bridge (`fwrap`)** | Pointer-held `variant* const*` views over caller stack buffers (up to 8 args inline, spill preserves `V_REF` for by-ref writeback), zero-copy argument passing |
-| **Containers & indexing** | Direct indexed load/store/compound/inc fast paths (`BC_GET_INDEX` / `BC_SET_INDEX` / `BC_INDEX_ASS` / `BC_INDEX_INC`) operating in place without copying containers; `varmap::peek` avoids double lookups |
+| **Containers & indexing** | Direct indexed load/store/compound/inc fast paths (`BC_INDEX_GET` / `BC_INDEX_SET` / `BC_GET_INDEX_VAR` / `BC_SET_INDEX_VAR` / `BC_INDEX_ASS` / `BC_INDEX_INC`) operating in place without copying containers; `varmap::peek` avoids double lookups |
 | **TCO** | Direct self tail-call lowers to `BC_TCALL`, reusing the current `vm_frame` and register slice in place |
 
 ### 12.2 Methodology

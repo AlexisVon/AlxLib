@@ -118,8 +118,9 @@ namespace alx {
 
             template <typename... Args, typename FUNC>
             inline static service_pack create(FUNC _func, const std::string& _desc, const cmps_option _cmps = cmps_option::NEVER, bool _isinli = false) {
-                auto wrap_func = [_func, _pcount = sizeof...(Args)](const varvec& _in, variant& _out, std::string& _error) -> void {
-                    if (_in.size() != _pcount) {
+                const size_t pcount = sizeof...(Args);
+                auto wrap_func = [_func, pcount](const varvec& _in, variant& _out, std::string& _error) -> void {
+                    if (_in.size() != pcount) {
                         _error = "invalid params";
                         _out = 0;
                         return;
@@ -131,8 +132,9 @@ namespace alx {
             /// As create(), for a handler that takes no error string
             template <typename... Args, typename FUNC>
             inline static service_pack create_noerr(FUNC _func, const std::string& _desc, const cmps_option _cmps = cmps_option::NEVER, bool _ininli = false) {
-                auto wrap_func = [_func, _pcount = sizeof...(Args)](const varvec& _in, variant& _out, std::string& _error) -> void {
-                    if (_in.size() != _pcount) {
+                const size_t pcount = sizeof...(Args);
+                auto wrap_func = [_func, pcount](const varvec& _in, variant& _out, std::string& _error) -> void {
+                    if (_in.size() != pcount) {
                         _error = "invalid params";
                         _out = 0;
                         return;

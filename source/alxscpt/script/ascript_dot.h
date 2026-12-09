@@ -90,6 +90,11 @@ namespace alx {
             DotWhat what = DotWhat::Data;
             // The resolved value when known (null = the name did not resolve).
             const variant* value = nullptr;
+
+            DotTerminal() = default;
+            DotTerminal(DotWhere _where, DotWhat _what = DotWhat::Data,
+                        const variant* _value = nullptr)
+                : where(_where), what(_what), value(_value) {}
         };
 
         enum class DotOp : uint_8 { Read,

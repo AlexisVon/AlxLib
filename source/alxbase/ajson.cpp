@@ -25,6 +25,14 @@
 
 using namespace alx;
 
+static inline char* string_data(std::string& _str) {
+#if CPP_VERSION >= CPP_17_ID
+    return _str.data();
+#else
+    return &_str[0];
+#endif
+}
+
 // std::stod throws on a value that overflows a double; a failed parse has to be the false return here
 static bool parse_json_real(const std::string& _text, double& _value) {
     if (_text.empty()) return false;
@@ -961,7 +969,7 @@ void alx::json_doc::escape(const std::string& _src, std::string& _dst, size_t _o
     _dst.resize(size + count);
 
     const char* read = _dst.data() + size;
-    char* write = _dst.data() + size + count;
+    char* write = string_data(_dst) + size + count;
     while (read != _dst.data()) {
         const size_t len = json_doc_impl::json_escape_put(*--read, buf);
         if (len) {
@@ -977,7 +985,7 @@ void alx::json_doc::descape(const std::string& _src, std::string& _dst, size_t _
 
     const char* read = _src.data();
     const char* const end = read + size;
-    char* write = _dst.data() + _ofst;
+    char* write = string_data(_dst) + _ofst;
 
     while (read < end) {
         if (*read != '\\' || read + 1 == end) {

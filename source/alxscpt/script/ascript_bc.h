@@ -59,6 +59,10 @@ namespace alx {
             uint_32 row = 0;
             uint_32 col = 0;
             uint_32 ofst = 0;
+
+            bc_line() = default;
+            bc_line(uint_32 _pc, uint_32 _row = 0, uint_32 _col = 0, uint_32 _ofst = 0)
+                : pc(_pc), row(_row), col(_col), ofst(_ofst) {}
         };
 
         struct bc_handler {
@@ -67,6 +71,12 @@ namespace alx {
             uint_32 catch_pc = 0;
             uint_32 catch_var_k = BC_NO_CATCH_VAR;
             uint_16 scope_depth = 0;
+
+            bc_handler() = default;
+            bc_handler(uint_32 _pc_start, uint_32 _pc_end = 0, uint_32 _catch_pc = 0,
+                       uint_32 _catch_var_k = BC_NO_CATCH_VAR, uint_16 _scope_depth = 0)
+                : pc_start(_pc_start), pc_end(_pc_end), catch_pc(_catch_pc),
+                  catch_var_k(_catch_var_k), scope_depth(_scope_depth) {}
         };
 
         struct bc_local {

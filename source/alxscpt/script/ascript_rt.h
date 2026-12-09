@@ -34,6 +34,14 @@ namespace alx {
             std::promise<result> ret;
             uint_32 pri = 0;
             uint_64 seq = 0;
+
+            yield_request() = default;
+            yield_request(std::string _name, varvec _args,
+                          std::chrono::steady_clock::time_point _ttd,
+                          std::chrono::steady_clock::time_point _nbf, std::promise<result> _ret,
+                          uint_32 _pri = 0, uint_64 _seq = 0)
+                : name(std::move(_name)), args(std::move(_args)), ttd(_ttd), nbf(_nbf),
+                  ret(std::move(_ret)), pri(_pri), seq(_seq) {}
         };
 
         // The pending set. The container owns the nodes; a take transfers ownership. The lock

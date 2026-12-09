@@ -58,9 +58,14 @@ namespace alx {
             // type table: one entry per registered id, owned by the module that bound it; m_name points
             // into the module, which outlives the entry
             struct type_entry {
-                const char* m_name;
+                const char* m_name = nullptr;
                 std::string (*m_desc)(const anyptr&) = nullptr;
                 variant (*m_view)(const anyptr&) = nullptr;
+
+                type_entry() = default;
+                type_entry(const char* _name, std::string (*_desc)(const anyptr&) = nullptr,
+                           variant (*_view)(const anyptr&) = nullptr)
+                    : m_name(_name), m_desc(_desc), m_view(_view) {}
             };
             const type_entry* type_info(uint_64 _rid) const;
             bool type_taken(uint_64 _rid) const;

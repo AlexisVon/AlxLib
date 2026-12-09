@@ -29,7 +29,7 @@ namespace alx {
          */
         struct compile_error {
             /// Position of the offending token
-            struct {
+            struct location {
                 /// Source path, empty when the input had none
                 std::string path;
                 /// Line, 1-based
@@ -38,9 +38,18 @@ namespace alx {
                 uint_64 col{0};
                 /// Byte offset into the source; uint_64_npos when the position is unknown
                 uint_64 index{uint_64_npos};
+
+                location() = default;
+                location(std::string _path, uint_64 _row = 0, uint_64 _col = 0,
+                         uint_64 _index = uint_64_npos)
+                    : path(std::move(_path)), row(_row), col(_col), index(_index) {}
             } loc;
             /// Diagnostic text
             std::string msg;
+
+            compile_error() = default;
+            compile_error(location _loc, std::string _msg = std::string())
+                : loc(std::move(_loc)), msg(std::move(_msg)) {}
         };
 
         /**
@@ -183,6 +192,11 @@ namespace alx {
             int_64 elapsed_us = 0;
             /// NoError when the run finished normally
             error_type error = error_type::NoError;
+
+            result() = default;
+            result(variant _value, int_64 _elapsed_us = 0,
+                   error_type _error = error_type::NoError)
+                : value(std::move(_value)), elapsed_us(_elapsed_us), error(_error) {}
         };
 
         /**

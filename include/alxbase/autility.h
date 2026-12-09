@@ -59,6 +59,14 @@ namespace std {
     template <typename T> using decay_t = typename decay<T>::type;
     template <bool COND, typename T = void> using enable_if_t = typename enable_if<COND, T>::type;
     template <bool COND, typename T, typename F> using conditional_t = typename conditional<COND, T, F>::type;
+
+    template <size_t... I> struct index_sequence {};
+    template <size_t N, size_t... I> struct _alx_make_index_seq : _alx_make_index_seq<N - 1, N - 1, I...> {};
+    template <size_t... I> struct _alx_make_index_seq<0, I...> {
+        using type = index_sequence<I...>;
+    };
+    template <size_t N> using make_index_sequence = typename _alx_make_index_seq<N>::type;
+    template <typename... T> using index_sequence_for = make_index_sequence<sizeof...(T)>;
 #    endif
 }
 #endif

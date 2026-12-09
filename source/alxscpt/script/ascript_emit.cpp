@@ -432,6 +432,10 @@ namespace alx {
                     uint_16 depth = 0;
                     uint_16 slot = 0;
                     bool found = false;
+
+                    upval_ref() = default;
+                    upval_ref(uint_16 _depth, uint_16 _slot = 0, bool _found = false)
+                        : depth(_depth), slot(_slot), found(_found) {}
                 };
 
                 void push_local_scope() { m_local_scopes.emplace_back(); }

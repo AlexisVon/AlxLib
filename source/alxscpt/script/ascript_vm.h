@@ -28,6 +28,9 @@ namespace alx {
         struct vm_reg_mark {
             uint_32 page = 0;
             variant* ptr = nullptr;
+
+            vm_reg_mark() = default;
+            vm_reg_mark(uint_32 _page, variant* _ptr = nullptr) : page(_page), ptr(_ptr) {}
         };
 
         struct vm_reg_stack {

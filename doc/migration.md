@@ -433,3 +433,9 @@ Version ALXLIB 2.1.1 → 2.1.2.
 - **Host migration**: a host that previously linked the self-contained `libalxscpt.a` must now also link `libalxcore.a` and `libalxbase.a` (comm consumers link `libalxcomm.a libalxcore.a libalxbase.a`). Shared libraries and the `.so.2.1` SONAME are unchanged.
 
 Version ALXLIB 2.1.2 → 2.1.3.
+
+**Migration log (2026-12-09, version 2.1.4: strict C++11 source fix)**:
+
+- **`ascript_trace.cpp` no longer uses a structured binding** (a C++17 feature): MSVC rejects it under `/std:c++14` (error C2429), which broke the standalone engine's Windows build. No API/ABI or behavior change.
+
+Version ALXLIB 2.1.3 → 2.1.4.

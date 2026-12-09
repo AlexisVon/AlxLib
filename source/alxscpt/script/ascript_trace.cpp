@@ -122,9 +122,9 @@ namespace alx {
             script_map_writemore<std::string, size_t> interned;
             interned.reserve(n * 2);
             for (size_t k = 0; k < n; k++) {
-                auto [it, inserted] = interned.try_emplace(_seq[k], texts.size());
-                if (inserted) texts.push_back(_seq[k]);
-                ids[k] = it->second;
+                auto entry = interned.try_emplace(_seq[k], texts.size());
+                if (entry.second) texts.push_back(_seq[k]);
+                ids[k] = entry.first->second;
             }
 
             return trace_decompose(ids, texts, 0, n);

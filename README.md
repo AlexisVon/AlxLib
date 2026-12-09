@@ -70,6 +70,8 @@ Output lands in `bin/` (`-DALXLIB_BIN_DIR=<dir>` names another directory, relati
 # produces AlxLib-<version>-linux-x64-g<short sha>.tar.gz
 ```
 
+Static archives are per-module — `libalxbase.a`, `libalxcore.a`, `libalxscpt.a`, `libalxcomm.a` — plus the merged `libalxlib.a`; each carries only its own objects and third-party libraries. The engine's `link` is disabled in static builds (a static engine has no shared `alxbase`), so static hosts link the chain explicitly: scpt → core → base.
+
 ## Quick start
 
 ### Bytes — COW binary buffer

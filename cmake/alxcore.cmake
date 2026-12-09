@@ -41,8 +41,8 @@ set(ALXCORE_3RD_PARTY
     ${ALXCORE_PCRE2_DIR}/lib/libpcre2-8.a
 )
 
-# OBJECT library
-if(ALXCORE_ENABLE OR ALXCORE_STATIC OR ALXLIB_STATIC)
+# OBJECT library (shared)
+if(ALXCORE_ENABLE)
     add_library(alxcore_obj OBJECT ${ALXCORE_SOURCES})
     target_include_directories(alxcore_obj PUBLIC ${ALXCORE_INCLUDE_DIRS})
     target_include_directories(alxcore_obj PRIVATE
@@ -55,7 +55,23 @@ if(ALXCORE_ENABLE OR ALXCORE_STATIC OR ALXLIB_STATIC)
     )
     target_compile_features(alxcore_obj PUBLIC cxx_std_17)
     set_target_properties(alxcore_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 
+# OBJECT library (static): independently compiled
+if(ALXCORE_STATIC)
+    add_library(alxcore_static_obj OBJECT ${ALXCORE_SOURCES})
+    target_include_directories(alxcore_static_obj PUBLIC ${ALXCORE_INCLUDE_DIRS})
+    target_include_directories(alxcore_static_obj PRIVATE
+        ${ALXCORE_ZLIB_DIR}/include
+        ${ALXCORE_LZ4_DIR}/include
+        ${ALXCORE_ZSTD_DIR}/include
+        ${ALXCORE_SQLITE_DIR}/include
+        ${ALXCORE_JPEG_DIR}/include
+        ${ALXCORE_PCRE2_DIR}/include
+    )
+    target_compile_features(alxcore_static_obj PUBLIC cxx_std_17)
+    set_target_properties(alxcore_static_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_definitions(alxcore_static_obj PRIVATE ALEXISLIB_STATIC=1)
 endif()
 
 # Shared library
@@ -73,19 +89,16 @@ if(ALXCORE_ENABLE)
     )
 endif()
 
-# Static library (core + base + 3rd party)
+# Static library (core + 3rd party)
 if(ALXCORE_STATIC)
     # Write 3rd party list for merge
     string(REPLACE ";" "\n" ALXCORE_3RD_PARTY_CONTENT "${ALXCORE_3RD_PARTY}")
     file(WRITE ${CMAKE_BINARY_DIR}/alxcore_3rdparty.txt "${ALXCORE_3RD_PARTY_CONTENT}")
 
-    add_library(alxcore_static STATIC
-        $<TARGET_OBJECTS:alxbase_obj>
-        $<TARGET_OBJECTS:alxcore_obj>
-    )
+    add_library(alxcore_static STATIC $<TARGET_OBJECTS:alxcore_static_obj>)
     target_include_directories(alxcore_static PUBLIC ${ALXCORE_INCLUDE_DIRS})
     target_compile_features(alxcore_static PUBLIC cxx_std_17)
-    target_compile_definitions(alxcore_static PRIVATE ALEXISLIB_STATIC=1)
+    target_compile_definitions(alxcore_static INTERFACE ALEXISLIB_STATIC=1)
     set_target_properties(alxcore_static PROPERTIES OUTPUT_NAME alxcore)
 
     # Merge 3rd party

@@ -188,12 +188,13 @@ namespace alx {
                                      return guard.take(); }, [](ast_resource* _r) { delete _r; }, [&](ast_resource*) { fire(&on_csys, "ast load: " + _path); });
         }
 
-#if defined(__linux__)
+#if !ALEXISLIB_STATIC
+#    if defined(__linux__)
         static std::string link_error_detail() {
             const char* err = dlerror();
             return err ? err : "unknown error";
         }
-#elif defined(_WIN32)
+#    elif defined(_WIN32)
         static std::string link_error_detail(DWORD _code) {
             std::string detail = std::to_string(_code) + " (" +
                                  std::system_category().message(static_cast<int>(_code)) + ")";
@@ -205,15 +206,18 @@ namespace alx {
                 detail += " [DllMain failed]";
             return detail;
         }
+#    endif
 #endif
 
         // a link resource carries no count: it stays pooled until clear()
         static void unload_module_link(link_resource* _r) {
             if (!_r->m_handle) return;
-#if defined(__linux__)
+#if !ALEXISLIB_STATIC
+#    if defined(__linux__)
             dlclose(_r->m_handle);
-#elif defined(_WIN32)
+#    elif defined(_WIN32)
             FreeLibrary((HMODULE) _r->m_handle);
+#    endif
 #endif
         }
 
@@ -433,7 +437,13 @@ namespace alx {
         bool res_mng::load_module_link(const std::string& _path, link_resource* _res,
                                        script_exception& _err) {
             // entry points stay unvalidated here: the instance layer null-tests each before calling
-#if defined(__linux__)
+#if ALEXISLIB_STATIC
+            (void) _res;
+            fire(&on_csys, std::string("link error: disabled in static build: ") + _path);
+            _err = {error_type::LinkError, std::string("Cannot link: disabled in static build: ") + _path};
+            return false;
+#else
+#    if defined(__linux__)
             void* h = dlopen(_path.c_str(), RTLD_NOW);
             if (!h) {
                 std::string detail = link_error_detail();
@@ -446,7 +456,7 @@ namespace alx {
             _res->m_create_fn = (script_create) dlsym(h, LINK_CREATE);
             _res->m_release_fn = (script_release) dlsym(h, LINK_RELEASE);
             _res->m_unload_fn = (script_unload) dlsym(h, LINK_UNLOAD);
-#elif defined(_WIN32)
+#    elif defined(_WIN32)
             HMODULE h = LoadLibraryA(_path.c_str());
             if (!h) {
                 std::string detail = link_error_detail(GetLastError());
@@ -459,9 +469,10 @@ namespace alx {
             _res->m_create_fn = (script_create) GetProcAddress(h, LINK_CREATE);
             _res->m_release_fn = (script_release) GetProcAddress(h, LINK_RELEASE);
             _res->m_unload_fn = (script_unload) GetProcAddress(h, LINK_UNLOAD);
-#endif
+#    endif
             _res->m_handle = h;
             return true;
+#endif
         }
 
         // returns the resolved absolute path, not the caller's spelling: the pool is keyed on it

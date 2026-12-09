@@ -15,6 +15,17 @@ A general-purpose C++ library (C++11 and later): data types, cryptography, compr
   <img src="doc/architecture.svg" alt="AlxLib Architecture" width="680">
 </p>
 
+## The stack
+
+Four repositories, one engine:
+
+| Repository | Role |
+|---|---|
+| **[AlxLib](https://github.com/AlexisVon/AlxLib)** | Foundation library — base types, crypto, compression, networking, SQLite; the upstream source everything else is built from. |
+| **[AlxScpt](https://github.com/AlexisVon/AlxScpt)** | Standalone zero-external-dependency C++11+ engine extracted from AlxLib: one `ascript.h`, embedded LZ4, `.axp` bytecode with AES-256-GCM. |
+| **[AlxRun](https://github.com/AlexisVon/AlxRun)** | Compile-time closed MCP sandbox for AI agents, built on AlxScpt — no shell, no network, no subprocesses. |
+| **[AScript](https://github.com/AlexisVon/AScript)** | Qt6 IDE and debugger for the same language — machine vision (OpenCV) and industrial PLC (CIP/EtherNet-IP). |
+
 ## Build
 
 ### Dependencies

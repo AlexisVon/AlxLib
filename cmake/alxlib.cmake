@@ -1,7 +1,7 @@
-# alxlib - the complete static library (merges alxcomm.a + alxscpt.a)
+# alxlib - the complete static library (merges the four module archives)
 
-if(NOT TARGET alxcomm_static OR NOT TARGET alxscpt_static)
-    message(FATAL_ERROR "alxlib requires ALXCOMM_STATIC and ALXSCPT_STATIC to be ON")
+if(NOT TARGET alxbase_static OR NOT TARGET alxcore_static OR NOT TARGET alxscpt_static OR NOT TARGET alxcomm_static)
+    message(FATAL_ERROR "alxlib requires ALXBASE_STATIC, ALXCORE_STATIC, ALXSCPT_STATIC and ALXCOMM_STATIC")
 endif()
 
 set(ALXLIB_INCLUDE_DIRS
@@ -14,7 +14,7 @@ set(ALXLIB_INCLUDE_DIRS
 
 # Write list file (same as other modules)
 file(WRITE ${CMAKE_BINARY_DIR}/alxlib_list.txt
-    "${ALXLIB_BIN_PATH}/libalxcomm.a\n${ALXLIB_BIN_PATH}/libalxscpt.a")
+    "${ALXLIB_BIN_PATH}/libalxbase.a\n${ALXLIB_BIN_PATH}/libalxcore.a\n${ALXLIB_BIN_PATH}/libalxscpt.a\n${ALXLIB_BIN_PATH}/libalxcomm.a")
 
 # Custom target to merge comm.a + scpt.a
 add_custom_target(alxlib ALL
@@ -23,6 +23,6 @@ add_custom_target(alxlib ALL
         -DTHIRD_PARTY_LIBS_FILE=${CMAKE_BINARY_DIR}/alxlib_list.txt
         -DAR=${CMAKE_AR}
         -P ${CMAKE_SOURCE_DIR}/cmake/merge_archive.cmake
-    DEPENDS alxcomm_static alxscpt_static
+    DEPENDS alxbase_static alxcore_static alxscpt_static alxcomm_static
     COMMENT "Creating monolithic alxlib.a"
 )

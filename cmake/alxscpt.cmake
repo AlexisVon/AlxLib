@@ -12,18 +12,32 @@ set(ALXSCPT_INCLUDE_DIRS
     ${CMAKE_SOURCE_DIR}/include/alxscpt
 )
 
-# OBJECT library
-if(ALXSCPT_ENABLE OR ALXSCPT_STATIC OR ALXLIB_STATIC)
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-fno-semantic-interposition ALXSCPT_HAS_NO_SEMANTIC_INTERPOSITION)
+
+# OBJECT library (shared)
+if(ALXSCPT_ENABLE)
     add_library(alxscpt_obj OBJECT ${ALXSCPT_SOURCES})
     target_include_directories(alxscpt_obj PUBLIC ${ALXSCPT_INCLUDE_DIRS})
     target_include_directories(alxscpt_obj PRIVATE ${CMAKE_SOURCE_DIR}/source/alxscpt)
     target_compile_features(alxscpt_obj PUBLIC cxx_std_17)
     set_target_properties(alxscpt_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag(-fno-semantic-interposition ALXSCPT_HAS_NO_SEMANTIC_INTERPOSITION)
     if(ALXSCPT_HAS_NO_SEMANTIC_INTERPOSITION)
         target_compile_options(alxscpt_obj PRIVATE -fno-semantic-interposition)
     endif()
+endif()
+
+# OBJECT library (static): independently compiled; ALEXISLIB_STATIC=1 compiles out dlopen
+if(ALXSCPT_STATIC)
+    add_library(alxscpt_static_obj OBJECT ${ALXSCPT_SOURCES})
+    target_include_directories(alxscpt_static_obj PUBLIC ${ALXSCPT_INCLUDE_DIRS})
+    target_include_directories(alxscpt_static_obj PRIVATE ${CMAKE_SOURCE_DIR}/source/alxscpt)
+    target_compile_features(alxscpt_static_obj PUBLIC cxx_std_17)
+    set_target_properties(alxscpt_static_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(ALXSCPT_HAS_NO_SEMANTIC_INTERPOSITION)
+        target_compile_options(alxscpt_static_obj PRIVATE -fno-semantic-interposition)
+    endif()
+    target_compile_definitions(alxscpt_static_obj PRIVATE ALEXISLIB_STATIC=1)
 endif()
 
 # Shared library
@@ -40,30 +54,11 @@ if(ALXSCPT_ENABLE)
     )
 endif()
 
-# Static library (scpt + core + base + 3rd party)
-# 3rd party is the same as core's
+# Static library (scpt only; link plugins are refused in static builds)
 if(ALXSCPT_STATIC)
-    # Write 3rd party list (same as core)
-    string(REPLACE ";" "\n" ALXSCPT_3RD_PARTY_CONTENT "${ALXCORE_3RD_PARTY}")
-    file(WRITE ${CMAKE_BINARY_DIR}/alxscpt_3rdparty.txt "${ALXSCPT_3RD_PARTY_CONTENT}")
-
-    add_library(alxscpt_static STATIC
-        $<TARGET_OBJECTS:alxbase_obj>
-        $<TARGET_OBJECTS:alxcore_obj>
-        $<TARGET_OBJECTS:alxscpt_obj>
-    )
+    add_library(alxscpt_static STATIC $<TARGET_OBJECTS:alxscpt_static_obj>)
     target_include_directories(alxscpt_static PUBLIC ${ALXSCPT_INCLUDE_DIRS})
     target_compile_features(alxscpt_static PUBLIC cxx_std_17)
-    target_compile_definitions(alxscpt_static PRIVATE ALEXISLIB_STATIC=1)
+    target_compile_definitions(alxscpt_static INTERFACE ALEXISLIB_STATIC=1)
     set_target_properties(alxscpt_static PROPERTIES OUTPUT_NAME alxscpt)
-
-    # Merge 3rd party
-    add_custom_command(TARGET alxscpt_static POST_BUILD
-        COMMAND ${CMAKE_COMMAND}
-            -DALXLIB_ARCHIVE=$<TARGET_FILE:alxscpt_static>
-            -DTHIRD_PARTY_LIBS_FILE=${CMAKE_BINARY_DIR}/alxscpt_3rdparty.txt
-            -DAR=${CMAKE_AR}
-            -P ${CMAKE_SOURCE_DIR}/cmake/merge_archive.cmake
-        COMMENT "Merging 3rd party libraries into alxscpt.a"
-    )
 endif()

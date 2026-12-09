@@ -423,3 +423,13 @@ Version ALXLIB 2.1.0 → 2.1.1.
   - Fuzz corpus 3-way differential verification (10,236 replays/build against `v2.1.1 C++17 -O3` baseline): `2.1.2 C++17 -O3` and `2.1.2 C++11 -O3` both 0 crashes, 0 diffs across `corpus-scpt` (4,814), `corpus-product` (4,870), and `seeds` (276 × 2).
 
 Version ALXLIB 2.1.1 → 2.1.2.
+
+**Migration log (2026-12-09, version 2.1.3: independent static object sets + pure module archives)**:
+
+- **Static objects compile independently of the shared build** (`cmake/alx{base,core,scpt,comm}.cmake`): each module owns a `*_static_obj` OBJECT library compiled with `ALEXISLIB_STATIC=1` instead of reusing the shared objects; the define previously sat on archive targets that had no sources and was inert.
+- **Pure module archives**: `libalxbase.a` (base), `libalxcore.a` (core + zlib/lz4/zstd/sqlite3/turbojpeg/pcre2), `libalxscpt.a` (scpt only), `libalxcomm.a` (comm + OpenSSL), and `libalxlib.a` as the union of the four. The per-module archives no longer bundle lower layers.
+- **Archive merge preserves duplicate member names** (`cmake/merge_archive.cmake`): each archive is extracted separately and a name collision gets the archive stem as a prefix, so lz4's and zstd's `xxhash.o` both survive (the previous single-directory extraction dropped `LZ4_XXH*`).
+- **`link` is disabled in static builds**: `res_mng::load_module_link` compiles out `dlopen`/`LoadLibrary` under `ALEXISLIB_STATIC` and refuses with `LinkError` ("disabled in static build") — a static engine carries no shared `alxbase`, so loading a plugin would split the type registry and heap boundary.
+- **Host migration**: a host that previously linked the self-contained `libalxscpt.a` must now also link `libalxcore.a` and `libalxbase.a` (comm consumers link `libalxcomm.a libalxcore.a libalxbase.a`). Shared libraries and the `.so.2.1` SONAME are unchanged.
+
+Version ALXLIB 2.1.2 → 2.1.3.

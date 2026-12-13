@@ -67,7 +67,7 @@ namespace {
         fn_p.max_regs = 4;
         fn_p.flags = BCF_CLEAN | BCF_HAS_DEFAULTS;
         fn_p.params = {"x", "y"};
-        fn_p.param_has_def = {0, 1};
+        fn_p.param_flags = {0, BCPF_HAS_DEF};
         fn_p.locals = {{"x", 0, 0, 0xFFFFFFFFu}, {"y", 1, 0, 0xFFFFFFFFu}, {"tmp", 2, 1, 4}};
         fn_p.code.push_back(bc_enc_asbx(BC_INIT_DEF, 1, 1));
         fn_p.code.push_back(bc_enc_asbx(BC_LOADI, 1, 10));
@@ -179,7 +179,7 @@ TEST(gt_ascript_bc, ModuleRoundTrip) {
     EXPECT_EQ(p1.name, "add");
     EXPECT_EQ(p1.flags, BCF_CLEAN | BCF_HAS_DEFAULTS);
     EXPECT_EQ(p1.params, src.protos[1].params);
-    EXPECT_EQ(p1.param_has_def, src.protos[1].param_has_def);
+    EXPECT_EQ(p1.param_flags, src.protos[1].param_flags);
     EXPECT_EQ(p1.locals, src.protos[1].locals);
 }
 

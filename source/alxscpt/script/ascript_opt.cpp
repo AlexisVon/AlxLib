@@ -17,7 +17,7 @@ namespace alx {
 
         namespace {
 
-            static_assert(BC_OP_COUNT == 89,
+            static_assert(BC_OP_COUNT == 93,
                           "ascript_opt.cpp: update opcode tables when bc_op changes");
 
             bool is_jump_ins(bc_inst _ins) {
@@ -80,6 +80,7 @@ namespace alx {
                 case BC_LOADI:
                 case BC_GET_VAR:
                 case BC_GET_UPVAL:
+                case BC_GET_REF:
                 case BC_ECONST:
                 case BC_HERE:
                 case BC_DOT_GET:
@@ -114,7 +115,7 @@ namespace alx {
             }
 
             // Conservative check: does _ins read register _r?
-            bool ins_may_read_reg(bc_inst _ins, uint_16 _r) {
+            bool ins_may_read_reg(const bc_proto& _p, bc_inst _ins, uint_16 _r) {
                 uint_8 op = bc_get_op(_ins);
                 uint_16 a = bc_get_a(_ins);
                 uint_16 b = bc_get_b(_ins);
@@ -131,6 +132,7 @@ namespace alx {
                 case BC_RESET_SCOPE:
                 case BC_GET_VAR:
                 case BC_GET_UPVAL:
+                case BC_GET_REF:
                 case BC_REMOVE_VAR:
                 case BC_PRE_INC_VAR:
                 case BC_PRE_DEC_VAR:
@@ -164,6 +166,9 @@ namespace alx {
                 case BC_SET_UPVAL:
                 case BC_ASS_UPVAL:
                 case BC_INC_UPVAL:
+                case BC_SET_REF:
+                case BC_ASS_REF:
+                case BC_INC_REF:
                 case BC_JMP_IF:
                 case BC_JMP_IF_NOT:
                 case BC_ITER_INIT:
@@ -222,7 +227,24 @@ namespace alx {
                 case BC_EXCALL:
                 case BC_NCALL: {
                     uint_8 f = bc_get_f(_ins);
-                    if (f & 0x80u) return true;
+                    if (f & 0x80u) {
+                        uint_32 bx = bc_get_bx(_ins);
+                        if (bx >= _p.consts.size() || !_p.consts[bx].is_vec()) return true;
+                        const varvec& pkg = _p.consts[bx].to<varvec>();
+                        if (pkg.size() < 2 || !pkg[1].is_vec()) return true;
+                        const varvec& meta = pkg[1].to<varvec>();
+                        for (size_t i = 0; i < meta.size(); ++i) {
+                            if (meta[i].is<int_64>()) {
+                                int_64 tag = meta[i].to<int_64>();
+                                if (tag >= 2) {
+                                    if (_r == static_cast<uint_16>(tag - 2)) return true;
+                                } else {
+                                    if (_r == static_cast<uint_16>(a + 1 + i)) return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
                     return f > 0 && static_cast<uint_32>(_r) > a &&
                            static_cast<uint_32>(_r) <= static_cast<uint_32>(a) + f;
                 }
@@ -232,7 +254,7 @@ namespace alx {
             }
 
             // Conservative check: does _ins definitely overwrite _r without reading it?
-            bool ins_overwrites_reg(bc_inst _ins, uint_16 _r) {
+            bool ins_overwrites_reg(const bc_proto& _p, bc_inst _ins, uint_16 _r) {
                 uint_8 op = bc_get_op(_ins);
                 if (op == BC_LOADNULL) {
                     uint_16 a = bc_get_a(_ins);
@@ -244,19 +266,20 @@ namespace alx {
                     (bc_get_f(_ins) & 0x80u) == 0) {
                     return bc_get_a(_ins) == _r;
                 }
-                return is_pure_dst_a_op(op) && bc_get_a(_ins) == _r && !ins_may_read_reg(_ins, _r);
+                return is_pure_dst_a_op(op) && bc_get_a(_ins) == _r &&
+                       !ins_may_read_reg(_p, _ins, _r);
             }
 
             // Check if _tmp is provably dead starting at _start_pc within the current basic block
-            bool reg_dead_in_block(const std::vector<bc_inst>& _code,
-                                   const std::vector<uint_8>& _barrier, size_t _start_pc,
-                                   uint_16 _tmp) {
-                const size_t n = _code.size();
+            bool reg_dead_in_block(const bc_proto& _p, const std::vector<uint_8>& _barrier,
+                                   size_t _start_pc, uint_16 _tmp) {
+                const auto& code = _p.code;
+                const size_t n = code.size();
                 for (size_t pc = _start_pc; pc < n; ++pc) {
                     if (pc > _start_pc && _barrier[pc]) return false;
-                    bc_inst ins = _code[pc];
-                    if (ins_may_read_reg(ins, _tmp)) return false;
-                    if (ins_overwrites_reg(ins, _tmp)) return true;
+                    bc_inst ins = code[pc];
+                    if (ins_may_read_reg(_p, ins, _tmp)) return false;
+                    if (ins_overwrites_reg(_p, ins, _tmp)) return true;
                     uint_8 op = bc_get_op(ins);
                     if (op == BC_RET || op == BC_THROW) return true;
                     if (is_jump_ins(ins)) return false;
@@ -385,8 +408,8 @@ namespace alx {
                             uint_16 tmp = bc_get_a(ins);
                             uint_16 dst = bc_get_a(next);
                             if (bc_get_b(next) == tmp && !is_local_reg_at(_p, num_locals, pc, tmp) &&
-                                !ins_may_read_reg(ins, dst) &&
-                                reg_dead_in_block(code, barrier, pc + 2, tmp)) {
+                                !ins_may_read_reg(_p, ins, dst) &&
+                                reg_dead_in_block(_p, barrier, pc + 2, tmp)) {
                                 // Rewrite ins to write directly to dst and drop the redundant MOV
                                 bc_inst rewritten =
                                     (ins & ~(uint_64(0xFFFFu) << 16)) | (uint_64(dst) << 16);
@@ -422,7 +445,7 @@ namespace alx {
                          op1 == BC_NOT) &&
                         bc_get_b(ins1) == r1) {
                         uint_16 dst = bc_get_a(ins1);
-                        if (dst == r1 || reg_dead_in_block(code, barrier, pc + 2, r1)) {
+                        if (dst == r1 || reg_dead_in_block(_p, barrier, pc + 2, r1)) {
                             if (op1 == BC_NOT) {
                                 code[pc] = bc_enc_abc(BC_NOP, 0);
                                 code[pc + 1] = bc_enc_abc(BC_LOADBOOL, dst, v1 == 0 ? 1u : 0u);
@@ -450,8 +473,8 @@ namespace alx {
                         uint_8 op2 = bc_get_op(ins2);
                         if (bc_get_b(ins2) != r1 || bc_get_c(ins2) != r2) continue;
                         uint_16 dst = bc_get_a(ins2);
-                        if ((dst != r1 && !reg_dead_in_block(code, barrier, pc + 3, r1)) ||
-                            (dst != r2 && !reg_dead_in_block(code, barrier, pc + 3, r2)))
+                        if ((dst != r1 && !reg_dead_in_block(_p, barrier, pc + 3, r1)) ||
+                            (dst != r2 && !reg_dead_in_block(_p, barrier, pc + 3, r2)))
                             continue;
 
                         bool is_bool = false;
@@ -550,8 +573,8 @@ namespace alx {
                     if (new_diff < -32768 || new_diff > 32767 || old_t < 0 ||
                         static_cast<size_t>(old_t) > n)
                         continue;
-                    if (!reg_dead_in_block(code, barrier, pc + 2, tmp) ||
-                        !reg_dead_in_block(code, barrier, static_cast<size_t>(old_t), tmp))
+                    if (!reg_dead_in_block(_p, barrier, pc + 2, tmp) ||
+                        !reg_dead_in_block(_p, barrier, static_cast<size_t>(old_t), tmp))
                         continue;
                     code[pc] = bc_enc_abc(BC_JMP_CMPI, lhs,
                                           static_cast<uint_16>(static_cast<int_16>(imm)),
@@ -587,7 +610,7 @@ namespace alx {
                         uint_16 rhs = bc_get_c(ins1);
                         if (!is_local_reg_at(_p, num_locals, pc, tmp) && rhs == tmp && lhs != tmp &&
                             imm >= -32767 && imm <= 32767 &&
-                            (dst == tmp || reg_dead_in_block(code, barrier, pc + 2, tmp))) {
+                            (dst == tmp || reg_dead_in_block(_p, barrier, pc + 2, tmp))) {
                             int_16 eff_imm = static_cast<int_16>(op1 == BC_ADD ? imm : -imm);
                             uint_8 f = op1 == BC_ADD ? 0u : 1u;
                             code[pc] = bc_enc_abc(BC_ADDI, dst, lhs,
@@ -608,8 +631,8 @@ namespace alx {
                             int_64 new_diff = old_t - (static_cast<int_64>(pc) + 1);
                             if (new_diff >= -32768 && new_diff <= 32767 && old_t >= 0 &&
                                 static_cast<size_t>(old_t) <= n &&
-                                reg_dead_in_block(code, barrier, pc + 2, tmp) &&
-                                reg_dead_in_block(code, barrier, static_cast<size_t>(old_t), tmp)) {
+                                reg_dead_in_block(_p, barrier, pc + 2, tmp) &&
+                                reg_dead_in_block(_p, barrier, static_cast<size_t>(old_t), tmp)) {
                                 uint_8 cmp_code = 0;
                                 if (op0 == BC_EQ) cmp_code = bc_get_f(ins0) == 1 ? 6u : 0u;
                                 else if (op0 == BC_NE) cmp_code = 1u;

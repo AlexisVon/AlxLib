@@ -92,6 +92,16 @@ static void fn_write_arg(fwrap& args) {
     args.freturn(args[0]);
 }
 
+static void fn_write_ref(fwrap& args) {
+    variant& v = args.ref(0, "write_ref: argument 0 must be a variable");
+    v = variant(static_cast<int_64>(888));
+    args.freturn(v);
+}
+
+static void fn_is_ref(fwrap& args) {
+    args.freturn(variant(args.is_ref(0)));
+}
+
 extern "C" void alexis_script_load(fwrap& args) {
     args.bind("set", fn_set_value);
     args.bind("get", fn_get_value);
@@ -100,6 +110,8 @@ extern "C" void alexis_script_load(fwrap& args) {
     args.bind("read_parent", fn_read_parent);
     args.bind("echo", fn_echo, "sub");
     args.bind("write_arg", fn_write_arg);
+    args.bind("write_ref", fn_write_ref);
+    args.bind("is_ref", fn_is_ref);
     args.bind("call_script", fn_call_script);
     args.bind("raise_error", fn_raise_error);
     args.bind("throw_native", fn_throw_native);
@@ -113,6 +125,8 @@ extern "C" void alexis_script_create(fwrap& args) {
     args.bind("read_parent", fn_read_parent);
     args.bind("echo", fn_echo, "sub");
     args.bind("write_arg", fn_write_arg);
+    args.bind("write_ref", fn_write_ref);
+    args.bind("is_ref", fn_is_ref);
     args.bind("call_script", fn_call_script);
     args.bind("raise_error", fn_raise_error);
     args.bind("throw_native", fn_throw_native);

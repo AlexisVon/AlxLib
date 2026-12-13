@@ -338,7 +338,7 @@ lst(v)      // → lst, failure ConvError; null→empty lst
 | **null** | 0 | 0.0 | false | "" | empty bytes | [] | {} | [] |
 
 - **UTF-8 encode/decode**: string→vec/lst decodes the UTF-8 bytes into Unicode code point integers (`vec("你好")` → `[20320, 22909]`). vec/lst→string: all-int encodes each int as a code point into UTF-8 bytes (`string([20320, 22909])` → `"你好"`); all-string concatenates. An invalid UTF-8 sequence or an illegal code point → `ConvError`
-- **bytes encode/decode**: `bytes(str)` raw copy, `bytes(str, enc)` encoding (hex/base64/GBK/UTF-8/UTF-16 and so on). `string(b)` raw copy, `string(b, enc)` conversion by encoding name (hex/base64 encode the bytes as text; utf8/GBK and so on decode them). The encoding-name folding rule is in §3.7; hex decoding is case-insensitive on input, encoding outputs lowercase
+- **bytes encode/decode**: `bytes(str)` raw copy, `bytes(str, enc)` encoding (hex/base64/GBK/UTF-8/UTF-16 and so on). `string(b)` raw copy, `string(b, enc)` conversion by encoding name (hex/base64 encode the bytes as text; utf8/GBK and so on decode them). The encoding-name folding rule is in §3.7; hex decoding is case-insensitive on input, encoding outputs lowercase. Decoding (`hex`/`base64`/`utf16` etc.) is permissive (malformed sequences yield empty/truncated/replacement output rather than throwing)
 - **s1_recur**: when size==1, recursively convert the single element
 - **cov_bool(string/bytes)**: non-empty = true, empty/null = false. Never throws
 - **null default value**: `int(null)→0`, `float(null)→0.0`, `string(null)→""`, `bool(null)→false`, `bytes(null)→empty bytes`, `vec(null)→[]`, `map(null)→{}`, `lst(null)→[]`. Every argument-less conversion (`int()`, `float()` etc.) likewise returns the type's default value
@@ -537,7 +537,7 @@ o.v[1, 3] = [9:2];  // the chain becomes the slice's base; a fill is constructed
 | Semantics | Description |
 |------|------|
 | `from` / `to` | integer expressions, may be negative, may be `null` (=size) |
-| `step` | defaults to 1, a negative step traverses in reverse |
+| `step` | integer expression or `null` (defaults to 1); non-int throws `TypeError`, negative traverses in reverse |
 | out of bounds | IndexError (no clamp) |
 | step=0 | ArgError |
 | return type | a new container of the same type (vec/lst/string/bytes), an rvalue |
@@ -612,7 +612,8 @@ a == b   a != b
 a < b    a > b    a <= b   a >= b
 ```
 
-- int↔float are converted to a common type before comparing
+- int↔float are converted to `double` before comparing
+- `nan` follows IEEE-754: `nan == nan` is `false`, `nan != nan` is `true`, ordered comparisons are `false`
 - the same type compares directly with `==`/`!=` (vec/lst/map element-wise, bytes byte-wise); ordered comparison (`<` `>` `<=` `>=`) covers int/float/string only, other types → `TypeError`
 - `null`: only `==`/`!=` are supported (`null == null` → true, against anything else `==`/`!=` → false/true, no exception is thrown) — no conversion happens in a comparison (`null == 0` / `null == ""` → false; it is the conversion functions that map null to the type's default value, §5.2); ordered comparison is not supported (`<` `>` `<=` `>=` throw `TypeError`)
 - across types (including string↔number) comparison is impossible → `TypeError`
@@ -620,9 +621,9 @@ a < b    a > b    a <= b   a >= b
 ## 7.3 Logical
 
 ```js
-a && b   // short-circuit: a falsy means b is not evaluated
-a || b   // short-circuit: a truthy means b is not evaluated
-!a       // logical not
+a && b   // short-circuit: a falsy means b is not evaluated; result type is bool
+a || b   // short-circuit: a truthy means b is not evaluated; result type is bool
+!a       // logical not; result type is bool
 ```
 
 ## 7.4 Bitwise
@@ -784,7 +785,7 @@ switch (x) {
 }
 ```
 
-There is no fall-through; every case carries its own break semantics. An explicit `break` inside a case is equivalent to the switch's return — it exits the switch only and does not propagate to an enclosing loop. When a switch is nested in a loop, a `break` inside a case does not exit the outer loop.
+There is no fall-through; every case carries its own break semantics. An explicit `break` inside a case is equivalent to the switch's return — it exits the switch only and does not propagate to an enclosing loop. When a switch is nested in a loop, a `break` inside a case does not exit the outer loop. The subject and `case` expressions may be of any type and are compared sequentially with `==` (first match wins, including duplicate labels); `default` may appear in any position and runs only if no `case` matches.
 
 ## 8.6 break / continue / return
 
@@ -931,6 +932,11 @@ def outer() {
 ```
 
 - a parameter with no default that is not supplied → `ArgError`
+- **Reference parameters (`&x`)**: prefixing a parameter name with `&` (`def swap(&a, &b)`) binds it as a true alias to the caller's variable (no call-site `&`; no copy; mutations are immediately visible to the caller, including before an exception unwinds).
+  - Reference parameters cannot have default values (`def f(&x = 1)` is a compile error), and local reference variables (`var &r = x`) are not supported.
+  - Only a **bare variable name** (local `var`, parameter including forwarded `&` parameter, closure upvalue, or current-module top-level variable) may be passed to a `&` parameter. Literals, expressions, function return values, container elements (`v[i]`, `m.k`), cross-module paths (`mod.x`), spread arguments (`arr[]`, `map[]`), and host pure-value calls (`engine::call` / `fwrap::call` / `engine::yield`) all throw `ArgError`. Passing a function or link area throws `TypeError`.
+  - Mutating a container through a `&` parameter (`def f(&v) { v[0] = 1; remove v[1]; }`) mutates the caller's container directly.
+  - Functions with any `&` parameter do not use TCO (a tail-position self-call runs as a normal call so caller frame slots stay live).
 - **Argument evaluation semantics (the call order)**: the argument expressions are evaluated left to right (so the side-effect order is determined), the callee's path expressions run after them, and the callee's address is taken last — nothing runs script code between that and the invoke, so an argument that discards the callee's owner (`m.f(m = null)`) fails cleanly while the callee path resolves. The value of a variable argument is read **once every argument expression has been evaluated** — an assignment/rewrite of an earlier variable argument by a later argument expression is visible to the callee. In `f(x, x = 5)` the `x` is passed as `5`; in `f(count, next_count())` the `count` is passed as its post-call value. Script functions and link native functions behave identically
 - **a callable is not a value**: any copy of one is refused by the type itself (`TypeError: function cannot be read as a value`) — a binding, a container, an expression handed to a call, a script def's parameter, and `type()`'s argument alike; call it instead (directly, through `@`, or by the name it is held under). The one channel open is **by reference, not by copy**: a `$`/link native receives a bare-name argument as a slot pointer and takes a callable that way
 - a call target that is a **value expression** evaluating to a non-callable → `NameError: not a function: <type>` (`type()` spells the type); a call that **finds no function** → `NameError: Undefined function: <name>`. A dot-chain call whose name exists as **data** says `not a function: <type>` instead; a bare-name call is function-only and keeps `Undefined function`
@@ -958,6 +964,7 @@ def fib_tail(n, a, b) {
 
 Constraints:
 - mutual-recursion TCO is not supported
+- functions with reference parameters (`&x`) do not use TCO (their tail-position self-calls run as normal calls)
 - a tail call in a loop body is optimised as well: `return f(args)` inside `while`/`for` emits a tail-call node, frame reuse targets the function frame (nested block frames do not interfere), and the return exits the loop
 - when the tail call sits inside a nested statement (`if`/`while` branch): the **function frame** is reused, not the top frame
 - when the function name is locally shadowed (`var f` / a parameter `f`) it is not a self tail call: `return f(args)` resolves through the current binding — if it binds to something callable it is called, if not the error is `NameError` (the same as a statement-form `f(args)`)
@@ -1193,7 +1200,7 @@ import "math.axp" as math;    // compiled product
 
 - `as NAME` is mandatory; omitting it is a syntax error
 - allowed at module top level and inside blocks/functions/`eval` (non-root bindings are released when their enclosing block exits)
-- alias conflict (a var/def/link/import of the same name already in this module) → `NameError`
+- alias conflict (a var/def/link/import of the same name already in the current block) → `NameError`
 - importing the same module several times in one module (under different aliases) is legal: the defs are shared, the data is isolated
 - the body runs on the first execution; later ones skip execution and copy the initial state directly
 - an optional compile-time embed (`compile(data, home_dir, opt)` with `opt.embed = true`): imports are resolved and inlined recursively at parse time (absolute paths looked up directly / the `"."` rule = the module's own directory), key = `"@"+sha256(absolute path+content)[0:16]`; in embed mode link/env() are compile errors, an import that cannot be resolved is a compile error, a circular import is a compile error, and an imported .axp must have an empty unresolved-dependency list. The product is self-contained

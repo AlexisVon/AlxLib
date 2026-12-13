@@ -984,6 +984,8 @@ namespace alx {
 
             varvec param_names;
             varmap defaults_map;
+            varvec ref_flags;
+            bool any_ref = false;
             for (size_t i = 0; i < params.size(); i++) {
                 auto& p = params[i].to<varvec>();
 
@@ -991,8 +993,18 @@ namespace alx {
                 param_names.push_back(variant(pname));
 
                 if (!p[1].null()) defaults_map[pname] = p[1];
+                bool is_ref = p.size() > 2 && p[2].to<bool>(false);
+                ref_flags.push_back(variant(is_ref));
+                if (is_ref) any_ref = true;
             }
 
+            if (any_ref) {
+                return make_node(O_DEF, {std::move(name_target),
+                                         variant(std::move(param_names)),
+                                         variant(std::move(defaults_map)),
+                                         variant(std::move(body)),
+                                         variant(std::move(ref_flags))});
+            }
             return make_node(O_DEF, {std::move(name_target),
                                      variant(std::move(param_names)),
                                      variant(std::move(defaults_map)),
@@ -1004,15 +1016,18 @@ namespace alx {
             if (check(T_RP)) return params;
 
             do {
+                bool is_ref = match(T_BIT_AND);
                 bytes_view pname = text();
                 consume(T_NAME, "parameter name");
                 varvec param;
                 param.push_back(variant(pname.to_string()));
                 if (match(T_ASS)) {
+                    if (is_ref) error("reference parameter cannot have a default value");
                     param.push_back(variant(parse_ternary()));
                 } else {
                     param.push_back(variant());
                 }
+                param.push_back(variant(is_ref));
                 params.push_back(variant(std::move(param)));
             } while (match(T_COMMA));
 
@@ -1820,9 +1835,19 @@ namespace alx {
             case T_HERE: {
 
                 uint_32 r = row();
-                uint_32 c = col();
                 size_t idx = index();
                 uint_32 o = (idx < m_tokens.count()) ? m_tokens.ofst(idx) : 0;
+                uint_32 c = col();
+                const bytes_view& src = m_tokens.source();
+                if (o <= src.size()) {
+                    const uint_8* d = src.data();
+                    uint_32 ls = o;
+                    while (ls > 0 && d[ls - 1] != '\n') --ls;
+                    uint_32 ucol = 1;
+                    for (uint_32 i = ls; i < o; ++i)
+                        if ((d[i] & 0xC0u) != 0x80u) ++ucol;
+                    c = ucol;
+                }
                 advance();
                 if (!check(T_LP)) {
                     error("'here' is a op function, cannot be used as a variable or value");

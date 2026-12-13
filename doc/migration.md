@@ -439,3 +439,12 @@ Version ALXLIB 2.1.2 → 2.1.3.
 - **`ascript_trace.cpp` no longer uses a structured binding** (a C++17 feature): MSVC rejects it under `/std:c++14` (error C2429), which broke the standalone engine's Windows build. No API/ABI or behavior change.
 
 Version ALXLIB 2.1.3 → 2.1.4.
+
+**Migration log (2026-12-13, version 2.2.0: alxscpt reference parameters, fwrap::ref, and language contract fixes)**:
+
+- **Script reference parameters (`&x`) and `fwrap::is_ref()` / `fwrap::ref()`**: script `def` supports by-reference parameters (`&x`, no defaults, no local `var &r`); C++ host callbacks can inspect and mutate caller slots via `fwrap::is_ref(idx)` and `fwrap::ref(idx, tag)`.
+- **Bytecode format bump (`BC_FORMAT_VERSION` 2 → 3)**: added parameter flag table and reference opcodes (`BC_GET_REF`, `BC_SET_REF`, `BC_ASS_REF`, `BC_INC_REF`). Existing `.axp` binaries must be recompiled.
+- **Language contract & stability fixes**: fixed `O_TCALL` missing `BC_RET`, `string(double, INT_MIN)` UB and 512-byte precision truncation, deep `import` C++ stack overflow (`StackError`), `float()` trailing exponent, Unicode codepoint > `0x10FFFF` truncation, UTF-8 `here().col`, non-terminal `v[null][0]` `IndexError`, `@("literal")()` `NameError`, `eval`/`yield` extra-arg `ArgError`, function-scope `import` handle release (without premature free before stack-trace formatting), escaped-newline row counting, slice write `step` parity with read, strict `int` fill count and `string`/`bytes` write index, and radix prefix validation in `int()`.
+- **SONAME bump**: `SOVERSION` advances from `2.1` to `2.2` (`libalx*.so.2.2`). Hosts dynamically linking `alx*` must relink against `2.2`.
+
+Version ALXLIB 2.1.4 → 2.2.0.

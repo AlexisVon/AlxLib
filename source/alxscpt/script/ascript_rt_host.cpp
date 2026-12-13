@@ -722,7 +722,24 @@ namespace alx {
                 ptrs = hbuf.data();
             }
             walker::native_arg_ptrs(_args, _w, ptrs);
-            fwrap_native fw(ptrs, n, &ret_slot, _store, &_w);
+            uint_64 ref_mask = 0;
+            std::vector<uint_8> ref_flags;
+            if (n <= 64) {
+                for (size_t i = 0; i < n; ++i) {
+                    const auto k = _args.data()[i].kind;
+                    if (k == walker::call_arg::V_NAME || k == walker::call_arg::V_REF)
+                        ref_mask |= (uint_64(1) << i);
+                }
+            } else {
+                ref_flags.resize(n, 0);
+                for (size_t i = 0; i < n; ++i) {
+                    const auto k = _args.data()[i].kind;
+                    if (k == walker::call_arg::V_NAME || k == walker::call_arg::V_REF)
+                        ref_flags[i] = 1;
+                }
+            }
+            fwrap_native fw(ptrs, n, &ret_slot, _store, &_w, ref_mask,
+                            ref_flags.empty() ? nullptr : ref_flags.data());
             fw.m_area = _area;
             _fn(fw);
             return ret_slot;

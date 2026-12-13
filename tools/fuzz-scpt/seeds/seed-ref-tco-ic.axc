@@ -1,0 +1,24 @@
+// Copyright (c) 2026 AlexisVon
+// Hot loops exercising vm_ic_call pre-decoded fast path, TCO swap, ref tail-pos, ncall, icall.
+def echo(x) { return x; }
+def step(&acc, i) { acc += i; }
+def tco_swap(n, a, b) {
+    if (n <= 0) { return [a, b]; }
+    return tco_swap(n - 1, b, a);
+}
+def ref_rec(n, &acc) {
+    if (n <= 0) { return acc; }
+    acc += n;
+    return ref_rec(n - 1, acc);
+}
+var acc = 0;
+var sum = 0;
+for (var i = 0; i < 16; ++i) {
+    sum += echo(i);
+    sum += .echo(i);
+    step(acc, i);
+}
+@"step"(acc, 5);
+var sw = tco_swap(6, 1, 2);
+var rr = ref_rec(6, acc);
+[sum, acc, sw, rr];

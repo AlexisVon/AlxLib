@@ -919,7 +919,7 @@ namespace alx {
 
             auto is_unary_op = [](tk_enum _t) {
                 return _t == T_MINUS || _t == T_PLUS || _t == T_NOT || _t == T_BIT_NEG ||
-                       _t == T_AUTO_INC || _t == T_AUTO_DEC;
+                       _t == T_AUTO_INC || _t == T_AUTO_DEC || _t == T_BIT_AND;
             };
             auto prev_is_value = [](tk_enum _t) {
                 return _t == T_NAME || _t == T_INT_LITERAL || _t == T_HEX_LITERAL ||

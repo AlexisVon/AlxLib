@@ -1,0 +1,22 @@
+// Copyright (c) 2026 AlexisVon
+// Ref error paths: rvalue/expr/elem/spread/callable/default/remove rejections and $fz_ref errors.
+def g() { return 1; }
+def f(&x) { x = 1; }
+def fv(x) { return x; }
+var a = 1; var v = [1, 2]; var m = map{"k": 1, "x": 2};
+try { f(1); } catch (e) {}
+try { f(a + 1); } catch (e) {}
+try { f(g()); } catch (e) {}
+try { f(v[0]); } catch (e) {}
+try { f(m.k); } catch (e) {}
+try { f(v[]); } catch (e) {}
+try { f(m[]); } catch (e) {}
+try { f(g); } catch (e) {}
+try { .fv(g); } catch (e) {}
+try { @"fv"(g); } catch (e) {}
+try { eval("def bad(&x = 1) { return x; }"); } catch (e) {}
+try { eval("var &r = a;"); } catch (e) {}
+try { $fz_ref(1); } catch (e) {}
+try { $fz_ref(); } catch (e) {}
+try { $fz_ref(v[0]); } catch (e) {}
+$fz_ref(a, 1, v[0], m.k);

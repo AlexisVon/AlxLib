@@ -1,0 +1,67 @@
+// ====== t14_fwrap_ref.axc — fwrap::is_ref & fwrap::ref Tests ======
+
+def assert_eq(a, b, msg) {
+    if (a != b) { throw "FAIL " + msg + ": expected " + string(b) + ", got " + string(a); }
+}
+
+env(["../../bin"]);
+link "base.so" as bs;
+link "test_store.so" as ts;
+
+// 1. test_store: is_ref & write_ref
+var x = 1;
+var v = [3, 1, 2];
+var m = map{"k": 10};
+
+assert_eq(ts.is_ref(x), true, "bare var is_ref");
+assert_eq(ts.is_ref(123), false, "literal not is_ref");
+assert_eq(ts.is_ref(x + 1), false, "expr not is_ref");
+assert_eq(ts.is_ref(v[0]), false, "vec elem not is_ref");
+assert_eq(ts.is_ref(m.k), false, "map key not is_ref");
+
+assert_eq(ts.write_ref(x), 888, "write_ref return");
+assert_eq(x, 888, "write_ref mutates caller");
+
+var got_err = "";
+try { ts.write_ref(123); } catch (e) { got_err = e.what; }
+assert_eq(got_err, "ArgError", "write_ref rejects literal");
+
+got_err = "";
+try { ts.write_ref(v[0]); } catch (e) { got_err = e.what; }
+assert_eq(got_err, "ArgError", "write_ref rejects vec elem");
+
+// 2. Forwarding through script & parameter into native ref
+def fwd_write(&p) {
+    assert_eq(ts.is_ref(p), true, "forwarded &p is_ref");
+    return ts.write_ref(p);
+}
+var y = 0;
+assert_eq(fwd_write(y), 888, "fwd_write return");
+assert_eq(y, 888, "fwd_write mutates caller");
+
+// 3. base.so ex.* in-place mutators enforce fwrap::ref(0)
+def sort_via_ref(&arr) { bs.ex.sort(arr); }
+sort_via_ref(v);
+assert_eq(v[0], 1, "ex.sort via & [0]");
+assert_eq(v[1], 2, "ex.sort via & [1]");
+assert_eq(v[2], 3, "ex.sort via & [2]");
+
+got_err = "";
+try { bs.ex.sort([3, 1, 2]); } catch (e) { got_err = e.what; }
+assert_eq(got_err, "ArgError", "ex.sort rejects literal vec");
+
+got_err = "";
+try { bs.ex.reverse([1, 2]); } catch (e) { got_err = e.what; }
+assert_eq(got_err, "ArgError", "ex.reverse rejects literal vec");
+
+got_err = "";
+try { bs.ex.insert([1, 2], 0, 9); } catch (e) { got_err = e.what; }
+assert_eq(got_err, "ArgError", "ex.insert rejects literal vec");
+
+got_err = "";
+try { bs.ex["remove"]([1, 2], 0); } catch (e) { got_err = e.what; }
+assert_eq(got_err, "ArgError", "ex.remove rejects literal vec");
+
+got_err = "";
+try { bs.ex.merge(map{"a": 1}, map{"b": 2}); } catch (e) { got_err = e.what; }
+assert_eq(got_err, "ArgError", "ex.merge rejects literal map");

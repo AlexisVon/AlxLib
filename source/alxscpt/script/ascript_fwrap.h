@@ -25,6 +25,8 @@ namespace alx {
 
             size_t size() const override;
             variant& operator[](size_t _i) const override;
+            bool is_ref(size_t _i) const override;
+            variant& ref(size_t _i, const char* _err = nullptr) const override;
             void freturn(const variant& _v) override;
             void freturn(variant&& _v) override;
             variant* iload(const std::string& _key) override;
@@ -62,10 +64,13 @@ namespace alx {
         public:
             // _args is a non-owning view backed by the call site; _ret is null when the call site drops the value
             fwrap_native(variant* const* _args, size_t _argc, variant* _ret,
-                         data_store* _store, walker* _ws);
+                         data_store* _store, walker* _ws,
+                         uint_64 _ref_mask = 0, const uint_8* _ref_flags = nullptr);
 
             size_t size() const override;
             variant& operator[](size_t _i) const override;
+            bool is_ref(size_t _i) const override;
+            variant& ref(size_t _i, const char* _err = nullptr) const override;
             void freturn(const variant& _v) override;
             void freturn(variant&& _v) override;
             variant* iload(const std::string& _key) override;
@@ -85,6 +90,8 @@ namespace alx {
             variant* const* m_args;
             size_t m_argc;
             variant* m_ret;
+            uint_64 m_ref_mask = 0;
+            const uint_8* m_ref_flags = nullptr;
             bool m_returned = false;
         };
 

@@ -60,6 +60,16 @@ namespace alx {
                                    std::string("argument access not available outside a native call")};
         }
 
+        bool fwrap_common_impl::is_ref(size_t _i) const {
+            throw script_exception{error_type::ContextError,
+                                   std::string("is_ref not available outside a native call")};
+        }
+
+        variant& fwrap_common_impl::ref(size_t _i, const char* _err) const {
+            throw script_exception{error_type::ContextError,
+                                   std::string("ref not available outside a native call")};
+        }
+
         void fwrap_common_impl::freturn(const variant& _v) {
             throw script_exception{error_type::ContextError,
                                    std::string("freturn not available outside a native call")};
@@ -179,8 +189,10 @@ namespace alx {
         }
 
         fwrap_native::fwrap_native(variant* const* _args, size_t _argc, variant* _ret,
-                                   data_store* _store, walker* _ws)
-            : fwrap_common_impl(_store, _ws), m_args(_args), m_argc(_argc), m_ret(_ret) {}
+                                   data_store* _store, walker* _ws,
+                                   uint_64 _ref_mask, const uint_8* _ref_flags)
+            : fwrap_common_impl(_store, _ws), m_args(_args), m_argc(_argc), m_ret(_ret),
+              m_ref_mask(_ref_mask), m_ref_flags(_ref_flags) {}
 
         size_t fwrap_native::size() const { return m_argc; }
 
@@ -189,6 +201,32 @@ namespace alx {
                 throw script_exception{error_type::IndexError,
                                        std::string("argument index out of range: ") +
                                            std::to_string(_i)};
+            return *m_args[_i];
+        }
+
+        bool fwrap_native::is_ref(size_t _i) const {
+            if (_i >= m_argc || !m_args[_i])
+                throw script_exception{error_type::IndexError,
+                                       std::string("argument index out of range: ") +
+                                           std::to_string(_i)};
+            return m_ref_flags ? (m_ref_flags[_i] != 0)
+                               : (_i < 64 && ((m_ref_mask >> _i) & 1u) != 0);
+        }
+
+        variant& fwrap_native::ref(size_t _i, const char* _err) const {
+            if (_i >= m_argc || !m_args[_i])
+                throw script_exception{error_type::IndexError,
+                                       std::string("argument index out of range: ") +
+                                           std::to_string(_i)};
+            const bool ok = m_ref_flags ? (m_ref_flags[_i] != 0)
+                                        : (_i < 64 && ((m_ref_mask >> _i) & 1u) != 0);
+            if (!ok) {
+                std::string msg =
+                    (_err && _err[0]) ? std::string(_err)
+                                      : (std::string("argument ") + std::to_string(_i) +
+                                         " must be a variable reference");
+                throw script_exception{error_type::ArgError, std::move(msg)};
+            }
             return *m_args[_i];
         }
 

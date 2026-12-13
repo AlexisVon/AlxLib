@@ -47,9 +47,10 @@ doc/feature.md
 doc/todo.md
 doc/verify.md
 doc/future.md
+doc/plan/
 
 # Release artifacts left in the tree root by the publish recipe (the packages themselves are uploaded, not committed)
-/AlxLib-*-slim.tar.gz.sha256
+/AlxLib-*.tar.gz.sha256
 
 # Agent project instructions: local only, not part of the library
 AGENTS.md

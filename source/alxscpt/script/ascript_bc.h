@@ -21,7 +21,7 @@ namespace alx {
 
         using bc_inst = uint_64;
 
-        static constexpr uint_16 BC_FORMAT_VERSION = 2;
+        static constexpr uint_16 BC_FORMAT_VERSION = 3;
         static constexpr uint_16 BC_MAX_REGS = 65000;
         static constexpr uint_32 BC_MAX_CONSTS = 0x00FFFFFFu;
         static constexpr uint_32 BC_MAX_PROTOS = 0x000FFFFFu;
@@ -94,7 +94,7 @@ namespace alx {
         struct bc_proto {
             std::string name;
             std::vector<std::string> params;
-            std::vector<uint_8> param_has_def;
+            std::vector<uint_8> param_flags;
             std::vector<bc_local> locals;
             std::vector<bc_inst> code;
             std::vector<variant> consts;

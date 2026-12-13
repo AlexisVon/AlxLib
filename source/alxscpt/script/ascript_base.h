@@ -141,7 +141,8 @@ namespace alx {
         };
 
         struct data_store {
-            std::vector<variant> m_data;
+            // deque keeps element addresses stable across push_back so ref params to top-level vars never dangle
+            std::deque<variant> m_data;
             script_map_readmore<std::string, size_t> m_map;
             std::vector<size_t> m_free;
             // bumped on remove()/clear() so frame-cached root indices can detect slot recycling in O(1)
@@ -495,7 +496,6 @@ namespace alx {
 
         inline void copy_store(data_store& _dst, const data_store& _src) {
             _dst.clear();
-            _dst.m_data.reserve(_src.m_data.size());
             for (const auto& e : _src.m_data) _dst.m_data.push_back(clone_handle(e));
             _dst.m_map = _src.m_map;
             _dst.m_free = _src.m_free;

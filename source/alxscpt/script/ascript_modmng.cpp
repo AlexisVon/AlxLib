@@ -271,6 +271,16 @@ namespace alx {
                 _err = {_err_type, std::string(self ? _self_msg : _circ_msg) + fly->m_path};
                 return false;
             }
+            // Bound C++ recursion depth of nested module init (never poison fly->m_bad on overflow)
+            constexpr size_t k_max_import_depth = 256;
+            size_t depth_cap = (_w && _w->m_cfg.max_stack > 0 &&
+                                _w->m_cfg.max_stack < k_max_import_depth)
+                                   ? _w->m_cfg.max_stack
+                                   : k_max_import_depth;
+            if (st.size() >= depth_cap) {
+                _err = {error_type::StackError, std::string("import stack overflow")};
+                return false;
+            }
 
             st.push_back(fly->m_path);
             bool ok = false;
@@ -388,8 +398,8 @@ namespace alx {
                     _err = {error_type::InterruptedError, _w->m_interrupt_desc};
                     return false;
                 }
-                // a nested ImportError names its own module and carries the trace already: keep it
-                if (_e.type == error_type::ImportError)
+                // a nested ImportError or StackError already carries its classification: keep it
+                if (_e.type == error_type::ImportError || _e.type == error_type::StackError)
                     _err = _e;
                 else
                     _err = {error_type::ImportError,

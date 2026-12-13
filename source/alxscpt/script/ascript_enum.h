@@ -476,6 +476,12 @@ namespace alx {
             BC_JMP_CMP,
             BC_JMP_CMPI,
 
+            // Reference parameter ops
+            BC_GET_REF,
+            BC_SET_REF,
+            BC_ASS_REF,
+            BC_INC_REF,
+
             BC_OP_COUNT
         };
 
@@ -510,6 +516,14 @@ namespace alx {
             BCF_NONE = 0,
             BCF_CLEAN = 1 << 0,
             BCF_HAS_DEFAULTS = 1 << 1,
+            BCF_HAS_REF = 1 << 2,
+            BCF_HAS_HANDLES = 1 << 3,
+        };
+
+        enum bc_param_flag : uint_8 {
+            BCPF_NONE = 0,
+            BCPF_HAS_DEF = 1 << 0,
+            BCPF_IS_REF = 1 << 1,
         };
 
         constexpr const char* s_bc_op_names[] = {
@@ -602,6 +616,10 @@ namespace alx {
             "ADDI",
             "JMP_CMP",
             "JMP_CMPI",
+            "GET_REF",
+            "SET_REF",
+            "ASS_REF",
+            "INC_REF",
         };
         static_assert(sizeof(s_bc_op_names) / sizeof(s_bc_op_names[0]) == BC_OP_COUNT,
                       "s_bc_op_names must match bc_op count");

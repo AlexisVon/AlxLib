@@ -106,8 +106,9 @@ static void fn_size(fwrap& args) {
 }
 
 static void fn_insert(fwrap& args) {
-    if (args[0].is<varvec>()) {
-        varvec& vec = args[0].as<varvec>();
+    variant& target = args.ref(0, "ex.insert: target must be a variable");
+    if (target.is<varvec>()) {
+        varvec& vec = target.as<varvec>();
         if (args.size() < 3 || !args[1].is<int_64>()) {
             args.freturn(vec);
             return;
@@ -118,8 +119,8 @@ static void fn_insert(fwrap& args) {
         variant val = args[2];
         vec.insert(vec.begin() + static_cast<size_t>(p), val);
         args.freturn(vec);
-    } else if (args[0].is<varmap>()) {
-        varmap& m = args[0].as<varmap>();
+    } else if (target.is<varmap>()) {
+        varmap& m = target.as<varmap>();
         if (args.size() < 3 || !args[1].is<std::string>()) {
             args.freturn(m);
             return;
@@ -133,11 +134,12 @@ static void fn_insert(fwrap& args) {
 }
 
 static void fn_remove_at(fwrap& args) {
-    if (!args[0].is<varvec>()) {
+    variant& target = args.ref(0, "ex.remove: target must be a variable");
+    if (!target.is<varvec>()) {
         args.freturn();
         return;
     }
-    varvec& vec = args[0].as<varvec>();
+    varvec& vec = target.as<varvec>();
     if (args.size() < 2 || !args[1].is<int_64>()) {
         args.freturn(vec);
         return;
@@ -152,11 +154,12 @@ static void fn_remove_at(fwrap& args) {
 }
 
 static void fn_sort(fwrap& args) {
-    if (!args[0].is<varvec>()) {
+    variant& target = args.ref(0, "ex.sort: target must be a variable");
+    if (!target.is<varvec>()) {
         args.freturn();
         return;
     }
-    varvec& vec = args[0].as<varvec>();
+    varvec& vec = target.as<varvec>();
     std::sort(vec.begin(), vec.end(), [](const variant& x, const variant& y) {
         if (x.is<int_64>() && y.is<int_64>()) return x.to<int_64>() < y.to<int_64>();
         if (x.is<double>() && y.is<double>()) return x.to<double>() < y.to<double>();
@@ -167,30 +170,32 @@ static void fn_sort(fwrap& args) {
 }
 
 static void fn_reverse(fwrap& args) {
-    if (!args[0].is<varvec>()) {
+    variant& target = args.ref(0, "ex.reverse: target must be a variable");
+    if (!target.is<varvec>()) {
         args.freturn();
         return;
     }
-    varvec& vec = args[0].as<varvec>();
+    varvec& vec = target.as<varvec>();
     std::reverse(vec.begin(), vec.end());
     args.freturn(vec);
 }
 
 static void fn_merge(fwrap& args) {
+    variant& target = args.ref(0, "ex.merge: target must be a variable");
     variant other = args[1];
 
-    if (args[0].is<varmap>()) {
+    if (target.is<varmap>()) {
         if (!other.is<varmap>()) {
             args.raise(variant(std::string("merge: map requires map argument")), error_type::TypeError);
             return;
         }
-        varmap& m = args[0].as<varmap>();
+        varmap& m = target.as<varmap>();
         const varmap& s = other.to<varmap>();
         for (auto it = s.cbegin(); it != s.cend(); ++it)
             m[it.key()] = it.value();
         args.freturn(m);
-    } else if (args[0].is<varvec>()) {
-        varvec& vec = args[0].as<varvec>();
+    } else if (target.is<varvec>()) {
+        varvec& vec = target.as<varvec>();
         if (other.is<varvec>()) {
             const varvec& o = other.to<varvec>();
             vec.insert(vec.end(), o.begin(), o.end());
@@ -201,8 +206,8 @@ static void fn_merge(fwrap& args) {
             return;
         }
         args.freturn(vec);
-    } else if (args[0].is<varlst>()) {
-        varlst& lst = args[0].as<varlst>();
+    } else if (target.is<varlst>()) {
+        varlst& lst = target.as<varlst>();
         if (other.is<varlst>()) {
             for (auto& e : other.to<varlst>()) lst.push_back(std::move(e));
         } else if (other.is<varvec>()) {

@@ -1,0 +1,21 @@
+// Copyright (c) 2026 AlexisVon
+// Multi-level & forwarding, closures, ^x, eval, block shadow, top-level deque growth, $fz_ref.
+def leaf(&y) {
+    def inner() { y += 10; ^y += 2; }
+    inner();
+    { var y = 999; y += 1; }
+    eval("y += 3;");
+    return $fz_ref(y, 1, y + 1);
+}
+def mid(&x) { return leaf(x); }
+def top(&z) { return mid(z); }
+
+var g = 1;
+var fl = top(g);
+def grow(&x) {
+    x += 1;
+    eval("var g0=0;var g1=1;var g2=2;var g3=3;var g4=4;var g5=5;var g6=6;var g7=7;");
+    x += 2;
+}
+grow(g);
+[g, fl];

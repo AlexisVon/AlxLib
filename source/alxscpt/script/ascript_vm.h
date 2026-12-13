@@ -81,6 +81,8 @@ namespace alx {
             uint_16 reg_count = 0;
             uint_16 ret_reg = 0;
             uint_16 scope_depth = 0;
+            uint_16 ref_count = 0;
+            uint_32 ref_base = 0;
             impl_import* ent = nullptr;
             bool is_clean = false;
             src_pos pos;
@@ -125,6 +127,10 @@ namespace alx {
             uint_64 local_def_ver = 0;
             impl_import* ent = nullptr;
             const call_able* ca = nullptr;
+            // Pre-decoded fast meta for F=0x80 calls: <=8 args of rvalues/local slots; 0xFF = slow
+            uint_8 meta_argc = 0xFF;
+            uint_8 ref_bits = 0;
+            uint_16 slots[8] = {};
         };
 
         struct vm_ic_var {
@@ -156,6 +162,8 @@ namespace alx {
         struct vm_state {
             vm_reg_stack regs;
             std::vector<vm_frame> frames;
+            // side stack for reference parameter pointers (zero allocation for frames without & params)
+            std::vector<variant*> ref_ptrs;
             // deque keeps sf.prot pointers stable across nested loop pushes
             std::deque<vm_loop_prot> loop_prots;
             std::vector<vm_iter> iters;

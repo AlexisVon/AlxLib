@@ -223,6 +223,12 @@ namespace alx {
                             if (pos + 1 < size) {
                                 pos++;
                                 col++;
+                                if (data[pos] == '\n') {
+                                    row++;
+                                    col = 1;
+                                    pos++;
+                                    continue;
+                                }
                             }
                         }
                         col++;

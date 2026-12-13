@@ -453,6 +453,7 @@ namespace alx {
                     } else {
                         m_local_scopes.back().handle_map[_name] = _slot;
                         m_local_scopes.back().handle_slots.push_back(_slot);
+                        if (m_is_clean) proto().flags |= BCF_HAS_HANDLES;
                     }
                     bc_local loc;
                     loc.name = _name;
@@ -566,13 +567,20 @@ namespace alx {
                     return true;
                 }
 
+                bool is_ref_slot(uint_16 _slot) const {
+                    if (!m_is_clean) return false;
+                    const auto& pf = proto().param_flags;
+                    return _slot < pf.size() && (pf[_slot] & BCPF_IS_REF) != 0;
+                }
+
                 // Zero-copy operand: returns local register directly when _node is a bare local load
                 uint_16 emit_operand(const variant& _node) {
                     if (use_local_regs() && _node.is_vec()) {
                         std::string bn;
                         if (is_load_name(_node.to<varvec>(), bn)) {
                             int_32 slot = find_local(bn);
-                            if (slot >= 0) return static_cast<uint_16>(slot);
+                            if (slot >= 0 && !is_ref_slot(static_cast<uint_16>(slot)))
+                                return static_cast<uint_16>(slot);
                         }
                     }
                     uint_16 r = alloc_reg();
@@ -863,11 +871,16 @@ namespace alx {
                     if (is_load_name(lhs, vname)) {
                         int_32 slot = find_local(vname);
                         if (slot >= 0) {
+                            uint_16 s = static_cast<uint_16>(slot);
+                            if (is_ref_slot(s)) {
+                                emit(bc_enc_abc(BC_INC_REF, _dst, s, 0, inc_f));
+                                return;
+                            }
                             uint_8 reg_op = _bc_op == BC_PRE_INC_VAR    ? BC_PRE_INC_REG
                                             : _bc_op == BC_PRE_DEC_VAR  ? BC_PRE_DEC_REG
                                             : _bc_op == BC_POST_INC_VAR ? BC_POST_INC_REG
                                                                         : BC_POST_DEC_REG;
-                            emit(bc_enc_abc(reg_op, _dst, static_cast<uint_16>(slot)));
+                            emit(bc_enc_abc(reg_op, _dst, s));
                             return;
                         }
                         upval_ref uv = find_upval(vname);
@@ -893,9 +906,10 @@ namespace alx {
                             int_32 slot = find_local(vname);
                             uint_16 mark = reg_mark();
                             if (slot >= 0) {
+                                uint_16 s = static_cast<uint_16>(slot);
                                 uint_16 key_r = emit_operand(lhs[2]);
-                                emit(bc_enc_abc(BC_INDEX_INC, _dst, static_cast<uint_16>(slot),
-                                                key_r, inc_f));
+                                uint_8 ref_bit = is_ref_slot(s) ? 0x20u : 0u;
+                                emit(bc_enc_abc(BC_INDEX_INC, _dst, s, key_r, inc_f | ref_bit));
                             } else {
                                 uint_16 base = alloc_regs(2);
                                 emit_arg(lhs[2], static_cast<uint_16>(base + 1));
@@ -918,10 +932,17 @@ namespace alx {
                     if (is_load_name(lhs, vname)) {
                         int_32 slot = find_local(vname);
                         if (slot >= 0) {
+                            uint_16 s = static_cast<uint_16>(slot);
+                            if (is_ref_slot(s)) {
+                                emit_arg(_n[2], _dst);
+                                emit(bc_enc_abc(BC_ASS_REF, _dst, s, 0,
+                                                static_cast<uint_8>(_sub) | disc_bit));
+                                return;
+                            }
                             uint_16 mark = reg_mark();
                             uint_16 rhs_r = emit_operand(_n[2]);
-                            uint_16 out_r = _discard ? static_cast<uint_16>(slot) : _dst;
-                            emit(bc_enc_abc(BC_ASS_REG, out_r, static_cast<uint_16>(slot), rhs_r,
+                            uint_16 out_r = _discard ? s : _dst;
+                            emit(bc_enc_abc(BC_ASS_REG, out_r, s, rhs_r,
                                             static_cast<uint_8>(_sub)));
                             free_to(mark);
                             return;
@@ -956,10 +977,12 @@ namespace alx {
                             int_32 slot = find_local(vname);
                             uint_16 mark = reg_mark();
                             if (slot >= 0) {
+                                uint_16 s = static_cast<uint_16>(slot);
                                 emit_arg(_n[2], _dst);
                                 uint_16 key_r = emit_operand(lhs[2]);
-                                emit(bc_enc_abc(BC_INDEX_ASS, _dst, static_cast<uint_16>(slot),
-                                                key_r, static_cast<uint_8>(_sub) | disc_bit));
+                                uint_8 ref_bit = is_ref_slot(s) ? 0x20u : 0u;
+                                emit(bc_enc_abc(BC_INDEX_ASS, _dst, s, key_r,
+                                                static_cast<uint_8>(_sub) | disc_bit | ref_bit));
                             } else {
                                 uint_16 base = alloc_regs(2);
                                 emit_arg(_n[2], base);
@@ -1099,12 +1122,10 @@ namespace alx {
                         }
                     }
 
-                    // Track last non-pure arg so bare-name args before it re-read their end-value
+                    // Track last non-pure arg so bare-name args before it preserve left-to-right error ordering
                     int_64 last_impure = -1;
-                    if (!_allow_bare_name) {
-                        for (size_t i = 0; i < argc; ++i) {
-                            if (!is_pure_arg(_n[_arg_start + i])) last_impure = static_cast<int_64>(i);
-                        }
+                    for (size_t i = 0; i < argc; ++i) {
+                        if (!is_pure_arg(_n[_arg_start + i])) last_impure = static_cast<int_64>(i);
                     }
                     std::vector<std::pair<uint_16, std::string>> end_reads;
 
@@ -1158,14 +1179,19 @@ namespace alx {
                                 const varvec& av = arg.to<varvec>();
                                 std::string bn;
                                 if (_allow_bare_name && is_load_name(av, bn)) {
-                                    if (_bc_op == BC_EXCALL || _bc_op == BC_NCALL) {
-                                        int_32 slot = find_local(bn);
-                                        if (slot >= 0) {
-                                            meta.push_back(variant(int_64(2 + slot)));
-                                            continue;
-                                        }
+                                    int_32 slot = find_local(bn);
+                                    if (slot >= 0) {
+                                        meta.push_back(variant(int_64(2 + slot)));
+                                        continue;
                                     }
-                                    emit(bc_enc_abc(BC_LOADNULL, r));
+                                    // Preserve left-to-right NameError ordering before later impure args
+                                    if (static_cast<int_64>(i) < last_impure &&
+                                        !find_upval(bn).found &&
+                                        (_bc_op == BC_CALL || _bc_op == BC_TCALL)) {
+                                        emit(bc_enc_abx(BC_GET_VAR, r, add_const_str(bn)));
+                                    } else {
+                                        emit(bc_enc_abc(BC_LOADNULL, r));
+                                    }
                                     meta.push_back(variant(std::move(bn)));
                                     continue;
                                 }
@@ -1211,8 +1237,10 @@ namespace alx {
 
                 void emit_vararg_op(uint_8 _bc_op, const varvec& _n, uint_16 _dst) {
                     uint_16 argc = _n.size() > 1 ? static_cast<uint_16>(_n.size() - 1) : 0;
-                    if (_bc_op == BC_ENV && argc > 1) {
-                        emit(bc_enc_abc(BC_ENV, _dst, 0, argc));
+                    if ((_bc_op == BC_ENV && argc > 1) ||
+                        (_bc_op == BC_EVAL && (argc == 0 || argc > 2)) ||
+                        (_bc_op == BC_YIELD && argc > 2)) {
+                        emit(bc_enc_abc(_bc_op, _dst, 0, argc));
                         return;
                     }
                     uint_16 mark = reg_mark();
@@ -1294,6 +1322,12 @@ namespace alx {
                         int_32 slot = find_local(vname);
                         if (slot >= 0) {
                             uint_16 lr = static_cast<uint_16>(slot);
+                            if (is_ref_slot(lr)) {
+                                if (_n.size() > 2) emit_arg(_n[2], _dst);
+                                else emit(bc_enc_abc(BC_LOADNULL, _dst));
+                                emit(bc_enc_abc(BC_SET_REF, _dst, lr));
+                                return;
+                            }
                             // RHS lands in a register other than the target slot: an RHS that
                             // reads the slot (u = (u[0] += 1)) must see it intact
                             if (_dst == lr) {
@@ -1341,10 +1375,10 @@ namespace alx {
                         lhs[1].is_vec() && is_load_name(lhs[1].to<varvec>(), vname)) {
                         int_32 slot = find_local(vname);
                         if (slot >= 0) {
+                            uint_16 s = static_cast<uint_16>(slot);
                             uint_16 mark = reg_mark();
                             uint_16 idx_r = emit_operand(lhs[2]);
-                            emit(bc_enc_abc(BC_INDEX_SET, static_cast<uint_16>(slot), idx_r,
-                                            _dst));
+                            emit(bc_enc_abc(BC_INDEX_SET, s, idx_r, _dst, is_ref_slot(s) ? 1u : 0u));
                             free_to(mark);
                             return;
                         }
@@ -1568,7 +1602,16 @@ namespace alx {
                     uint_32 loop_start = cur_pc();
                     uint_32 exit_jmp = 0;
                     if (target_slot >= 0) {
-                        exit_jmp = emit_jmp(BC_ITER_NEXT, static_cast<uint_16>(target_slot));
+                        uint_16 ts = static_cast<uint_16>(target_slot);
+                        if (is_ref_slot(ts)) {
+                            uint_16 elem_mark = reg_mark();
+                            uint_16 elem_r = alloc_reg();
+                            exit_jmp = emit_jmp(BC_ITER_NEXT, elem_r);
+                            emit(bc_enc_abc(BC_SET_REF, elem_r, ts));
+                            free_to(elem_mark);
+                        } else {
+                            exit_jmp = emit_jmp(BC_ITER_NEXT, ts);
+                        }
                     } else {
                         uint_16 elem_mark = reg_mark();
                         uint_16 elem_r = alloc_reg();
@@ -1675,10 +1718,10 @@ namespace alx {
                         is_load_name(_n[1].to<varvec>(), vname)) {
                         int_32 slot = find_local(vname);
                         if (slot >= 0) {
+                            uint_16 s = static_cast<uint_16>(slot);
                             uint_16 mark = reg_mark();
                             uint_16 idx_r = emit_operand(_n[2]);
-                            emit(bc_enc_abc(BC_INDEX_GET, _dst, static_cast<uint_16>(slot),
-                                            idx_r));
+                            emit(bc_enc_abc(BC_INDEX_GET, _dst, s, idx_r, is_ref_slot(s) ? 1u : 0u));
                             free_to(mark);
                             return;
                         }
@@ -1707,8 +1750,9 @@ namespace alx {
                     }
                     emit_node(*cur, _dst);
                     for (size_t i = 0; i < chain.size(); ++i) {
+                        uint_8 f = (i + 1 < chain.size()) ? 2u : 0u;
                         emit(bc_enc_abc(BC_INDEX_GET, _dst, _dst,
-                                        static_cast<uint_16>(keys_base + i)));
+                                        static_cast<uint_16>(keys_base + i), f));
                     }
                     free_to(mark);
                     return;
@@ -1743,17 +1787,28 @@ namespace alx {
                         cp.name = _n[1].to<std::string>();
                         const varvec& pnames = _n[2].to<varvec>();
                         const varmap* defmap = _n[3].is<varmap>() ? &_n[3].to<varmap>() : nullptr;
+                        const varvec* refflags =
+                            (_n.size() > 5 && _n[5].is_vec()) ? &_n[5].to<varvec>() : nullptr;
                         cp.params.reserve(pnames.size());
-                        cp.param_has_def.reserve(pnames.size());
+                        cp.param_flags.reserve(pnames.size());
                         bool any_def = false;
+                        bool any_ref = false;
                         for (size_t i = 0; i < pnames.size(); ++i) {
                             const std::string& pn = pnames[i].to<std::string>();
                             cp.params.push_back(pn);
-                            bool hd = defmap && defmap->peek(pn) != nullptr;
-                            cp.param_has_def.push_back(hd ? 1 : 0);
-                            if (hd) any_def = true;
+                            uint_8 pf = BCPF_NONE;
+                            if (defmap && defmap->peek(pn) != nullptr) {
+                                pf |= BCPF_HAS_DEF;
+                                any_def = true;
+                            }
+                            if (refflags && i < refflags->size() && (*refflags)[i].to<bool>(false)) {
+                                pf |= BCPF_IS_REF;
+                                any_ref = true;
+                            }
+                            cp.param_flags.push_back(pf);
                         }
                         if (any_def) cp.flags |= BCF_HAS_DEFAULTS;
+                        if (any_ref) cp.flags |= BCF_HAS_REF;
                     }
 
                     uint_16 clean_local_cnt = 0;
@@ -1773,7 +1828,7 @@ namespace alx {
                         const varmap& defmap = _n[3].to<varmap>();
                         const size_t pcnt = m_mod.protos[child_idx].params.size();
                         for (size_t i = 0; i < pcnt; ++i) {
-                            if (!m_mod.protos[child_idx].param_has_def[i]) continue;
+                            if (!(m_mod.protos[child_idx].param_flags[i] & BCPF_HAS_DEF)) continue;
                             const std::string pname = m_mod.protos[child_idx].params[i];
                             const variant* dp = defmap.peek(pname);
                             if (!dp) continue;
@@ -1820,6 +1875,11 @@ namespace alx {
                             const varvec& av = arg.to<varvec>();
                             std::string bn;
                             if (is_load_name(av, bn)) {
+                                int_32 slot = find_local(bn);
+                                if (slot >= 0) {
+                                    meta.push_back(variant(int_64(2 + slot)));
+                                    continue;
+                                }
                                 emit(bc_enc_abc(BC_LOADNULL, r));
                                 meta.push_back(variant(std::move(bn)));
                                 continue;
@@ -2000,8 +2060,11 @@ namespace alx {
                             const std::string& name = _n[1].to<std::string>();
                             int_32 slot = find_local(name);
                             if (slot >= 0) {
-                                if (_dst != static_cast<uint_16>(slot))
-                                    emit(bc_enc_abc(BC_MOV, _dst, static_cast<uint_16>(slot)));
+                                uint_16 s = static_cast<uint_16>(slot);
+                                if (is_ref_slot(s))
+                                    emit(bc_enc_abc(BC_GET_REF, _dst, s));
+                                else if (_dst != s)
+                                    emit(bc_enc_abc(BC_MOV, _dst, s));
                                 break;
                             }
                             upval_ref uv = find_upval(name);
@@ -2228,7 +2291,7 @@ namespace alx {
                             break;
                         }
                         if (_n[1].is<std::string>()) {
-                            emit_call_with_target(BC_CALL, _n[1], _n, 2, _dst, false);
+                            emit_call_with_target(BC_CALL, _n[1], _n, 2, _dst, true);
                         } else {
                             // Non-string callee: evaluate args then callee expression via emit_icall
                             emit_icall(_n, _dst, true);
@@ -2239,9 +2302,12 @@ namespace alx {
                     case O_TCALL: {
                         if (_n.size() < 2) {
                             emit(bc_enc_abc(BC_LOADNULL, _dst));
+                            emit(bc_enc_abc(BC_RET, _dst, 1));
                             break;
                         }
-                        emit_call_with_target(BC_TCALL, _n[1], _n, 2, _dst, false);
+                        emit_call_with_target(BC_TCALL, _n[1], _n, 2, _dst, true);
+                        // Return edge for fallback (BCF_HAS_REF or shadowed def); skipped on true TCO
+                        emit(bc_enc_abc(BC_RET, _dst, 1));
                         break;
                     }
 

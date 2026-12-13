@@ -2984,3 +2984,136 @@ TEST(gt_ascript_engine, HookInterruptEmptyBodyLoop) {
     EXPECT_EQ(err, error_type::InterruptedError);
     delete eng;
 }
+
+TEST(gt_ascript_engine, AttackRegressions_ConvFormatLexIndexReflect) {
+    auto run = [](const std::string& _code) {
+        engine* eng = engine::create();
+        bytes b(_code);
+        result r = eng->exec(bytes_view(b), "");
+        delete eng;
+        return r;
+    };
+
+    // A2: string(double, INT_MIN) must not UB-overflow on -prec
+    auto r_a2 = run("string(3.14, -2147483648);");
+    EXPECT_EQ(r_a2.error, error_type::NoError);
+
+    // B3: string(double, 1000) must not truncate at 511 bytes
+    auto r_b3 = run("string(3.14, 1000);");
+    ASSERT_EQ(r_b3.error, error_type::NoError);
+    EXPECT_EQ(r_b3.value.to<std::string>().size(), 1002u);
+
+    // B1: float() must reject trailing incomplete exponent
+    for (const char* bad : {"float(\"1e\");", "float(\"1e+\");", "float(\"1.5e\");", "float(\"1e5.\");"}) {
+        EXPECT_EQ(run(bad).error, error_type::ConvError) << bad;
+    }
+
+    // B2: string([codepoint]) must reject out-of-range code points (> 0x10FFFF) without uint32 truncation
+    EXPECT_EQ(run("string([4294967361]);").error, error_type::ConvError);
+    EXPECT_EQ(run("string([-1]);").error, error_type::ConvError);
+
+    // B4: here().col counts UTF-8 characters, not bytes
+    auto r_b4 = run("var s = \"你好\"; var h = here(); h.col;");
+    ASSERT_EQ(r_b4.error, error_type::NoError);
+    EXPECT_EQ(r_b4.value.to<int_64>(), 23);
+
+    // C1: escaped newline inside string literal still increments row
+    auto r_c1 = run("var s = \"a\\\nb\";\nvar h = here(); h.row;");
+    ASSERT_EQ(r_c1.error, error_type::NoError);
+    EXPECT_EQ(r_c1.value.to<int_64>(), 3);
+
+    // B5: non-terminal null index in index chain throws IndexError (not TypeError)
+    EXPECT_EQ(run("var v = [1, 2]; v[null][0];").error, error_type::IndexError);
+
+    // B6: @("literal")() throws NameError (not silent null)
+    for (const char* ic : {"@(\"1\")();", "@(\"true\")();", "@(\"null\")();", "@(\"-1\")();"}) {
+        EXPECT_EQ(run(ic).error, error_type::NameError) << ic;
+    }
+
+    // B7: eval / yield with too many args throws ArgError without evaluating extra args
+    auto r_b7_eval = run("var calls = 0; def side() { ++calls; return 1; }\n"
+                         "var w = \"\"; try { eval(\"1;\", map{}, side()); } catch (e) { w = e.what; }\n"
+                         "[w, calls];");
+    ASSERT_EQ(r_b7_eval.error, error_type::NoError);
+    EXPECT_EQ(r_b7_eval.value.to<varvec>()[0].to<std::string>(), "ArgError");
+    EXPECT_EQ(r_b7_eval.value.to<varvec>()[1].to<int_64>(), 0);
+
+    auto r_b7_yield = run("var calls = 0; def side() { ++calls; return 1; }\n"
+                          "var w = \"\"; try { yield(0, 1, side()); } catch (e) { w = e.what; }\n"
+                          "[w, calls];");
+    ASSERT_EQ(r_b7_yield.error, error_type::NoError);
+    EXPECT_EQ(r_b7_yield.value.to<varvec>()[0].to<std::string>(), "ArgError");
+    EXPECT_EQ(r_b7_yield.value.to<varvec>()[1].to<int_64>(), 0);
+
+    // D2-q2/q3: slice write step matches read (null -> 1, non-int -> TypeError, 0 -> ArgError)
+    auto r_sw_null = run("var v = [1, 2, 3, 4]; var st = null; v[1, 3, st] = [20, 30]; v;");
+    ASSERT_EQ(r_sw_null.error, error_type::NoError);
+    EXPECT_EQ(r_sw_null.value.to<varvec>()[1].to<int_64>(), 20);
+    EXPECT_EQ(r_sw_null.value.to<varvec>()[2].to<int_64>(), 30);
+    EXPECT_EQ(run("var v = [1, 2, 3]; v[0, 3, 1.5] = [7, 8, 9];").error, error_type::TypeError);
+    EXPECT_EQ(run("var v = [1, 2, 3]; v[0, 3, 0] = [7, 8, 9];").error, error_type::ArgError);
+
+    // D2-q5: non-int fill count throws TypeError instead of silently yielding size 0
+    EXPECT_EQ(run("[0:2.7];").error, error_type::TypeError);
+    EXPECT_EQ(run("[0:\"3\"];").error, error_type::TypeError);
+    EXPECT_EQ(run("lst[0:true];").error, error_type::TypeError);
+    EXPECT_EQ(run("[1, 2:2.5];").error, error_type::TypeError);
+    EXPECT_EQ(run("lst[1, 2:\"3\"];").error, error_type::TypeError);
+
+    // D1-q3: int() rejects whitespace, sign, or repeated 0x after base prefix
+    EXPECT_EQ(run("int(\"0x 10\");").error, error_type::ConvError);
+    EXPECT_EQ(run("int(\"0x+10\");").error, error_type::ConvError);
+    EXPECT_EQ(run("int(\"0b 10\");").error, error_type::ConvError);
+    EXPECT_EQ(run("int(\"0x0x10\");").error, error_type::ConvError);
+    EXPECT_EQ(run("int(\"0X0Xff\");").error, error_type::ConvError);
+    EXPECT_EQ(run("int(\"0o-7\");").error, error_type::ConvError);
+    EXPECT_EQ(run("int(\"0x\");").error, error_type::ConvError);
+
+    // D2-q4: string/bytes write index requires strict int (matching vec/lst)
+    EXPECT_EQ(run("var s = \"abc\"; s[1.9] = 66;").error, error_type::TypeError);
+    EXPECT_EQ(run("var b = bytes(\"abc\"); b[\"1\"] = 66;").error, error_type::TypeError);
+
+    // Uncaught throw inside nested def must keep call_able alive for stack trace formatting
+    EXPECT_EQ(run("def B() { def C() { ^xva; } C(); } B();").error, error_type::NameError);
+}
+
+TEST(gt_ascript_engine, AttackRegressions_ImportDepthAndFunctionRelease) {
+    // A3: deep import chain bounded by max_stack -> StackError (no C++ stack overflow)
+    const int depth = 16;
+    for (int i = 0; i < depth; ++i) {
+        std::ofstream ofs("alx_gt_imp_c" + std::to_string(i) + ".axc");
+        if (i + 1 < depth)
+            ofs << "import \"alx_gt_imp_c" << (i + 1) << ".axc\" as nx; var v = nx.v + 1;\n";
+        else
+            ofs << "var v = 1;\n";
+    }
+    engine* eng = engine::create();
+    eng->set_max_stack(8);
+    bytes src_a3("import \"alx_gt_imp_c0.axc\" as c0; c0.v;");
+    auto r_a3 = eng->exec(bytes_view(src_a3), "");
+    EXPECT_EQ(r_a3.error, error_type::StackError) << r_a3.value.to<std::string>("");
+    delete eng;
+    for (int i = 0; i < depth; ++i) std::remove(("alx_gt_imp_c" + std::to_string(i) + ".axc").c_str());
+
+    // B8: function-scope import is released on return so hot reload re-parses new file content
+    const std::string hot_path = "alx_gt_hot_mod.axc";
+    {
+        std::ofstream ofs(hot_path);
+        ofs << "var ver = \"V1\";\n";
+    }
+    engine* eng2 = engine::create();
+    bytes src_b8("def load_v() { import \"" + hot_path + "\" as m; return m.ver; }\nload_v();");
+    auto r1 = eng2->exec(bytes_view(src_b8), "");
+    ASSERT_EQ(r1.error, error_type::NoError);
+    EXPECT_EQ(r1.value.to<std::string>(), "V1");
+    {
+        std::ofstream ofs(hot_path);
+        ofs << "var ver = \"V2\";\n";
+    }
+    bytes src_b8_2("load_v();");
+    auto r2 = eng2->exec(bytes_view(src_b8_2), "");
+    ASSERT_EQ(r2.error, error_type::NoError);
+    EXPECT_EQ(r2.value.to<std::string>(), "V2");
+    delete eng2;
+    std::remove(hot_path.c_str());
+}

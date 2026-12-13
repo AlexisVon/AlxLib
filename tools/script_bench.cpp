@@ -1,6 +1,6 @@
 /*****************************************************************/ /**
  * \file   script_bench.cpp
- * \brief  Script engine benchmark (weights v4):
+ * \brief  Script engine benchmark (weights v5):
  *         50% end-to-end scenarios (script algorithms + AScript-style C++ primitives)
  *         + 50% microbenchmarks (bridge, call, arithmetic, containers)
  *
@@ -166,12 +166,12 @@ static void ext_str_lower(script::fwrap& fw) {
 }
 
 static void ext_map_has(script::fwrap& fw) {
-    const auto& m = fw[0].to<varmap>();
+    const auto& m = fw.ref(0).to<varmap>();
     fw.freturn(variant(m.contain(fw[1].to<std::string>())));
 }
 
 static void ext_map_keys(script::fwrap& fw) {
-    const auto& m = fw[0].to<varmap>();
+    const auto& m = fw.ref(0).to<varmap>();
     varvec res;
     for (auto it = m.begin(); it != m.end(); ++it) res.push_back(variant(it.key()));
     fw.freturn(variant(std::move(res)));
@@ -428,7 +428,7 @@ for (var i = 0; i < n; ++i) {
     seed = (seed * 1103515245 + 12345) % 2147483648;
     arr[i] = seed % 100000;
 }
-def qsort(lo, hi) {
+def qsort(&arr, lo, hi) {
     if (lo >= hi) { return; }
     var pivot = arr[(lo + hi) / 2];
     var i = lo;
@@ -444,10 +444,10 @@ def qsort(lo, hi) {
             --j;
         }
     }
-    if (lo < j) { qsort(lo, j); }
-    if (i < hi) { qsort(i, hi); }
+    if (lo < j) { qsort(arr, lo, j); }
+    if (i < hi) { qsort(arr, i, hi); }
 }
-qsort(0, arr[null] - 1);
+qsort(arr, 0, arr[null] - 1);
 var ok = 1;
 var chk = 0;
 for (var i = 0; i < arr[null]; ++i) {
@@ -592,6 +592,19 @@ static double native_ex_echo() {
     }
     sink = x;
     return (double) x;
+}
+
+__attribute__((noinline)) static void native_step_ref(int_64& acc, int_64 i) { acc += i; }
+static void (*volatile g_step_ref)(int_64&, int_64) = native_step_ref;
+
+static double native_func_ref() {
+    int_64 n = N_EX, acc = 0;
+    for (int_64 i = 0; i < n; ++i) {
+        g_step_ref(acc, i);
+        asm volatile("" : "+r"(acc));
+    }
+    sink = acc;
+    return (double) acc;
 }
 
 __attribute__((noinline)) static int_64 native_map_has_ref(
@@ -754,6 +767,15 @@ for (var i = 0; i < 100000; ++i) {
 x;
 )";
 
+static const char* S_FUNC_REF = R"(
+def step(&acc, i) { acc += i; }
+var acc = 0;
+for (var i = 0; i < 100000; ++i) {
+    step(acc, i);
+}
+acc;
+)";
+
 static const char* S_NCALL = R"(
 def echo(x) { return x; }
 var x = 0;
@@ -880,11 +902,12 @@ static std::vector<BenchCase> build_cases() {
         {"scn_qsort", BenchGroup::Scenario, S_SCN_QSORT, native_scn_qsort, 0, true, 0.0, 10},
         {"scn_pkt_fsm", BenchGroup::Scenario, S_SCN_PKT_FSM, native_scn_pkt_fsm, 0, true, 0.0, 10},
 
-        // --- Micros (14 cases = 50%) ---
-        {"ex_call0", BenchGroup::Micro, S_EX_CALL0, native_ex_call0, 0, false, 0.0, 4},
-        {"ex_echo", BenchGroup::Micro, S_EX_ECHO, native_ex_echo, 99999, true, 0.0, 5},
-        {"ex_ref", BenchGroup::Micro, S_EX_REF, native_ex_ref, 100000, true, 0.0, 5},
-        {"func_call", BenchGroup::Micro, S_FUNC_CALL, native_ex_echo, 99999, true, 0.0, 5},
+        // --- Micros (15 cases = 50%) ---
+        {"ex_call0", BenchGroup::Micro, S_EX_CALL0, native_ex_call0, 0, false, 0.0, 3},
+        {"ex_echo", BenchGroup::Micro, S_EX_ECHO, native_ex_echo, 99999, true, 0.0, 4},
+        {"ex_ref", BenchGroup::Micro, S_EX_REF, native_ex_ref, 100000, true, 0.0, 4},
+        {"func_call", BenchGroup::Micro, S_FUNC_CALL, native_ex_echo, 99999, true, 0.0, 4},
+        {"func_ref", BenchGroup::Micro, S_FUNC_REF, native_func_ref, 4999950000LL, true, 0.0, 4},
         {"ncall", BenchGroup::Micro, S_NCALL, native_ex_echo, 99999, true, 0.0, 4},
         {"fib_tail", BenchGroup::Micro, S_FIB_TAIL, native_fib_tail, 0, false, 0.0, 3},
         {"int_loop", BenchGroup::Micro, S_INT_LOOP, native_int_loop, 0, true, 0.0, 4},
@@ -1331,7 +1354,7 @@ int main(int argc, char** argv) {
         table += buf;
     };
     appendf("%s", H.c_str());
-    appendf("%s", "║  Alexis Script Benchmark v4 (50% scn + 50% micro)");
+    appendf("%s", "║  Alexis Script Benchmark v5 (50% scn + 50% micro)");
     appendf("%*s%s", (int) (W - 50), "", "║\n");
     appendf("%s", S.c_str());
     appendf(HDR, "Benchmark", "Script", "Native", "Ratio");
@@ -1470,7 +1493,7 @@ int main(int argc, char** argv) {
     printf("\n");
 
     if (filter.empty())
-        printf("%d/%d benchmarks passed (5 scenarios + 14 micros). %d rounds x %d "
+        printf("%d/%d benchmarks passed (5 scenarios + 15 micros). %d rounds x %d "
                "samples, IQR over round values, 3s sleep between rounds, compile "
                "and reset excluded from timing, verify on.\n",
                passed, total, rounds, N_PER);

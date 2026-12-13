@@ -35,7 +35,11 @@ namespace alx {
             uint_64 byte_index(variant& _parent, const variant& _key) {
                 bool is_str = _parent.is<std::string>();
                 uint_64 size = is_str ? _parent.as<std::string>().size() : _parent.as<bytes>().size();
-                int_64 i = cov_int(_key);
+                if (!_key.is<int_64>())
+                    throw script_exception{error_type::TypeError,
+                                           std::string(is_str ? "string index must be an integer"
+                                                              : "bytes index must be an integer")};
+                int_64 i = _key.to<int_64>();
                 if (i == -1) i = static_cast<int_64>(size) - 1;
                 if (i < 0 || static_cast<uint_64>(i) >= size)
                     throw script_exception{error_type::IndexError,
@@ -258,8 +262,12 @@ namespace alx {
 
             _fv = eval_bound(_tree[2]);
             _tv = eval_bound(_tree[3]);
-            _step = _tree[4].is<int_64>() ? _tree[4].to<int_64>()
-                                          : cov_int(walker::eval_arg(_tree[4], _w));
+            variant sv = eval_bound(_tree[4]);
+            if (sv.null()) _step = 1;
+            else if (!sv.is<int_64>())
+                throw script_exception{error_type::TypeError,
+                                       std::string("slice step must be an integer")};
+            else _step = sv.to<int_64>();
 
             if (_step == 0)
                 throw script_exception{error_type::ArgError,
@@ -1157,12 +1165,32 @@ namespace alx {
                 }
                 if (v1.is<double>()) {
                     double val = v1.to<double>();
-                    int prec = static_cast<int>(cov_int(_args[1]));
+                    int_64 raw_prec = cov_int(_args[1]);
                     char buf[512];
-                    if (prec == 0) snprintf(buf, sizeof(buf), "%.0f", val);
-                    else if (prec > 0) snprintf(buf, sizeof(buf), "%.*f", prec, val);
-                    else snprintf(buf, sizeof(buf), "%.*g", -prec, val);
-                    return variant(std::string(buf));
+                    int needed = 0;
+                    if (raw_prec == 0) {
+                        needed = snprintf(buf, sizeof(buf), "%.0f", val);
+                    } else if (raw_prec > 0) {
+                        constexpr int_64 k_max_fprec = 65536;
+                        int prec = static_cast<int>(raw_prec > k_max_fprec ? k_max_fprec : raw_prec);
+                        needed = snprintf(buf, sizeof(buf), "%.*f", prec, val);
+                        if (needed >= static_cast<int>(sizeof(buf))) {
+                            std::string out(static_cast<size_t>(needed), '\0');
+                            snprintf(&out[0], out.size() + 1, "%.*f", prec, val);
+                            return variant(std::move(out));
+                        }
+                    } else {
+                        uint_64 abs_p = static_cast<uint_64>(0) - static_cast<uint_64>(raw_prec);
+                        int prec = static_cast<int>(abs_p > 1024u ? 1024u : abs_p);
+                        needed = snprintf(buf, sizeof(buf), "%.*g", prec, val);
+                        if (needed >= static_cast<int>(sizeof(buf))) {
+                            std::string out(static_cast<size_t>(needed), '\0');
+                            snprintf(&out[0], out.size() + 1, "%.*g", prec, val);
+                            return variant(std::move(out));
+                        }
+                    }
+                    if (needed < 0) return variant(std::string());
+                    return variant(std::string(buf, static_cast<size_t>(needed)));
                 }
             }
             if (v1.is<bytes>() || v1.is<int_64>() || v1.is<double>())

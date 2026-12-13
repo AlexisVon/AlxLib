@@ -348,3 +348,24 @@ TEST(gt_ascript_context, Call_DoesNotCreateItsPath) {
     }
     EXPECT_EQ(h.w.m_root.m_store.find("m")->to<varmap>().size(), 0u) << "the lookup created a stub";
 }
+
+TEST(gt_ascript_context, FwrapEntryRefThrowsContextError) {
+    data_store st;
+    fwrap_load fl(&st);
+    fwrap_create fc(&st);
+    fwrap_teardown ft(&st);
+    for (fwrap* fw : {static_cast<fwrap*>(&fl), static_cast<fwrap*>(&fc), static_cast<fwrap*>(&ft)}) {
+        try {
+            (void) fw->is_ref(0);
+            FAIL() << "is_ref must throw ContextError outside native";
+        } catch (const script_exception& e) {
+            EXPECT_EQ(e.type, error_type::ContextError);
+        }
+        try {
+            (void) fw->ref(0);
+            FAIL() << "ref must throw ContextError outside native";
+        } catch (const script_exception& e) {
+            EXPECT_EQ(e.type, error_type::ContextError);
+        }
+    }
+}

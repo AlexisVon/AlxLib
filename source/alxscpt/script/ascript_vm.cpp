@@ -85,6 +85,7 @@ namespace alx {
                     ic.local_def_ver = _vm.ic->local_def_ver;
                     ic.ent = ent;
                     ic.ca = ca;
+                    ic.meta_argc = 0xFF;
                 }
                 return ca;
             }
@@ -110,14 +111,14 @@ namespace alx {
                 if (!_vm.frames.empty()) _vm.frames.back().pc = (_pc & 0x0FFFFFFFu) + 1;
                 variant* p = _w.state.var_ptr(_name);
                 if (p && ent && _proto->uid) {
-                    auto& data = ent->m_store.m_data;
-                    if (p >= data.data() && p < data.data() + data.size()) {
+                    size_t idx = 0;
+                    if (ent->m_store.find_idx(_name, idx) == p) {
                         vm_ic_var& ic = _vm.ic->ic_var[vm_ic_slot(_proto, _pc)];
                         ic.proto_id = _proto->uid;
                         ic.pc = _pc;
                         ic.ent = ent;
                         ic.scope_ver = _w.state.scope_ver;
-                        ic.slot_idx = static_cast<uint_32>(p - data.data());
+                        ic.slot_idx = static_cast<uint_32>(idx);
                     }
                 }
                 return p;
@@ -215,6 +216,15 @@ namespace alx {
                                        std::string("lexical parent frame out of order")};
             }
 
+            ALX_FCINL variant* vm_frame_slot_ptr(const vm_state& _vm, const vm_frame& _f,
+                                                 uint_16 _slot) {
+                if (_slot < _f.ref_count) {
+                    variant* rp = _vm.ref_ptrs[_f.ref_base + _slot];
+                    if (rp) return rp;
+                }
+                return &_f.regs[_slot];
+            }
+
             ALX_FCINL variant* vm_upval_ptr(vm_state& _vm, uint_16 _depth, uint_16 _slot) {
                 int_32 fi = static_cast<int_32>(_vm.frames.size()) - 1;
                 for (uint_16 d = 0; d < _depth; ++d) {
@@ -225,7 +235,7 @@ namespace alx {
                 }
                 const vm_frame& target = _vm.frames[fi];
                 if (_slot >= target.reg_count) vm_upval_oob();
-                return &target.regs[_slot];
+                return vm_frame_slot_ptr(_vm, target, _slot);
             }
 
             ALX_FCINL variant* vm_inc_var_target(walker& _w, vm_state& _vm,
@@ -722,11 +732,18 @@ namespace alx {
                         new varmap::const_iterator(stored.container.to<varmap>().cbegin()));
             }
 
+            ALX_FCINL int_64 vm_fill_count(const variant& _v) {
+                if (!_v.is<int_64>())
+                    throw script_exception{error_type::TypeError,
+                                           std::string("fill count must be an integer")};
+                return _v.to<int_64>();
+            }
+
             ALX_NOINL variant vm_op_new_vec(walker& _w, variant* _base, uint_16 _c,
                                             uint_8 _f_mode) {
                 varvec res;
                 if (_f_mode == 2) {
-                    int_64 count = _base[1].to<int_64>();
+                    int_64 count = vm_fill_count(_base[1]);
                     if (_w.m_cfg.max_vecfill > 0 && count > 0 &&
                         static_cast<size_t>(count) > _w.m_cfg.max_vecfill)
                         throw script_exception{error_type::ResourceError,
@@ -739,7 +756,7 @@ namespace alx {
                     res.reserve(_c);
                     for (uint_16 i = 0; i < _c; ++i) res.push_back(std::move(_base[i]));
                     if (_f_mode == 1) {
-                        int_64 count = _base[_c].to<int_64>();
+                        int_64 count = vm_fill_count(_base[_c]);
                         if (_w.m_cfg.max_vecfill > 0 && count > 0 &&
                             static_cast<size_t>(count) > _w.m_cfg.max_vecfill)
                             throw script_exception{error_type::ResourceError,
@@ -758,7 +775,7 @@ namespace alx {
                                             uint_8 _f_mode) {
                 varlst res;
                 if (_f_mode == 2) {
-                    int_64 count = _base[1].to<int_64>();
+                    int_64 count = vm_fill_count(_base[1]);
                     if (_w.m_cfg.max_vecfill > 0 && count > 0 &&
                         static_cast<size_t>(count) > _w.m_cfg.max_vecfill)
                         throw script_exception{error_type::ResourceError,
@@ -767,7 +784,7 @@ namespace alx {
                 } else {
                     for (uint_16 i = 0; i < _c; ++i) res.push_back(std::move(_base[i]));
                     if (_f_mode == 1) {
-                        int_64 count = _base[_c].to<int_64>();
+                        int_64 count = vm_fill_count(_base[_c]);
                         if (_w.m_cfg.max_vecfill > 0 && count > 0 &&
                             static_cast<size_t>(count) > _w.m_cfg.max_vecfill)
                             throw script_exception{error_type::ResourceError,
@@ -1155,6 +1172,12 @@ namespace alx {
                 }
             }
 
+            ALX_NOINL void vm_clear_frame_handles(const vm_frame& _f, uint_16 _from = 0) {
+                for (uint_16 i = _from; i < _f.reg_count; ++i) {
+                    if (_f.regs[i].is<anyptr>()) _f.regs[i] = variant();
+                }
+            }
+
             struct vm_exec_guard {
                 walker& w;
                 vm_state& vm;
@@ -1162,6 +1185,7 @@ namespace alx {
                 vm_state* prev_state_vm;
                 vm_reg_mark saved_reg_mark;
                 size_t saved_frames;
+                size_t saved_refs;
                 size_t saved_scopes;
                 impl_import* saved_current;
                 bool committed = false;
@@ -1169,6 +1193,7 @@ namespace alx {
                 vm_exec_guard(walker& _w, vm_state& _vm)
                     : w(_w), vm(_vm), prev_active_vm(_w.m_active_vm), prev_state_vm(_w.state.vm),
                       saved_reg_mark(_vm.regs.mark()), saved_frames(_vm.frames.size()),
+                      saved_refs(_vm.ref_ptrs.size()),
                       saved_scopes(_w.state.frames->size()), saved_current(_w.state.current) {
                     w.m_active_vm = &vm;
                     w.state.vm = &vm;
@@ -1177,11 +1202,13 @@ namespace alx {
                 ~vm_exec_guard() {
                     w.m_active_vm = prev_active_vm;
                     w.state.vm = prev_state_vm;
-                    // Keep w.state.frames and register slots alive on uncaught throw until run_entry formats the trace
+                    // Keep w.state.frames and register slots alive on uncaught throw until run_entry formats the trace;
+                    // run_entry's vm_trim_guard calls trim_idle() afterward to release any remaining handle slots.
                     if (!committed) w.state.current = saved_current;
                     vm_trim_aux(vm, saved_scopes);
                     if (!vm.iters.empty()) vm_trim_iters(vm, saved_frames);
                     vm.frames.resize(saved_frames);
+                    vm.ref_ptrs.resize(saved_refs);
                     if (saved_frames == 0 && committed) {
                         vm.regs.trim_idle();
                     } else {
@@ -1190,20 +1217,47 @@ namespace alx {
                 }
             };
 
+            ALX_FCINL void vm_check_script_arg_ref(const variant* _vp) {
+                if (_vp->is<anyptr>()) {
+                    const anyptr& ap = _vp->to<anyptr>();
+                    if (anyptr_ex<call_able>::as(ap))
+                        throw script_exception{error_type::TypeError,
+                                               std::string("function cannot be read as a value")};
+                    if (anyptr_ex<link_area>::as(ap))
+                        throw script_exception{error_type::TypeError,
+                                               std::string("link area cannot be copied")};
+                }
+            }
+
             // Bind parameters directly into R[0..pcnt-1] for def functions; returns bound bitmask
             ALX_FCINL uint_64 vm_bind_clean_params(const bc_proto* _proto,
                                                    const std::string& _func_name, bool _tco,
                                                    variant* _dst_regs, variant* _args,
                                                    size_t _argc, impl_import* _ent,
                                                    const varmap* _spread_map = nullptr,
-                                                   bool _has_vec_spread = false) {
+                                                   bool _has_vec_spread = false,
+                                                   variant* const* _arg_refs = nullptr,
+                                                   variant** _dst_ref_ptrs = nullptr) {
                 const size_t pcnt = _proto->params.size();
-                if (!_spread_map && !_has_vec_spread && _argc == pcnt) {
-                    for (size_t i = 0; i < pcnt; ++i) {
-                        vm_move_fast(_dst_regs[i], std::move(_args[i]));
-                        if (_dst_regs[i].is<anyptr>()) bind_owner(_dst_regs[i], _ent);
+                const bool has_ref = (_proto->flags & BCF_HAS_REF) != 0;
+                if (!has_ref && !_spread_map && !_has_vec_spread && _argc == pcnt) {
+                    if (!_arg_refs) {
+                        for (size_t i = 0; i < pcnt; ++i) {
+                            vm_move_fast(_dst_regs[i], std::move(_args[i]));
+                            if (_dst_regs[i].is<anyptr>()) bind_owner(_dst_regs[i], _ent);
+                        }
+                    } else {
+                        for (size_t i = 0; i < pcnt; ++i) {
+                            if (_arg_refs[i]) {
+                                vm_check_script_arg_ref(_arg_refs[i]);
+                                vm_copy_fast(_dst_regs[i], *_arg_refs[i]);
+                            } else {
+                                vm_move_fast(_dst_regs[i], std::move(_args[i]));
+                            }
+                            if (_dst_regs[i].is<anyptr>()) bind_owner(_dst_regs[i], _ent);
+                        }
                     }
-                    return pcnt == 64 ? ~uint_64(0) : ((uint_64(1) << pcnt) - 1);
+                    return pcnt >= 64 ? ~uint_64(0) : ((uint_64(1) << pcnt) - 1);
                 }
 
                 const char* tag = _tco ? "Tail call: " : "";
@@ -1215,24 +1269,63 @@ namespace alx {
                 const size_t eff_argc = _argc > pcnt ? pcnt : _argc;
                 uint_64 mask = 0;
                 for (size_t i = 0; i < eff_argc; ++i) {
-                    _dst_regs[i] = std::move(_args[i]);
+                    const bool is_ref =
+                        has_ref && i < _proto->param_flags.size() &&
+                        (_proto->param_flags[i] & BCPF_IS_REF) != 0;
+                    if (is_ref) {
+                        variant* rp = _arg_refs ? _arg_refs[i] : nullptr;
+                        if (!rp)
+                            throw script_exception{
+                                error_type::ArgError,
+                                std::string("Reference parameter '&") + _proto->params[i] +
+                                    "' requires a variable" +
+                                    (_func_name.empty() ? "" : " in " + _func_name)};
+                        vm_check_script_arg_ref(rp);
+                        _dst_ref_ptrs[i] = rp;
+                        if (i < 64) mask |= (uint_64(1) << i);
+                        continue;
+                    }
+                    if (_dst_ref_ptrs) _dst_ref_ptrs[i] = nullptr;
+                    if (_arg_refs && _arg_refs[i]) {
+                        vm_check_script_arg_ref(_arg_refs[i]);
+                        vm_copy_fast(_dst_regs[i], *_arg_refs[i]);
+                    } else {
+                        vm_move_fast(_dst_regs[i], std::move(_args[i]));
+                    }
                     if (_dst_regs[i].is<anyptr>()) bind_owner(_dst_regs[i], _ent);
-                    mask |= (uint_64(1) << i);
+                    if (i < 64) mask |= (uint_64(1) << i);
                 }
 
                 size_t spread_used = 0;
                 if (_has_vec_spread) spread_used = eff_argc;
                 for (size_t i = eff_argc; i < pcnt; ++i) {
+                    const bool is_ref =
+                        has_ref && i < _proto->param_flags.size() &&
+                        (_proto->param_flags[i] & BCPF_IS_REF) != 0;
+                    if (is_ref) {
+                        if (_spread_map && _spread_map->peek(_proto->params[i]))
+                            throw script_exception{
+                                error_type::ArgError,
+                                std::string("Reference parameter '&") + _proto->params[i] +
+                                    "' requires a variable" +
+                                    (_func_name.empty() ? "" : " in " + _func_name)};
+                        throw script_exception{error_type::ArgError,
+                                               std::string(tag) + "Missing argument: " +
+                                                   _proto->params[i] +
+                                                   (_func_name.empty() ? "" : " for " + _func_name)};
+                    }
+                    if (_dst_ref_ptrs) _dst_ref_ptrs[i] = nullptr;
                     if (_spread_map) {
                         if (const variant* sv = _spread_map->peek(_proto->params[i])) {
                             _dst_regs[i] = *sv;
                             if (_dst_regs[i].is<anyptr>()) bind_owner(_dst_regs[i], _ent);
-                            mask |= (uint_64(1) << i);
+                            if (i < 64) mask |= (uint_64(1) << i);
                             ++spread_used;
                             continue;
                         }
                     }
-                    if (i >= _proto->param_has_def.size() || !_proto->param_has_def[i])
+                    if (i >= _proto->param_flags.size() ||
+                        (_proto->param_flags[i] & BCPF_HAS_DEF) == 0)
                         throw script_exception{error_type::ArgError,
                                                std::string(tag) + "Missing argument: " +
                                                    _proto->params[i] +
@@ -1246,38 +1339,72 @@ namespace alx {
                 return mask;
             }
 
-            void vm_expand_val_args(const varvec& _meta, variant* _src,
-                                    std::vector<variant>& _out, const varmap*& _out_map,
-                                    bool& _has_vec_spread) {
+            void vm_expand_val_args(walker& _w, vm_state& _vm, const vm_frame& _cf,
+                                    const varvec& _meta, variant* _src,
+                                    std::vector<variant>& _out, std::vector<variant*>& _out_refs,
+                                    const varmap*& _out_map, bool& _has_vec_spread) {
                 _out.clear();
+                _out_refs.clear();
                 _out.reserve(_meta.size());
+                _out_refs.reserve(_meta.size());
                 _out_map = nullptr;
                 _has_vec_spread = false;
                 for (size_t i = 0; i < _meta.size(); ++i) {
-                    if (_meta[i].is<int_64>() && _meta[i].to<int_64>() == 1) {
-                        const variant& v = _src[i];
-                        if (v.is<varvec>()) {
-                            _has_vec_spread = true;
-                            const auto& vec = v.to<varvec>();
-                            for (size_t j = 0; j < vec.size(); ++j) _out.push_back(vec[j]);
-                        } else if (v.is<varlst>()) {
-                            _has_vec_spread = true;
-                            const auto& lst = v.to<varlst>();
-                            for (const auto& e : lst) _out.push_back(e);
-                        } else if (v.is<varmap>()) {
-                            _out_map = &v.to<varmap>();
+                    const variant& m = _meta[i];
+                    if (m.is<std::string>()) {
+                        const std::string& vname = m.to<std::string>();
+                        variant* vp = _w.state.var_ptr(vname);
+                        if (!vp)
+                            throw script_exception{error_type::NameError,
+                                                   std::string("Undefined: ") + vname};
+                        vm_check_script_arg_ref(vp);
+                        _out.emplace_back();
+                        _out_refs.push_back(vp);
+                    } else if (m.is<int_64>()) {
+                        int_64 tag = m.to<int_64>();
+                        if (tag == 1) {
+                            const variant& v = _src[i];
+                            if (v.is<varvec>()) {
+                                _has_vec_spread = true;
+                                const auto& vec = v.to<varvec>();
+                                for (size_t j = 0; j < vec.size(); ++j) {
+                                    _out.push_back(vec[j]);
+                                    _out_refs.push_back(nullptr);
+                                }
+                            } else if (v.is<varlst>()) {
+                                _has_vec_spread = true;
+                                const auto& lst = v.to<varlst>();
+                                for (const auto& e : lst) {
+                                    _out.push_back(e);
+                                    _out_refs.push_back(nullptr);
+                                }
+                            } else if (v.is<varmap>()) {
+                                _out_map = &v.to<varmap>();
+                            } else {
+                                throw script_exception{
+                                    error_type::TypeError,
+                                    std::string("spread []: expected vec, lst, or map")};
+                            }
+                        } else if (tag >= 2) {
+                            variant* vp =
+                                vm_frame_slot_ptr(_vm, _cf, static_cast<uint_16>(tag - 2));
+                            vm_check_script_arg_ref(vp);
+                            _out.emplace_back();
+                            _out_refs.push_back(vp);
                         } else {
-                            throw script_exception{error_type::TypeError,
-                                                   std::string("spread []: expected vec, lst, or map")};
+                            _out.push_back(std::move(_src[i]));
+                            _out_refs.push_back(nullptr);
                         }
                     } else {
                         _out.push_back(std::move(_src[i]));
+                        _out_refs.push_back(nullptr);
                     }
                 }
             }
 
             void vm_build_arg_buf(variant* _src, size_t _argc, const varvec* _meta,
-                                  walker::call_arg_buf& _out, variant* _regs = nullptr) {
+                                  walker::call_arg_buf& _out, const vm_state* _vm = nullptr,
+                                  const vm_frame* _cf = nullptr) {
                 if (!_meta) {
                     _out.reserve(_argc);
                     for (size_t i = 0; i < _argc; ++i) {
@@ -1300,9 +1427,9 @@ namespace alx {
                         if (tag == 1) {
                             ca.kind = walker::call_arg::V_UNPACK;
                             ca.val = std::move(_src[i]);
-                        } else if (tag >= 2 && _regs) {
+                        } else if (tag >= 2 && _vm && _cf) {
                             ca.kind = walker::call_arg::V_REF;
-                            ca.ref = &_regs[static_cast<uint_16>(tag - 2)];
+                            ca.ref = vm_frame_slot_ptr(*_vm, *_cf, static_cast<uint_16>(tag - 2));
                         } else {
                             ca.kind = walker::call_arg::V_VALUE;
                             ca.val = std::move(_src[i]);
@@ -1369,7 +1496,9 @@ namespace alx {
                               "4-bit arg index tag in vm_var_ptr_ic requires INLINE_CAP <= 16");
                 if (n <= walker::call_arg_buf::INLINE_CAP) {
                     variant* ptrs[walker::call_arg_buf::INLINE_CAP];
+                    uint_64 ref_mask = 0;
                     bool has_spread = false;
+                    const vm_frame& cf = _vm.frames.back();
                     for (size_t i = 0; i < n; ++i) {
                         if (meta[i].is<int_64>()) {
                             int_64 tag = meta[i].to<int_64>();
@@ -1379,7 +1508,8 @@ namespace alx {
                                 has_spread = true;
                                 break;
                             } else {
-                                ptrs[i] = &_R[static_cast<uint_16>(tag - 2)];
+                                ptrs[i] = vm_frame_slot_ptr(_vm, cf, static_cast<uint_16>(tag - 2));
+                                ref_mask |= (uint_64(1) << i);
                             }
                         } else {
                             const std::string& vname = meta[i].to<std::string>();
@@ -1388,18 +1518,19 @@ namespace alx {
                             variant* vp = vm_var_ptr_ic(_w, _vm, _proto, ic_pc, vname);
                             if (!vp) vm_throw_undef(vname);
                             ptrs[i] = vp;
+                            ref_mask |= (uint_64(1) << i);
                         }
                     }
                     if (!has_spread) {
                         fwrap_native fw(n ? ptrs : nullptr, n, &_R[_a],
-                                        &_w.state.current->m_store, &_w);
+                                        &_w.state.current->m_store, &_w, ref_mask);
                         _handler(fw);
                         if (!fw.returned() && !_R[_a].null()) _R[_a] = variant();
                         return;
                     }
                 }
                 walker::call_arg_buf ab;
-                vm_build_arg_buf(_R + _a + 1, n, &meta, ab, _R);
+                vm_build_arg_buf(_R + _a + 1, n, &meta, ab, &_vm, &_vm.frames.back());
                 _R[_a] = walker::invoke_extend(_w, pkg[0].to<std::string>(), ab);
             }
 
@@ -1500,23 +1631,119 @@ namespace alx {
                 const varvec& pkg = _kc.to<varvec>();
                 const std::string& func_name = pkg[0].to<std::string>();
                 if (func_name.empty()) vm_throw_undef_func(func_name);
+                const varvec& meta = pkg[1].to<varvec>();
+                const size_t n = meta.size();
+                _vm.frames.back().pc = _pc;
+
+                variant* ref_sbuf[walker::call_arg_buf::INLINE_CAP];
                 std::vector<variant> expanded;
+                std::vector<variant*> expanded_refs;
+                variant* arg_ptr = nullptr;
+                variant* const* ref_ptr = nullptr;
+                size_t argc = 0;
                 const varmap* spread_map = nullptr;
                 bool has_vec_spread = false;
-                vm_expand_val_args(pkg[1].to<varvec>(), _R + _a + 1, expanded, spread_map,
-                                   has_vec_spread);
-                variant* arg_ptr = expanded.empty() ? nullptr : expanded.data();
-                const size_t argc = expanded.size();
+                bool used_inline = false;
+
+                bool all_reg_or_val = (n <= 8);
+                uint_8 fast_ref_bits = 0;
+                uint_16 fast_slots[8] = {};
+
+                if (n <= walker::call_arg_buf::INLINE_CAP) {
+                    bool has_spread = false;
+                    const vm_frame& cf = _vm.frames.back();
+                    for (size_t i = 0; i < n; ++i) {
+                        if (meta[i].is<int_64>()) {
+                            int_64 tag = meta[i].to<int_64>();
+                            if (tag == 0) {
+                                ref_sbuf[i] = nullptr;
+                            } else if (tag == 1) {
+                                has_spread = true;
+                                all_reg_or_val = false;
+                                break;
+                            } else {
+                                uint_16 slot = static_cast<uint_16>(tag - 2);
+                                variant* vp = vm_frame_slot_ptr(_vm, cf, slot);
+                                vm_check_script_arg_ref(vp);
+                                ref_sbuf[i] = vp;
+                                if (all_reg_or_val) {
+                                    fast_ref_bits |= static_cast<uint_8>(1u << i);
+                                    fast_slots[i] = slot;
+                                }
+                            }
+                        } else if (meta[i].is<std::string>()) {
+                            all_reg_or_val = false;
+                            const std::string& vname = meta[i].to<std::string>();
+                            uint_32 ic_pc = (_pc - 1) | (static_cast<uint_32>(i & 0xFu) << 28);
+                            variant* vp = vm_var_ptr_ic(_w, _vm, _proto, ic_pc, vname);
+                            if (!vp) vm_throw_undef(vname);
+                            vm_check_script_arg_ref(vp);
+                            ref_sbuf[i] = vp;
+                        } else {
+                            all_reg_or_val = false;
+                            ref_sbuf[i] = nullptr;
+                        }
+                    }
+                    if (!has_spread) {
+                        arg_ptr = _R + _a + 1;
+                        ref_ptr = n ? ref_sbuf : nullptr;
+                        argc = n;
+                        used_inline = true;
+                    }
+                }
+                if (!used_inline) {
+                    all_reg_or_val = false;
+                    vm_expand_val_args(_w, _vm, _vm.frames.back(), meta, _R + _a + 1, expanded,
+                                       expanded_refs, spread_map, has_vec_spread);
+                    arg_ptr = expanded.empty() ? nullptr : expanded.data();
+                    ref_ptr = expanded_refs.empty() ? nullptr : expanded_refs.data();
+                    argc = expanded.size();
+                }
 
                 const call_able* ca = vm_find_def_ic(_w, _vm, _proto, _pc - 1, func_name);
                 if (!ca) vm_throw_undef_func(func_name);
 
-                if (_is_tcall && ca == _vm.frames.back().callee && ca->is_bc()) {
+                // Populate fast meta IC when all args are rvalues/local slots and match callee arity/refs
+                if (all_reg_or_val && ca->is_bc() && ca->home == -1 && ca->home_vm == -1 &&
+                    _proto->uid && argc == ca->m_proto->params.size()) {
+                    const bc_proto* cp = ca->m_proto;
+                    bool ref_ok = true;
+                    if (cp->flags & BCF_HAS_REF) {
+                        for (size_t i = 0; i < argc; ++i) {
+                            if ((cp->param_flags[i] & BCPF_IS_REF) &&
+                                !((fast_ref_bits >> i) & 1u)) {
+                                ref_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ref_ok) {
+                        vm_ic_call& ic = _vm.ic->ic_call[vm_ic_slot(_proto, _pc - 1)];
+                        if (ic.proto_id == _proto->uid && ic.pc == _pc - 1 &&
+                            ic.ent == _w.state.current &&
+                            ic.local_def_ver == _vm.ic->local_def_ver && ic.ca == ca) {
+                            ic.meta_argc = static_cast<uint_8>(argc);
+                            ic.ref_bits = fast_ref_bits;
+                            for (size_t i = 0; i < argc; ++i) ic.slots[i] = fast_slots[i];
+                        }
+                    }
+                }
+
+                if (_is_tcall && ca == _vm.frames.back().callee && ca->is_bc() &&
+                    !(ca->m_proto->flags & BCF_HAS_REF)) {
                     vm_frame& cf = _vm.frames.back();
                     if (!_vm.iters.empty()) vm_trim_iters(_vm, _vm.frames.size() - 1);
+                    // Materialize any live local slots into disjoint arg buffer before TCO overwrites R[0..pcnt-1]
+                    if (ref_ptr) {
+                        for (size_t i = 0; i < argc; ++i) {
+                            if (ref_ptr[i]) vm_copy_fast(arg_ptr[i], *ref_ptr[i]);
+                        }
+                    }
                     cf.param_mask = vm_bind_clean_params(_proto, "", true, _R, arg_ptr, argc,
                                                          _w.state.current, spread_map,
                                                          has_vec_spread);
+                    if (_proto->flags & BCF_HAS_HANDLES)
+                        vm_clear_frame_handles(cf, static_cast<uint_16>(_proto->params.size()));
                     if (_slow_step ? !_w.checkpoint()
                                    : _w.m_interrupted.load(std::memory_order_relaxed))
                         return -1;
@@ -1534,9 +1761,25 @@ namespace alx {
                     _vm.frames.back().ret_reg = _a;
                     vm_reg_mark rmark = _vm.regs.mark();
                     variant* new_regs = _vm.regs.alloc(callee_p->max_regs);
-                    uint_64 bound_mask = vm_bind_clean_params(callee_p, func_name, false, new_regs,
-                                                              arg_ptr, argc, _w.state.current,
-                                                              spread_map, has_vec_spread);
+                    const uint_32 ref_base = static_cast<uint_32>(_vm.ref_ptrs.size());
+                    uint_16 ref_cnt = 0;
+                    variant** dst_ref_ptrs = nullptr;
+                    if (callee_p->flags & BCF_HAS_REF) {
+                        ref_cnt = static_cast<uint_16>(callee_p->params.size());
+                        _vm.ref_ptrs.resize(ref_base + ref_cnt, nullptr);
+                        dst_ref_ptrs = _vm.ref_ptrs.data() + ref_base;
+                    }
+                    uint_64 bound_mask = 0;
+                    try {
+                        bound_mask = vm_bind_clean_params(callee_p, func_name, false, new_regs,
+                                                          arg_ptr, argc, _w.state.current,
+                                                          spread_map, has_vec_spread, ref_ptr,
+                                                          dst_ref_ptrs);
+                    } catch (...) {
+                        _vm.regs.rewind(rmark);
+                        _vm.ref_ptrs.resize(ref_base);
+                        throw;
+                    }
                     vm_frame nf;
                     nf.mod = ca->m_mod;
                     nf.proto = callee_p;
@@ -1548,6 +1791,8 @@ namespace alx {
                     nf.reg_count = callee_p->max_regs;
                     nf.ret_reg = 0;
                     nf.scope_depth = pre_scope;
+                    nf.ref_count = ref_cnt;
+                    nf.ref_base = ref_base;
                     nf.ent = _w.state.current;
                     nf.is_clean = true;
                     _vm.frames.push_back(std::move(nf));
@@ -1556,8 +1801,8 @@ namespace alx {
                 return 0;
             }
 
-            ALX_NOINL variant vm_op_ncall(walker& _w, const variant& _kc, uint_8 _f,
-                                          variant* _args, variant* _regs = nullptr) {
+            ALX_NOINL variant vm_op_ncall(walker& _w, const vm_state& _vm, const vm_frame& _cf,
+                                          const variant& _kc, uint_8 _f, variant* _args) {
                 const varvec* dot_ast = nullptr;
                 walker::call_arg_buf ab;
                 if (!(_f & 0x80u)) {
@@ -1567,7 +1812,7 @@ namespace alx {
                     const varvec& pkg = _kc.to<varvec>();
                     dot_ast = &pkg[0].to<varvec>();
                     const varvec& meta = pkg[1].to<varvec>();
-                    vm_build_arg_buf(_args, meta.size(), &meta, ab, _regs);
+                    vm_build_arg_buf(_args, meta.size(), &meta, ab, &_vm, &_cf);
                 }
                 return walker::invoke_dot(resolve_dot(*dot_ast, _w.state, 0), _w, ab);
             }
@@ -1598,6 +1843,7 @@ namespace alx {
                                     ic.local_def_ver = _vm.ic->local_def_ver;
                                     ic.ent = ent;
                                     ic.ca = found;
+                                    ic.meta_argc = 0xFF;
                                     ca = found;
                                 }
                             }
@@ -1607,11 +1853,14 @@ namespace alx {
                 if (ca) {
                     bool fast_ok = true;
                     variant* arg_ptr = _R + _a + 1;
+                    variant* ref_sbuf[walker::call_arg_buf::INLINE_CAP];
+                    variant* const* ref_ptr = nullptr;
                     size_t argc = _f;
                     if (has_meta) {
                         const varvec& meta = _kc.to<varvec>()[1].to<varvec>();
                         argc = meta.size();
                         if (argc <= walker::call_arg_buf::INLINE_CAP) {
+                            const vm_frame& cf = _vm.frames.back();
                             for (size_t i = 0; i < argc; ++i) {
                                 if (meta[i].is<int_64>()) {
                                     int_64 tag = meta[i].to<int_64>();
@@ -1619,27 +1868,26 @@ namespace alx {
                                         fast_ok = false;
                                         break;
                                     } else if (tag >= 2) {
-                                        const variant& src = _R[static_cast<uint_16>(tag - 2)];
-                                        if (src.is<anyptr>() &&
-                                            anyptr_ex<call_able>::as(src.to<anyptr>())) {
-                                            fast_ok = false;
-                                            break;
-                                        }
-                                        vm_copy_fast(_R[_a + 1 + i], src);
+                                        ref_sbuf[i] = vm_frame_slot_ptr(
+                                            _vm, cf, static_cast<uint_16>(tag - 2));
+                                    } else {
+                                        ref_sbuf[i] = nullptr;
                                     }
-                                } else {
+                                } else if (meta[i].is<std::string>()) {
                                     const std::string& vname = meta[i].to<std::string>();
                                     uint_32 ic_pc =
                                         (_pc - 1) | (static_cast<uint_32>(i & 0xFu) << 28);
                                     variant* vp = vm_var_ptr_ic(_w, _vm, _proto, ic_pc, vname);
-                                    if (!vp || (vp->is<anyptr>() &&
-                                                anyptr_ex<call_able>::as(vp->to<anyptr>()))) {
+                                    if (!vp) {
                                         fast_ok = false;
                                         break;
                                     }
-                                    vm_copy_fast(_R[_a + 1 + i], *vp);
+                                    ref_sbuf[i] = vp;
+                                } else {
+                                    ref_sbuf[i] = nullptr;
                                 }
                             }
+                            if (fast_ok && argc > 0) ref_ptr = ref_sbuf;
                         } else {
                             fast_ok = false;
                         }
@@ -1658,12 +1906,23 @@ namespace alx {
 
                         vm_reg_mark rmark = _vm.regs.mark();
                         variant* new_regs = _vm.regs.alloc(callee_p->max_regs);
+                        const uint_32 ref_base = static_cast<uint_32>(_vm.ref_ptrs.size());
+                        uint_16 ref_cnt = 0;
+                        variant** dst_ref_ptrs = nullptr;
+                        if (callee_p->flags & BCF_HAS_REF) {
+                            ref_cnt = static_cast<uint_16>(callee_p->params.size());
+                            _vm.ref_ptrs.resize(ref_base + ref_cnt, nullptr);
+                            dst_ref_ptrs = _vm.ref_ptrs.data() + ref_base;
+                        }
                         uint_64 bound_mask = 0;
                         try {
                             bound_mask = vm_bind_clean_params(callee_p, callee_p->name, false,
-                                                              new_regs, arg_ptr, argc, ent);
+                                                              new_regs, arg_ptr, argc, ent,
+                                                              nullptr, false, ref_ptr,
+                                                              dst_ref_ptrs);
                         } catch (...) {
                             _vm.regs.rewind(rmark);
+                            _vm.ref_ptrs.resize(ref_base);
                             throw;
                         }
                         vm_frame nf;
@@ -1677,6 +1936,8 @@ namespace alx {
                         nf.reg_count = callee_p->max_regs;
                         nf.ret_reg = 0;
                         nf.scope_depth = pre_scope;
+                        nf.ref_count = ref_cnt;
+                        nf.ref_base = ref_base;
                         nf.ent = ent;
                         nf.is_clean = true;
                         _vm.frames.push_back(std::move(nf));
@@ -1684,18 +1945,19 @@ namespace alx {
                     }
                 }
                 _vm.frames.back().pc = _pc;
-                _R[_a] = vm_op_ncall(_w, _kc, _f, _R + _a + 1, _R);
+                _R[_a] = vm_op_ncall(_w, _vm, _vm.frames.back(), _kc, _f, _R + _a + 1);
                 return 0;
             }
 
-            ALX_NOINL variant vm_op_icall(walker& _w, const varvec& _meta,
-                                          variant&& _name_val, variant* _args, bool _value_call) {
+            ALX_NOINL variant vm_op_icall(walker& _w, const vm_state& _vm, const vm_frame& _cf,
+                                          const varvec& _meta, variant&& _name_val, variant* _args,
+                                          bool _value_call) {
                 if (_value_call)
                     throw script_exception{error_type::NameError,
                                            std::string("not a function: ") +
                                                type_name_script(_name_val)};
                 walker::call_arg_buf ab;
-                vm_build_arg_buf(_args, _meta.size(), &_meta, ab);
+                vm_build_arg_buf(_args, _meta.size(), &_meta, ab, &_vm, &_cf);
 
                 std::string path;
                 if (_name_val.is<std::string>()) path = _name_val.to<std::string>();
@@ -1744,7 +2006,8 @@ namespace alx {
                                            std::string("Indirect call: invalid path '") + path +
                                                "'"};
                 }
-                return variant();
+                throw script_exception{error_type::NameError,
+                                       std::string("Indirect call: invalid path '") + path + "'"};
             }
 
             ALX_NOINL void vm_op_import_link(walker& _w, const varvec& _pair, bool _is_link,
@@ -1759,6 +2022,11 @@ namespace alx {
 
             ALX_NOINL variant vm_op_yield(walker& _w, const variant* _args, uint_16 _argc) {
                 varvec node;
+                if (_argc > 2) {
+                    node.resize(4);
+                    node[0] = variant(static_cast<OPTYPE>(O_YIELD));
+                    return walker::op_yield(node, _w);
+                }
                 node.push_back(variant(static_cast<OPTYPE>(O_YIELD)));
                 for (uint_16 i = 0; i < _argc; ++i) node.push_back(_args[i]);
                 return walker::op_yield(node, _w);
@@ -1817,7 +2085,15 @@ namespace alx {
                         const bc_handler& h = handlers[hi];
                         if (fault_pc < h.pc_start || fault_pc >= h.pc_end) continue;
 
-                        if (fi < _vm.frames.size()) _vm.regs.rewind(_vm.frames[fi].reg_mark);
+                        if (fi < _vm.frames.size()) {
+                            for (size_t pi = _vm.frames.size(); pi > fi; --pi) {
+                                const vm_frame& pf = _vm.frames[pi - 1];
+                                if (pf.is_clean && pf.proto && (pf.proto->flags & BCF_HAS_HANDLES))
+                                    vm_clear_frame_handles(pf);
+                            }
+                            _vm.regs.rewind(_vm.frames[fi].reg_mark);
+                            _vm.ref_ptrs.resize(_vm.frames[fi].ref_base);
+                        }
                         _vm.frames.resize(fi);
                         if (!_vm.iters.empty()) vm_trim_iters(_vm, fi);
                         if (f.is_clean) {
@@ -2003,6 +2279,10 @@ namespace alx {
                     &&L_BC_ADDI,
                     &&L_BC_JMP_CMP,
                     &&L_BC_JMP_CMPI,
+                    &&L_BC_GET_REF,
+                    &&L_BC_SET_REF,
+                    &&L_BC_ASS_REF,
+                    &&L_BC_INC_REF,
                 };
                 static_assert(sizeof(dispatch_tbl) / sizeof(dispatch_tbl[0]) == BC_OP_COUNT, "dispatch_tbl size mismatch");
 #endif
@@ -2541,14 +2821,28 @@ namespace alx {
                                 : R[bc_get_a(ins)] = vm_op_new_map(R + bc_get_b(ins), bc_get_c(ins));
                             VM_NEXT();
 
-                            VM_OP(BC_INDEX_GET)
-                                : vm_index_get_fast(R[bc_get_a(ins)], R[bc_get_b(ins)],
-                                                    R[bc_get_c(ins)]);
+                            VM_OP(BC_INDEX_GET) : {
+                                const uint_8 f = bc_get_f(ins);
+                                const variant& key = R[bc_get_c(ins)];
+                                if ((f & 2u) && key.null())
+                                    vm_throw_err(error_type::IndexError,
+                                                 "null index only allowed as terminal");
+                                const variant& cont =
+                                    (f & 1u)
+                                        ? *vm_frame_slot_ptr(_vm, _vm.frames.back(), bc_get_b(ins))
+                                        : R[bc_get_b(ins)];
+                                vm_index_get_fast(R[bc_get_a(ins)], cont, key);
+                            }
                             VM_NEXT();
 
-                            VM_OP(BC_INDEX_SET)
-                                : vm_index_set_fast(R[bc_get_a(ins)], R[bc_get_b(ins)],
-                                                    R[bc_get_c(ins)], _w.state.current, ovf);
+                            VM_OP(BC_INDEX_SET) : {
+                                variant& cont =
+                                    bc_get_f(ins) != 0
+                                        ? *vm_frame_slot_ptr(_vm, _vm.frames.back(), bc_get_a(ins))
+                                        : R[bc_get_a(ins)];
+                                vm_index_set_fast(cont, R[bc_get_b(ins)], R[bc_get_c(ins)],
+                                                  _w.state.current, ovf);
+                            }
                             VM_NEXT();
 
                             VM_OP(BC_GET_INDEX_VAR) : {
@@ -2575,7 +2869,12 @@ namespace alx {
                                 const uint_8 f = bc_get_f(ins);
                                 variant* elem = nullptr;
                                 if ((f & 0x80u) == 0) {
-                                    elem = vm_index_lvalue(&R[bc_get_b(ins)], R[bc_get_c(ins)]);
+                                    variant* cp =
+                                        (f & 0x20u)
+                                            ? vm_frame_slot_ptr(_vm, _vm.frames.back(),
+                                                                bc_get_b(ins))
+                                            : &R[bc_get_b(ins)];
+                                    elem = vm_index_lvalue(cp, R[bc_get_c(ins)]);
                                 } else {
                                     const std::string& name =
                                         consts[bc_get_bx(ins)].to<std::string>();
@@ -2583,7 +2882,7 @@ namespace alx {
                                     if (!pv) vm_throw_undef(name);
                                     elem = vm_index_lvalue(pv, R[a + 1]);
                                 }
-                                vm_apply_ass_slot(elem, static_cast<bc_ass_op>(f & 0x3Fu), R[a],
+                                vm_apply_ass_slot(elem, static_cast<bc_ass_op>(f & 0x1Fu), R[a],
                                                   ovf);
                                 if ((f & 0x40u) == 0) vm_copy_fast(R[a], *elem);
                             }
@@ -2594,7 +2893,12 @@ namespace alx {
                                 const uint_8 f = bc_get_f(ins);
                                 variant* elem = nullptr;
                                 if ((f & 0x80u) == 0) {
-                                    elem = vm_index_lvalue(&R[bc_get_b(ins)], R[bc_get_c(ins)]);
+                                    variant* cp =
+                                        (f & 0x20u)
+                                            ? vm_frame_slot_ptr(_vm, _vm.frames.back(),
+                                                                bc_get_b(ins))
+                                            : &R[bc_get_b(ins)];
+                                    elem = vm_index_lvalue(cp, R[bc_get_c(ins)]);
                                 } else {
                                     const std::string& name =
                                         consts[bc_get_bx(ins)].to<std::string>();
@@ -2636,6 +2940,116 @@ namespace alx {
                                 const uint_8 f = bc_get_f(ins);
                                 const variant& kc = consts[bc_get_bx(ins)];
                                 if (f & 0x80u) {
+                                    if (proto->uid) {
+                                        const vm_ic_call& ic =
+                                            _vm.ic->ic_call[vm_ic_slot(proto, pc - 1)];
+                                        if (ic.proto_id == proto->uid && ic.pc == pc - 1 &&
+                                            ic.ent == _w.state.current &&
+                                            ic.local_def_ver == _vm.ic->local_def_ver &&
+                                            ic.meta_argc != 0xFF) {
+                                            const call_able* ca = ic.ca;
+                                            const bc_proto* callee_p = ca->m_proto;
+                                            const uint_8 argc = ic.meta_argc;
+                                            const uint_8 rb = ic.ref_bits;
+                                            vm_frame& cf = _vm.frames.back();
+                                            if (is_tcall && ca == cf.callee &&
+                                                !(callee_p->flags & BCF_HAS_REF)) {
+                                                if (!_vm.iters.empty())
+                                                    vm_trim_iters(_vm, _vm.frames.size() - 1);
+                                                for (uint_8 i = 0; i < argc; ++i) {
+                                                    if ((rb >> i) & 1u)
+                                                        vm_copy_fast(R[a + 1 + i],
+                                                                     *vm_frame_slot_ptr(
+                                                                         _vm, cf, ic.slots[i]));
+                                                }
+                                                for (uint_8 i = 0; i < argc; ++i) {
+                                                    vm_move_fast(R[i], std::move(R[a + 1 + i]));
+                                                    if (R[i].is<anyptr>())
+                                                        bind_owner(R[i], _w.state.current);
+                                                }
+                                                cf.param_mask = (uint_64(1) << argc) - 1;
+                                                if (callee_p->flags & BCF_HAS_HANDLES)
+                                                    vm_clear_frame_handles(cf, argc);
+                                                if (slow_step ? !_w.checkpoint()
+                                                              : _w.m_interrupted.load(
+                                                                    std::memory_order_relaxed))
+                                                    return variant();
+                                                pc = 0;
+                                                VM_NEXT();
+                                            }
+                                            if (slow_step ? !_w.checkpoint()
+                                                          : _w.m_interrupted.load(
+                                                                std::memory_order_relaxed))
+                                                return variant();
+                                            if (_w.m_cfg.max_stack > 0 &&
+                                                _vm.frames.size() >= _w.m_cfg.max_stack)
+                                                vm_throw_err(error_type::StackError,
+                                                             "stack overflow");
+                                            const uint_16 pre_scope =
+                                                static_cast<uint_16>(_w.state.frames->size());
+                                            cf.pc = pc;
+                                            cf.ret_reg = a;
+                                            vm_reg_mark rmark = _vm.regs.mark();
+                                            variant* new_regs = _vm.regs.alloc(callee_p->max_regs);
+                                            const uint_32 ref_base =
+                                                static_cast<uint_32>(_vm.ref_ptrs.size());
+                                            uint_16 ref_cnt = 0;
+                                            if (!(callee_p->flags & BCF_HAS_REF)) {
+                                                for (uint_8 i = 0; i < argc; ++i) {
+                                                    if ((rb >> i) & 1u)
+                                                        vm_copy_fast(new_regs[i],
+                                                                     *vm_frame_slot_ptr(
+                                                                         _vm, cf, ic.slots[i]));
+                                                    else
+                                                        vm_move_fast(new_regs[i],
+                                                                     std::move(R[a + 1 + i]));
+                                                    if (new_regs[i].is<anyptr>())
+                                                        bind_owner(new_regs[i], _w.state.current);
+                                                }
+                                            } else {
+                                                ref_cnt = argc;
+                                                _vm.ref_ptrs.resize(ref_base + ref_cnt, nullptr);
+                                                variant** dst_rp = _vm.ref_ptrs.data() + ref_base;
+                                                const uint_8* pf = callee_p->param_flags.data();
+                                                for (uint_8 i = 0; i < argc; ++i) {
+                                                    if (pf[i] & BCPF_IS_REF) {
+                                                        dst_rp[i] = vm_frame_slot_ptr(
+                                                            _vm, cf, ic.slots[i]);
+                                                    } else {
+                                                        if ((rb >> i) & 1u)
+                                                            vm_copy_fast(new_regs[i],
+                                                                         *vm_frame_slot_ptr(
+                                                                             _vm, cf,
+                                                                             ic.slots[i]));
+                                                        else
+                                                            vm_move_fast(new_regs[i],
+                                                                         std::move(R[a + 1 + i]));
+                                                        if (new_regs[i].is<anyptr>())
+                                                            bind_owner(new_regs[i],
+                                                                       _w.state.current);
+                                                    }
+                                                }
+                                            }
+                                            vm_frame nf;
+                                            nf.mod = ca->m_mod;
+                                            nf.proto = callee_p;
+                                            nf.callee = ca;
+                                            nf.regs = new_regs;
+                                            nf.reg_mark = rmark;
+                                            nf.pc = 0;
+                                            nf.param_mask = (uint_64(1) << argc) - 1;
+                                            nf.reg_count = callee_p->max_regs;
+                                            nf.ret_reg = 0;
+                                            nf.scope_depth = pre_scope;
+                                            nf.ref_count = ref_cnt;
+                                            nf.ref_base = ref_base;
+                                            nf.ent = _w.state.current;
+                                            nf.is_clean = true;
+                                            _vm.frames.push_back(std::move(nf));
+                                            sync_frame();
+                                            VM_NEXT();
+                                        }
+                                    }
                                     int st = vm_call_meta(_w, _vm, proto, pc, R, a, is_tcall,
                                                           slow_step, kc);
                                     if (st < 0) return variant();
@@ -2651,13 +3065,17 @@ namespace alx {
 
                                 variant* arg_ptr = R + a + 1;
                                 const size_t argc = f;
-                                if (is_tcall && ca == _vm.frames.back().callee && ca->is_bc()) {
+                                if (is_tcall && ca == _vm.frames.back().callee && ca->is_bc() &&
+                                    !(ca->m_proto->flags & BCF_HAS_REF)) {
                                     vm_frame& cf = _vm.frames.back();
                                     if (!_vm.iters.empty())
                                         vm_trim_iters(_vm, _vm.frames.size() - 1);
                                     cf.param_mask = vm_bind_clean_params(proto, "", true, R,
                                                                          arg_ptr, argc,
                                                                          _w.state.current);
+                                    if (proto->flags & BCF_HAS_HANDLES)
+                                        vm_clear_frame_handles(
+                                            cf, static_cast<uint_16>(proto->params.size()));
                                     if (slow_step ? !_w.checkpoint()
                                                   : _w.m_interrupted.load(std::memory_order_relaxed))
                                         return variant();
@@ -2678,9 +3096,25 @@ namespace alx {
 
                                     vm_reg_mark rmark = _vm.regs.mark();
                                     variant* new_regs = _vm.regs.alloc(callee_p->max_regs);
-                                    uint_64 bound_mask = vm_bind_clean_params(
-                                        callee_p, func_name, false, new_regs, arg_ptr, argc,
-                                        _w.state.current);
+                                    const uint_32 ref_base = static_cast<uint_32>(_vm.ref_ptrs.size());
+                                    uint_16 ref_cnt = 0;
+                                    variant** dst_ref_ptrs = nullptr;
+                                    if (callee_p->flags & BCF_HAS_REF) {
+                                        ref_cnt = static_cast<uint_16>(callee_p->params.size());
+                                        _vm.ref_ptrs.resize(ref_base + ref_cnt, nullptr);
+                                        dst_ref_ptrs = _vm.ref_ptrs.data() + ref_base;
+                                    }
+                                    uint_64 bound_mask = 0;
+                                    try {
+                                        bound_mask = vm_bind_clean_params(
+                                            callee_p, func_name, false, new_regs, arg_ptr, argc,
+                                            _w.state.current, nullptr, false, nullptr,
+                                            dst_ref_ptrs);
+                                    } catch (...) {
+                                        _vm.regs.rewind(rmark);
+                                        _vm.ref_ptrs.resize(ref_base);
+                                        throw;
+                                    }
                                     vm_frame nf;
                                     nf.mod = ca->m_mod;
                                     nf.proto = callee_p;
@@ -2692,6 +3126,8 @@ namespace alx {
                                     nf.reg_count = callee_p->max_regs;
                                     nf.ret_reg = 0;
                                     nf.scope_depth = pre_scope;
+                                    nf.ref_count = ref_cnt;
+                                    nf.ref_base = ref_base;
                                     nf.ent = _w.state.current;
                                     nf.is_clean = true;
                                     _vm.frames.push_back(std::move(nf));
@@ -2767,7 +3203,8 @@ namespace alx {
                             VM_OP(BC_ICALL) : {
                                 const uint_16 a = bc_get_a(ins);
                                 _vm.frames.back().pc = pc;
-                                R[a] = vm_op_icall(_w, consts[bc_get_bx(ins)].to<varvec>(),
+                                R[a] = vm_op_icall(_w, _vm, _vm.frames.back(),
+                                                   consts[bc_get_bx(ins)].to<varvec>(),
                                                    std::move(R[a]), R + a + 1, bc_get_f(ins) != 0);
                             }
                             VM_NEXT();
@@ -2923,6 +3360,42 @@ namespace alx {
                             }
                             VM_NEXT();
 
+                            VM_OP(BC_GET_REF) : {
+                                variant* p =
+                                    vm_frame_slot_ptr(_vm, _vm.frames.back(), bc_get_b(ins));
+                                variant& dst = R[bc_get_a(ins)];
+                                vm_copy_fast(dst, *p);
+                                if (dst.is<anyptr>()) bind_owner(dst, _w.state.current);
+                            }
+                            VM_NEXT();
+
+                            VM_OP(BC_SET_REF) : {
+                                variant* p =
+                                    vm_frame_slot_ptr(_vm, _vm.frames.back(), bc_get_b(ins));
+                                vm_copy_fast(*p, R[bc_get_a(ins)]);
+                                if (p->is<anyptr>()) bind_owner(*p, _w.state.current);
+                            }
+                            VM_NEXT();
+
+                            VM_OP(BC_ASS_REF) : {
+                                const uint_16 a = bc_get_a(ins);
+                                const uint_8 f = bc_get_f(ins);
+                                variant* p =
+                                    vm_frame_slot_ptr(_vm, _vm.frames.back(), bc_get_b(ins));
+                                vm_apply_ass_slot(p, static_cast<bc_ass_op>(f & 0x3Fu), R[a], ovf);
+                                if ((f & 0x40u) == 0) vm_copy_fast(R[a], *p);
+                            }
+                            VM_NEXT();
+
+                            VM_OP(BC_INC_REF) : {
+                                const uint_8 f = bc_get_f(ins);
+                                variant* p =
+                                    vm_frame_slot_ptr(_vm, _vm.frames.back(), bc_get_b(ins));
+                                vm_inc_dec_slot(p, R[bc_get_a(ins)], (f & 1u) != 0, (f & 2u) != 0,
+                                                ovf);
+                            }
+                            VM_NEXT();
+
                             VM_OP(BC_UNPACK) : vm_throw_err(error_type::TypeError,
                                                             "spread [] is not a value");
 
@@ -2931,6 +3404,7 @@ namespace alx {
                                 const uint_16 ret_src = bc_get_a(ins);
                                 const vm_frame finished = _vm.frames.back();
                                 _vm.frames.pop_back();
+                                if (finished.ref_count > 0) _vm.ref_ptrs.resize(finished.ref_base);
                                 if (!finished.is_clean) {
                                     while (_w.state.frames->size() > finished.scope_depth)
                                         _w.state.pop_frame();
@@ -2943,6 +3417,9 @@ namespace alx {
 
                                 if (_vm.frames.size() == _base_frame) {
                                     variant ret = has_val ? std::move(R[ret_src]) : variant();
+                                    if (finished.is_clean && finished.proto &&
+                                        (finished.proto->flags & BCF_HAS_HANDLES))
+                                        vm_clear_frame_handles(finished);
                                     _vm.regs.rewind(finished.reg_mark);
                                     return ret;
                                 }
@@ -2950,6 +3427,9 @@ namespace alx {
                                 sync_frame();
                                 if (src_p) vm_move_fast(R[_vm.frames.back().ret_reg], std::move(*src_p));
                                 else R[_vm.frames.back().ret_reg] = variant();
+                                if (finished.is_clean && finished.proto &&
+                                    (finished.proto->flags & BCF_HAS_HANDLES))
+                                    vm_clear_frame_handles(finished);
                                 _vm.regs.rewind(finished.reg_mark);
                             }
                             VM_NEXT();
@@ -3041,7 +3521,7 @@ namespace alx {
             const uint_32 qpc = use_home_pc ? lookup_pc : (f.pc > 0 ? f.pc - 1 : 0);
             int_32 slot = f.proto->find_local_at(_name, qpc);
             if (slot >= 0 && static_cast<uint_16>(slot) < f.reg_count) {
-                _out = &f.regs[slot];
+                _out = vm_frame_slot_ptr(*_vm, f, static_cast<uint_16>(slot));
                 return 1;
             }
             if (f.callee && f.callee->home_vm >= 0) {
@@ -3197,6 +3677,7 @@ namespace alx {
         f.reg_count = proto->max_regs;
         f.ret_reg = 0;
         f.scope_depth = static_cast<uint_16>(_w.state.frames->size());
+        f.ref_base = static_cast<uint_32>(_vm.ref_ptrs.size());
         f.ent = _w.state.current;
         _vm.frames.push_back(std::move(f));
 
@@ -3212,7 +3693,8 @@ namespace alx {
 
     static variant vm_call_def_impl(walker& _w, impl_import* _ent, const call_able* _ca,
                                     const std::string& _func_name, variant* _args, size_t _argc,
-                                    const varmap* _spread_map, bool _has_vec_spread) {
+                                    const varmap* _spread_map, bool _has_vec_spread,
+                                    variant* const* _arg_refs = nullptr) {
         if (!_w.m_vm) _w.m_vm = new vm_state();
         vm_state& vm = *_w.m_vm;
         vm_exec_guard guard(_w, vm);
@@ -3224,10 +3706,19 @@ namespace alx {
 
         vm_reg_mark rmark = vm.regs.mark();
         variant* regs = vm.regs.alloc(callee_p->max_regs);
+        const uint_32 ref_base = static_cast<uint_32>(vm.ref_ptrs.size());
+        uint_16 ref_cnt = 0;
+        variant** dst_ref_ptrs = nullptr;
+        if (callee_p->flags & BCF_HAS_REF) {
+            ref_cnt = static_cast<uint_16>(callee_p->params.size());
+            vm.ref_ptrs.resize(ref_base + ref_cnt, nullptr);
+            dst_ref_ptrs = vm.ref_ptrs.data() + ref_base;
+        }
 
         impl_import* saved_ent = _w.state.current;
         uint_64 bound_mask = vm_bind_clean_params(callee_p, _func_name, false, regs, _args, _argc,
-                                                  _ent, _spread_map, _has_vec_spread);
+                                                  _ent, _spread_map, _has_vec_spread, _arg_refs,
+                                                  dst_ref_ptrs);
         _w.state.current = _ent;
 
         vm_frame nf;
@@ -3241,6 +3732,8 @@ namespace alx {
         nf.reg_count = callee_p->max_regs;
         nf.ret_reg = 0;
         nf.scope_depth = pre_scope;
+        nf.ref_count = ref_cnt;
+        nf.ref_base = ref_base;
         nf.ent = _ent;
         nf.is_clean = true;
         vm.frames.push_back(std::move(nf));
@@ -3259,7 +3752,9 @@ namespace alx {
     variant vm_call_def(walker& _w, impl_import* _ent, const call_able* _ca,
                         const std::string& _func_name, walker::call_arg_buf& _args) {
         std::vector<variant> vals;
+        std::vector<variant*> refs;
         vals.reserve(_args.size());
+        refs.reserve(_args.size());
         const varmap* spread_map = nullptr;
         bool has_vec_spread = false;
         for (size_t i = 0; i < _args.size(); ++i) {
@@ -3268,11 +3763,17 @@ namespace alx {
                 if (a.val.is<varvec>()) {
                     has_vec_spread = true;
                     const auto& vec = a.val.to<varvec>();
-                    for (size_t j = 0; j < vec.size(); ++j) vals.push_back(vec[j]);
+                    for (size_t j = 0; j < vec.size(); ++j) {
+                        vals.push_back(vec[j]);
+                        refs.push_back(nullptr);
+                    }
                 } else if (a.val.is<varlst>()) {
                     has_vec_spread = true;
                     const auto& lst = a.val.to<varlst>();
-                    for (const auto& e : lst) vals.push_back(e);
+                    for (const auto& e : lst) {
+                        vals.push_back(e);
+                        refs.push_back(nullptr);
+                    }
                 } else if (a.val.is<varmap>()) {
                     spread_map = &a.val.to<varmap>();
                 } else {
@@ -3284,16 +3785,19 @@ namespace alx {
                 if (!p)
                     throw script_exception{error_type::NameError,
                                            std::string("Undefined: ") + *a.name};
-                vals.push_back(*p);
+                vals.emplace_back();
+                refs.push_back(p);
             } else if (a.kind == walker::call_arg::V_REF) {
-                vals.push_back(*a.ref);
+                vals.emplace_back();
+                refs.push_back(a.ref);
             } else {
                 vals.push_back(std::move(a.val));
+                refs.push_back(nullptr);
             }
         }
         return vm_call_def_impl(_w, _ent, _ca, _func_name,
                                 vals.empty() ? nullptr : vals.data(), vals.size(), spread_map,
-                                has_vec_spread);
+                                has_vec_spread, refs.empty() ? nullptr : refs.data());
     }
 
 }

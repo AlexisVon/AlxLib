@@ -442,6 +442,19 @@ namespace alx {
              */
             virtual variant& operator[](size_t _i) const = 0;
 
+            /// True when argument _i aliases a live script variable (bare variable name).
+            /// Throws IndexError when _i is past the last argument.
+            virtual bool is_ref(size_t _i) const = 0;
+
+            /**
+             * \brief Argument _i, requiring a live script variable alias
+             *
+             * Throws IndexError when _i is past the last argument, or ArgError when argument _i
+             * is not a reference (rvalue / expression / container element / spread). Uses a
+             * default message when _err is null or empty.
+             */
+            virtual variant& ref(size_t _i, const char* _err = nullptr) const = 0;
+
             /// Set the return value
             virtual void freturn(const variant& _v) = 0;
             /// Set the return value, moving _v in

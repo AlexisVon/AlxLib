@@ -1,6 +1,6 @@
-# Script Benchmark — Maintenance Rules (v4)
+# Script Benchmark — Maintenance Rules (v5)
 
-Pre-v4 (1.x–2.0.0, weights v1–v3) history is archived in [bench.old.md](bench.old.md).
+Pre-v5 (1.x–2.1.0, weights v1–v4) history is archived in [bench.old.md](bench.old.md).
 
 ## Test environment
 
@@ -15,19 +15,20 @@ Pre-v4 (1.x–2.0.0, weights v1–v3) history is archived in [bench.old.md](benc
 - **Two-level round sampling**: 5 rounds by default (`--rounds M`), 3s sleep between rounds; each round takes 5 samples per case (IQR mean), then IQR mean across rounds; GEOMEAN is computed last.
 - **Verification**: every case verifies its script return value against the native implementation (or known constant); mismatches report `MISMATCH`.
 - **Anti-optimisation**: volatile loop bounds, `noinline` helpers, volatile function pointers for bare call comparisons, and inline asm barriers prevent the C++ compiler from folding or eliminating native work.
-- **Weighted GEOMEAN (v4)**: `exp(Σ wᵢ·ln rᵢ / Σ wᵢ)` reported as `total/scn/micro`:
-  - **Scenarios (50%)**: 5 end-to-end tasks combining script-layer algorithms/control flow with AScript-style lightweight C++ `$extend` primitives (`str_*`, `map_*`, `math_*`, `hash_crc32c`) while using kernel syntax for built-in container operations (`v[null]`, `v[null] = x`, `remove v[-1]`, `b[i]`, `m[k]`).
-  - **Micros (50%)**: 14 single-dimension benchmarks covering bridge calls (0-arg, value, bare-name by-ref), script calls (`def`, `.ncall`, tail recursion), arithmetic/recursion, and containers/strings.
+- **Weighted GEOMEAN (v5)**: `exp(Σ wᵢ·ln rᵢ / Σ wᵢ)` reported as `total/scn/micro`:
+  - **Scenarios (50%)**: 5 end-to-end tasks combining script-layer algorithms/control flow (including `&arr` reference parameter passing in `scn_qsort`) with AScript-style lightweight C++ `$extend` primitives (`str_*`, `map_*`, `math_*`, `hash_crc32c`) while using kernel syntax for built-in container operations (`v[null]`, `v[null] = x`, `remove v[-1]`, `b[i]`, `m[k]`).
+  - **Micros (50%)**: 15 single-dimension benchmarks covering bridge calls (0-arg, value, bare-name `fwrap::ref()`), script calls (`def`, `def &x`, `.ncall`, tail recursion), arithmetic/recursion, and containers/strings.
 
-**Usage weights (v4)**:
+**Usage weights (v5)**:
 
 | Scenario (50%) | Weight | | Micro (50%) | Weight |
 |---|---:|-|---|---:|
-| `scn_kv_log` | 10% | | `ex_call0` | 4% |
-| `scn_rule_score` | 10% | | `ex_echo` | 5% |
-| `scn_grid_sim` | 10% | | `ex_ref` | 5% |
-| `scn_qsort` | 10% | | `func_call` | 5% |
-| `scn_pkt_fsm` | 10% | | `ncall` | 4% |
+| `scn_kv_log` | 10% | | `ex_call0` | 3% |
+| `scn_rule_score` | 10% | | `ex_echo` | 4% |
+| `scn_grid_sim` | 10% | | `ex_ref` | 4% |
+| `scn_qsort` | 10% | | `func_call` | 4% |
+| `scn_pkt_fsm` | 10% | | `func_ref` | 4% |
+| | | | `ncall` | 4% |
 | | | | `fib_tail` | 3% |
 | | | | `int_loop` | 4% |
 | | | | `float_arith` | 4% |
@@ -51,12 +52,7 @@ Pre-v4 (1.x–2.0.0, weights v1–v3) history is archived in [bench.old.md](benc
 
 **Units**: each cell is `script/native` (us); `GEOMEAN` is `total/scn/micro` weighted ratio.
 
-| version | GEOMEAN | scn_kv_log | scn_rule_score | scn_grid_sim | scn_qsort | scn_pkt_fsm | ex_call0 | ex_echo | ex_ref | func_call | ncall | fib_tail | int_loop | float_arith | fib(28) | vec_access | foreach | map_access | dot_access | string_concat |
-|---------|---------|------------|----------------|--------------|-----------|-------------|----------|---------|--------|-----------|-------|----------|----------|-------------|---------|------------|---------|------------|------------|---------------|
-| 2.1.0 (5bf8b16) | 61.8/83.5/45.8 | 7068/583 | 9277/47 | 10231/40 | 4640/318 | 12348/27 | 2499/97 | 4483/95 | 16202/308 | 4310/97 | 9397/98 | 2424/30 | 5390/108 | 2972/85 | 32197/585 | 3376/21 | 2874/20 | 2498/277 | 3971/826 | 7606/94 |
-| 2.1.0 (063b4ae+opt1) | 59.5/83.2/42.5 | 7315/589 | 9517/47 | 10528/38 | 4305/323 | 11773/28 | 2909/97 | 4483/95 | 9156/314 | 4378/99 | 5534/97 | 2414/30 | 5616/109 | 3024/86 | 32976/590 | 3698/20 | 3037/20 | 2651/288 | 4096/833 | 7633/94 |
-| 2.1.0 (85bc7a2+opt2) | 58.4/84.7/40.3 | 8136/594 | 8835/45 | 10803/39 | 4285/323 | 11961/27 | 2763/96 | 4419/96 | 9169/315 | 4334/96 | 5201/98 | 2298/30 | 5541/108 | 2863/85 | 31773/597 | 3734/27 | 3058/20 | 2609/278 | 2290/846 | 7675/91 |
-| 2.1.0 (c4589cb+opt3) | 56.3/78.9/40.1 | 8017/595 | 7306/47 | 10674/38 | 4198/323 | 11030/28 | 2826/97 | 4525/97 | 7707/315 | 4462/97 | 5228/99 | 2302/31 | 5457/109 | 2938/86 | 32540/607 | 3664/22 | 3002/20 | 2680/283 | 2287/843 | 7558/91 |
-| 2.1.0 (7dc0a50+opt4) | 54.1/73.6/39.8 | 7291/592 | 6982/47 | 10397/41 | 4014/324 | 10399/28 | 2694/95 | 4196/96 | 7777/312 | 4240/96 | 5267/97 | 2383/30 | 5268/108 | 2853/84 | 31719/597 | 3612/22 | 2983/20 | 2582/276 | 2379/845 | 7585/94 |
-| 2.1.0 (115b003+opt5) | 35.7/39.7/32.1 | 4443/592 | 3183/46 | 3874/38 | 3869/324 | 4249/27 | 2003/96 | 3065/95 | 6821/312 | 3390/97 | 3781/98 | 2523/30 | 3650/111 | 2443/85 | 32088/605 | 2926/22 | 2007/20 | 2124/276 | 2142/841 | 7613/93 |
-| 2.1.0 (fe165b3+opt6) | 32.6/37.4/28.4 | 4037/609 | 2900/47 | 3966/37 | 3533/318 | 4085/28 | 2004/95 | 2862/96 | 6482/315 | 3467/98 | 3616/97 | 2175/30 | 3314/109 | 2234/83 | 32235/598 | 2760/21 | 1881/20 | 2065/280 | 2054/849 | 1178/95 |
+| version | GEOMEAN | scn_kv_log | scn_rule_score | scn_grid_sim | scn_qsort | scn_pkt_fsm | ex_call0 | ex_echo | ex_ref | func_call | func_ref | ncall | fib_tail | int_loop | float_arith | fib(28) | vec_access | foreach | map_access | dot_access | string_concat |
+|---------|---------|------------|----------------|--------------|-----------|-------------|----------|---------|--------|-----------|----------|-------|----------|----------|-------------|---------|------------|---------|------------|------------|---------------|
+| 2.1.4 (f094e2c+ref) | 36.2/40.5/32.3 | 4666/604 | 2945/45 | 4452/37 | 3333/313 | 4460/27 | 1582/90 | 2905/94 | 6025/305 | 3884/96 | 5690/176 | 3984/94 | 3272/28 | 4555/104 | 2584/83 | 35853/610 | 3106/21 | 2369/20 | 2130/273 | 2112/811 | 1169/94 |
+| 2.2.0 | 37.4/41.0/34.0 | 4386/585 | 3013/46 | 4783/38 | 3550/311 | 4449/27 | 1643/96 | 3241/95 | 6122/309 | 4014/95 | 6105/173 | 4335/96 | 3176/29 | 4868/105 | 2874/82 | 36829/607 | 3440/21 | 2596/20 | 2243/275 | 2272/808 | 1166/94 |

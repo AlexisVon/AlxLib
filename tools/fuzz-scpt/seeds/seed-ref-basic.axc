@@ -1,0 +1,18 @@
+// Copyright (c) 2026 AlexisVon
+// Reference parameters: scalar ops, double aliasing, foreach, exception unwind, container mutation.
+def inc(&x) { x += 1; ++x; x++; --x; x--; }
+def swap(&a, &b) { var t = a; a = b; b = t; }
+def both(&x, &y) { x = 10; var s = y; y += 5; return [s, x, y]; }
+def last_of(&out, arr) { for (out : arr) {} }
+def boom(&x) { x = 42; throw "e"; x = 99; }
+def mut_c(&v, &m) { v[0] = 9; v[1] += 2; ++v[2]; remove v[3]; m.k = "ok"; m["n"] += 1; remove m.d; }
+
+var a = 1; var b = 2;
+inc(a); swap(a, b);
+var r1 = both(a, a);
+last_of(b, [3, 7, 11]);
+try { boom(a); } catch (e) {}
+var v = [1, 2, 3, 4];
+var m = map{"k": "no", "n": 5, "d": 1};
+mut_c(v, m);
+[a, b, r1, v, m];

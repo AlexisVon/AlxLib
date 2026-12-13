@@ -393,7 +393,7 @@ namespace alx {
             for (size_t pi = 0; pi < _mod.protos.size(); ++pi) {
                 const bc_proto& p = _mod.protos[pi];
                 if (p.params.size() > 0xFFFFu || p.locals.size() > 0xFFFFu) return false;
-                if (!p.param_has_def.empty() && p.param_has_def.size() != p.params.size())
+                if (!p.param_flags.empty() && p.param_flags.size() != p.params.size())
                     return false;
                 if (p.consts.size() > BC_MAX_CONSTS) return false;
                 if (p.code.size() > 0xFFFFFFFFu || p.lines.size() > 0xFFFFFFFFu ||
@@ -407,7 +407,7 @@ namespace alx {
                 w.write_u16(static_cast<uint_16>(p.params.size()));
                 for (size_t i = 0; i < p.params.size(); ++i) {
                     if (!w.write_str(p.params[i])) return false;
-                    w.write_u8(p.param_has_def.empty() ? 0 : (p.param_has_def[i] ? 1 : 0));
+                    w.write_u8(p.param_flags.empty() ? 0 : p.param_flags[i]);
                 }
 
                 w.write_u16(static_cast<uint_16>(p.locals.size()));
@@ -477,10 +477,13 @@ namespace alx {
                 uint_16 param_cnt = 0;
                 if (!r.read_u16(param_cnt) || param_cnt > r.remaining() / 5) return false;
                 p.params.resize(param_cnt);
-                p.param_has_def.resize(param_cnt);
+                p.param_flags.resize(param_cnt);
                 for (uint_16 i = 0; i < param_cnt; ++i) {
-                    if (!r.read_str(p.params[i]) || !r.read_u8(p.param_has_def[i])) return false;
-                    if (p.param_has_def[i] > 1) return false;
+                    if (!r.read_str(p.params[i]) || !r.read_u8(p.param_flags[i])) return false;
+                    uint_8 pf = p.param_flags[i];
+                    if ((pf & ~(BCPF_HAS_DEF | BCPF_IS_REF)) != 0 ||
+                        ((pf & BCPF_HAS_DEF) && (pf & BCPF_IS_REF)))
+                        return false;
                 }
 
                 uint_16 local_cnt = 0;
@@ -598,13 +601,16 @@ namespace alx {
             out += "(";
             for (size_t i = 0; i < _proto.params.size(); ++i) {
                 if (i > 0) out += ", ";
+                uint_8 pf = i < _proto.param_flags.size() ? _proto.param_flags[i] : 0;
+                if (pf & BCPF_IS_REF) out += "&";
                 out += _proto.params[i];
-                if (i < _proto.param_has_def.size() && _proto.param_has_def[i]) out += "=?";
+                if (pf & BCPF_HAS_DEF) out += "=?";
             }
             out += ") regs=" + std::to_string(_proto.max_regs);
             out += " consts=" + std::to_string(_proto.consts.size());
             out += " code=" + std::to_string(_proto.code.size());
             if (_proto.flags & BCF_CLEAN) out += " [clean]";
+            if (_proto.flags & BCF_HAS_REF) out += " [ref]";
             out += "\n";
 
             for (uint_32 pc = 0; pc < static_cast<uint_32>(_proto.code.size()); ++pc) {

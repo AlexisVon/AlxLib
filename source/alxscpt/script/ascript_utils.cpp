@@ -12,6 +12,7 @@
 #if __cplusplus >= 201703L
 #    include <charconv>
 #endif
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 
@@ -95,8 +96,12 @@ namespace alx {
                     }
                 }
                 std::string s = src.substr(skip);
-                if (s.empty())
-                    throw script_exception{error_type::ConvError, std::string("Cannot convert string to int")};
+                bool bad_after_prefix =
+                    !s.empty() && skip > 0 &&
+                    (std::isspace(static_cast<unsigned char>(s[0])) || s[0] == '+' || s[0] == '-' ||
+                     (base == 16 && s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')));
+                if (s.empty() || bad_after_prefix)
+                    throw script_exception{error_type::ConvError, std::string("Invalid integer format: " + src)};
                 try {
                     size_t pos = 0;
                     int_64 val = std::stoll(s, &pos, base);
@@ -163,8 +168,9 @@ namespace alx {
                     goto fail;
                 }
                 try {
-                    double val = std::stod(src);
-                    if (std::isinf(val) || std::isnan(val))
+                    size_t pos = 0;
+                    double val = std::stod(src, &pos);
+                    if (pos != src.size() || std::isinf(val) || std::isnan(val))
                         goto fail;
                     return val;
                 } catch (...) {
@@ -217,7 +223,11 @@ namespace alx {
             if (all_int) {
                 std::string result;
                 for (auto& x : _seq) {
-                    std::string u = strutil::to_utf8(static_cast<uint_32>(x.template to<int_64>()));
+                    int_64 cp = x.template to<int_64>();
+                    if (cp < 0 || cp > 0x10FFFF)
+                        throw script_exception{error_type::ConvError,
+                                               std::string("Invalid Unicode code point")};
+                    std::string u = strutil::to_utf8(static_cast<uint_32>(cp));
                     if (u.empty())
                         throw script_exception{error_type::ConvError, std::string("Invalid Unicode code point")};
                     result += u;

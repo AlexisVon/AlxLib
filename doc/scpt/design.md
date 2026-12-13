@@ -1441,6 +1441,8 @@ public:
     // ── Arguments (pointer-held views; invalid after call(); OOB → IndexError) ──
     virtual size_t size() const = 0;
     virtual variant& operator[](size_t i) const = 0;
+    virtual bool is_ref(size_t i) const = 0;
+    virtual variant& ref(size_t i, const char* err = nullptr) const = 0;
 
     // ── Return value ──────────────────────────────────────────
     virtual void freturn(const variant& v) = 0;

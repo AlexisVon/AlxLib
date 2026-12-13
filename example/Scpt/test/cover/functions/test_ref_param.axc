@@ -1,0 +1,117 @@
+// ====== test_ref_param.axc — Reference Parameters (&x) Tests ======
+
+def assert_eq(a, b, msg) {
+    if (a != b) { throw "FAIL " + msg + ": expected " + string(b) + ", got " + string(a); }
+}
+
+// 1. Basic aliasing, swap, compound assignment, inc/dec, mixed value/ref
+def inc(&x) { x += 1; }
+def swap(&a, &b) { var t = a; a = b; b = t; }
+def mix(&a, b) { a += b; b = 999; }
+def step_inc(&x) { ++x; x++; --x; x--; ++x; }
+
+var a = 10;
+var b = 20;
+var c = 5;
+inc(a);
+swap(a, b);
+mix(a, c);
+step_inc(b);
+assert_eq(a, 25, "basic ref a");
+assert_eq(b, 12, "basic ref b");
+assert_eq(c, 5, "value param unchanged");
+
+// 2. True aliasing: same variable passed twice
+def both(&x, &y) {
+    x = 10;
+    var seen = y;
+    y += 5;
+    return [seen, x, y];
+}
+var s = 1;
+var res = both(s, s);
+assert_eq(res[0], 10, "double alias immediate visibility");
+assert_eq(res[1], 15, "double alias x");
+assert_eq(res[2], 15, "double alias y");
+assert_eq(s, 15, "double alias caller");
+
+// 3. Mutation before exception persists
+def boom(&x) { x = 77; throw "err"; x = 88; }
+var exv = 1;
+try { boom(exv); } catch (e) {}
+assert_eq(exv, 77, "mutation before throw persists");
+
+// 4. Container mutation & remove through &
+def mut_vec(&v) {
+    v[0] = 99;
+    v[1] += 10;
+    ++v[2];
+    remove v[3];
+}
+def mut_map(&m) {
+    m.k = "ok";
+    m["n"] += 5;
+    remove m.drop;
+}
+var arr = [1, 2, 3, 4];
+var mp = map{"k": "no", "n": 10, "drop": 1};
+mut_vec(arr);
+mut_map(mp);
+assert_eq(arr[null], 3, "vec size after remove");
+assert_eq(arr[0], 99, "vec[0]");
+assert_eq(arr[1], 12, "vec[1]");
+assert_eq(arr[2], 4, "vec[2]");
+assert_eq(mp[null], 2, "map size after remove");
+assert_eq(mp.k, "ok", "map.k");
+assert_eq(mp.n, 15, "map.n");
+
+// 5. Closure upvalue, ^x, eval, and multi-level forwarding
+def outer(&x) {
+    def inner() { x += 10; ^x += 2; }
+    inner();
+    eval("x += 3;");
+}
+def fwd2(&y) { outer(y); }
+def fwd1(&z) { fwd2(z); }
+var fv = 1;
+fwd1(fv);
+assert_eq(fv, 16, "multi-level + closure + ^x + eval");
+
+// 6. Tail-position recursion with & (TCO disabled safely)
+def countdown(n, &acc) {
+    if (n <= 0) { return acc; }
+    acc += n;
+    return countdown(n - 1, acc);
+}
+var total = 0;
+assert_eq(countdown(10, total), 55, "tail-pos ref return");
+assert_eq(total, 55, "tail-pos ref caller");
+
+// 7. Indirect @ and dot-call with &
+var iv = 1;
+@"inc"(iv);
+.inc(iv);
+assert_eq(iv, 3, "indirect and dot call with &");
+
+// 8. Rvalue / container element / spread rejections -> ArgError
+def check_arg_err(code, tag) {
+    var got = "";
+    try { eval(code); } catch (e) { got = e.what; }
+    assert_eq(got, "ArgError", tag);
+}
+check_arg_err("inc(1);", "literal rejected");
+check_arg_err("inc(a + 1);", "expr rejected");
+check_arg_err("var v = [1]; inc(v[0]);", "vec elem rejected");
+check_arg_err("var m = map{\"k\": 1}; inc(m.k);", "map key rejected");
+check_arg_err("var v = [1]; inc(v[]);", "vec spread rejected");
+check_arg_err("var m = map{\"x\": 1}; inc(m[]);", "map spread rejected");
+
+// 9. Syntax error for default value on & param, and TypeError on remove &x
+var got_parse = "";
+try { eval("def bad(&x = 1) { return x; }"); } catch (e) { got_parse = e.what; }
+assert_eq(got_parse, "ParseError", "ref default rejected");
+
+def try_rm(&x) { remove x; }
+var got_rm = "";
+try { try_rm(a); } catch (e) { got_rm = e.what; }
+assert_eq(got_rm, "TypeError", "remove ref param rejected");

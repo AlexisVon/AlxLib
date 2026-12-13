@@ -47,6 +47,19 @@ namespace alx {
                 _fw.raise(variant(std::string("fz_raise")));
         }
 
+        /// Exercise fwrap::ref() and fwrap::is_ref() across all argument counts (incl. >64 fallback).
+        inline void native_ref(script::fwrap& _fw) {
+            variant& v = _fw.ref(0, "fz_ref: arg 0 must be a variable");
+            if (v.is<int_64>())
+                v = variant(v.to<int_64>() + 1);
+            else if (v.is<double>())
+                v = variant(v.to<double>() + 1.0);
+            varvec flags;
+            flags.reserve(_fw.size());
+            for (size_t i = 0; i < _fw.size(); ++i) flags.push_back(variant(_fw.is_ref(i)));
+            _fw.freturn(variant(std::move(flags)));
+        }
+
         inline script::engine*& engine_slot() {
             static script::engine* slot = nullptr;
             return slot;
@@ -89,6 +102,7 @@ namespace alx {
                 e->set_extend("fz_mut", native_mut);
                 e->set_extend("fz_echo", native_echo);
                 e->set_extend("fz_raise", native_raise);
+                e->set_extend("fz_ref", native_ref);
                 // Any nonzero interval puts the VM on its slow dispatch path (~2x); 65536 keeps
                 // the cutoff granularity at milliseconds and 256 fires at ~16M instructions.
                 const uint_64 interval = env_u64("ALX_FUZZ_HOOK_INTERVAL", 65536);

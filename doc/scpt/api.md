@@ -256,6 +256,8 @@ eng->set_extend("print", [](alx::script::fwrap& _fw) {
 | Member | Purpose |
 |---|---|
 | `size()` / `operator[](i)` | read an argument (`variant&`; a bare variable name aliases the script's variable, any other argument is a temporary; **dead once the call returns**; throws IndexError past the last argument) |
+| `is_ref(i)` | `true` when argument `i` aliases a live script variable (bare variable name); throws `IndexError` past the last argument, `ContextError` outside a native call |
+| `ref(i, err = nullptr)` | require argument `i` to be a live script variable alias and return `variant&`; throws `IndexError` past the last argument, `ArgError` when the argument is not a reference (using `err` when non-empty, else a default message), `ContextError` outside a native call |
 | `freturn(v)` / `freturn()` | set the return value |
 | `raise(info, error_type)` | throw an exception the script can catch |
 | `call(func, args)` | call a script function from the native (`func` may be a function name, a `.` path, or a callable value); the path lookup is read-only — a path that does not resolve leaves nothing behind |
@@ -426,7 +428,7 @@ The calls an entry point may make differ by context; a call the context does not
 | load | `bind(name, fn[, area])`, `bind(area, obj, methods)` (and `wrap`), `bind(rid, name, desc, view)`, `store` / `load` / `remove`, `raise`, `config` (empty — no walk) |
 | create | `bind(name, fn[, area])`, `bind(area, obj, methods)` (and `wrap`), `store` / `load` / `remove`, `raise`, `config` (empty) |
 | release / unload | `store` / `load` / `remove`, `raise`, `config` (empty) |
-| a native call | everything the load entry allows except `bind(rid, ...)`, plus `size` / `operator[]` / `freturn` / `iload` / `call` / `object` / `currying`, with the engine's `config` |
+| a native call | everything the load entry allows except `bind(rid, ...)`, plus `size` / `operator[]` / `is_ref` / `ref` / `freturn` / `iload` / `call` / `object` / `currying`, with the engine's `config` |
 
 A name that is already bound makes `bind` answer `false`; the existing binding stays. `bind(area, obj, methods)` answers `false` without moving `obj` on an empty or taken area name, whereas `wrap` builds the handle first and therefore consumes `_obj` either way (releasing it on `false`, §11.2); its method list is a `std::map`, so a name appears once by construction.
 
